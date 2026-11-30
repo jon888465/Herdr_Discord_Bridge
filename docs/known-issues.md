@@ -1,5 +1,26 @@
 # Known Issues
 
+## ISSUE-232：`pi` 支援 `level`（`--thinking`）與預設 `modelFlag`（`--model`）
+
+2026-11-30。狀態：**已修正、待實機驗收**（原始碼、測試、Claude 唯讀 code review 與本機 build／lint／單元測試完成；尚未部署、未重啟 bridge，Discord／Herdr／真實 `pi` 端到端驗收尚未完成）。需求卡：`REQ-20261130-pi-level-support`。
+
+**使用者可見症狀與預期行為：**`pi` 設 `level` 時會在 `validateProfiles`、`agent start`、`preflightRoles` 與 `preflightLead` 被拒絕，且 `agentProfiles` 中 `kind: "pi"` 若未顯式指定 `modelFlag` 也會被拒絕；卡片角色／Lead 寫 `:pi:m:off` 時無法將 `off` 拆成 `level`。預期應依 2026-11-30 本機 `pi 1.3.0`（`pi --help`：`--model <pattern>`、`--provider <name>`、`--thinking <level>` 支援 `off, minimal, low, medium, high, xhigh, max`）與 `wubuntu` `pi 1.6.1` 實測支援 `--model` 作為預設 `modelFlag`（顯式指定者優先），並將 `level` 轉為 `--thinking <level>`，維持字串型別與 `LEVEL_FORMAT` 的 fail-closed 驗證、總 `args` 長度上限（≤32）與 `--thinking`／`level` 衝突檢查。
+
+**已確認根因：**`src/cli-adapter.ts` 的 `PiCliAdapter`（`piAdapter`）原未實作 `levelArgs`，`src/agent-pool.ts` 的 `validateProfiles` 原未替 `pi` 設定預設 `modelFlag: "--model"`，且 `levelArgsFor`／`validateProfiles` 缺少 `level` 字串型別檢查、附加旗標後的 32 項上限檢查與 `--thinking` 衝突檢查；`src/card-role-assignment.ts` 與 `src/card-lead.ts` 原只接受 `ROLE_EFFORTS` 而未對 `pi` 接受 `off`。
+
+**修正範圍（2026-11-30）：**
+- `src/cli-adapter.ts`：`PiCliAdapter` 新增 `levelArgs(level) { return ["--thinking", level]; }`；`levelArgsFor` 先檢查 `typeof level === "string"` 再套用 `LEVEL_FORMAT`（英數字與 `-`／`_`、不得以 `-` 開頭、≤32 字元），拒絕 `true`、`123`、`null` 等非字串輸入。
+- `src/agent-pool.ts`：`validateProfiles` 為 `kind === "pi"` 補上預設 `modelFlag: "--model"`（顯式 `modelFlag` 仍優先）；拒絕非字串 `level`；偵測 `args` 既有 `--thinking`／`--thinking=<val>` 與 `level` 相異時拋出衝突錯誤、相同時只保留一組；並在附加 `level` 旗標後檢查 `args.length <= 32`，確保回傳結果可通過二次驗證。
+- `src/card-role-assignment.ts`、`src/card-lead.ts`：新增 `isRoleEffort(agent, value)`，讓 `parseCardRoles` 與 `parseLead` 僅對 `pi` 接受 `off` 作為 `level`／`effort`，其他 CLI 維持原有字彙與行為。
+- `test/cli-adapter.test.ts`、`test/agent-pool.test.ts`、`test/agent-launch.test.ts`、`test/role-effort.test.ts`、`test/card-role-assignment.test.ts`、`test/card-lead.test.ts`：更新舊的 `pi` 拒絕測試改驗 `--model`／`--thinking` argv（保留非法輸入開 pane 前拒絕檢查），修正 `leadLaunchArgs(leadSpec, roleContext)` 呼叫，並補上非字串 `level`、`31`/`30` args 上限與二次驗證、`--thinking` 同值與衝突、以及從卡片文字入口 `parseCard` 解析 `:pi:m:off` 的測試。
+- `SPEC.md`、`README.md`、`README.zh-TW.md`、`docs/known-issues.md`：同步行為契約（含 `agent start` 與 `agentProfiles` 章節）與問題狀態。
+
+**測試命令與結果（2026-11-30，本機）：**
+- `npm run build`、`npm run lint`（302 個 TypeScript 檔）通過；`npm test` 2405 項，2404 通過、0 失敗、1 跳過。
+- Claude（Sonnet）唯讀 code review 完成並已修正測試檔名不符與文件狀態紀錄。
+
+**未驗證／下一步：**尚未部署或重啟 bridge，並待於實機環境完成 `pi`（含 `--model`、`--thinking`、`--provider`）、Herdr 與 Discord 的端到端驗收。
+
 ## ISSUE-231：設定檔支援預設 Lead、各角色預設 agent／model／level 與 `agentProfiles[].default`
 
 2026-11-30。狀態：**已修正、待驗收**（原始碼、build、lint、完整單元測試與 Claude 唯讀 code review 完成；尚未部署、未重啟 bridge、尚未實機驗收）。需求卡：`REQ-20261130-default-role-config`（plugin 狀態目錄，不在 repo）。

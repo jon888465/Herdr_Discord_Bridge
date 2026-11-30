@@ -23,6 +23,10 @@ export interface RoleConstraint {
 }
 /** 角色指定與 lead 共用的推理強度字彙；寫在 model 之後（`machine:agent:model:level`）。 */
 export const ROLE_EFFORTS = ["minimal", "low", "medium", "high", "xhigh", "max", "ultra"] as const;
+/** `pi` 另支援 `off`（對應 `--thinking off`）；其他 CLI 維持原有字彙。 */
+export function isRoleEffort(agent: string | undefined, value: string): boolean {
+  return (ROLE_EFFORTS as readonly string[]).includes(value) || (agent === "pi" && value === "off");
+}
 export type CardRoles = Partial<Record<CardRole, RoleConstraint>>;
 /** `machines[].cardReview` 開放的遠端 id 與 kinds；toolchain 才可分配 verify；write 才可分配 implement（ISSUE-171）。 */
 export type RemoteReviewMachine = { id: string; kinds: readonly string[]; toolchain?: boolean; write?: boolean; lead?: boolean; hook?: boolean };
@@ -75,7 +79,7 @@ export function parseCardRoles(value: unknown): CardRoles {
     const lastColon = model?.lastIndexOf(":") ?? -1;
     if (model && lastColon >= 0) {
       const tail = model.slice(lastColon + 1);
-      if ((ROLE_EFFORTS as readonly string[]).includes(tail)) {
+      if (isRoleEffort(agent, tail)) {
         level = tail;
         model = model.slice(0, lastColon) || undefined;
       }

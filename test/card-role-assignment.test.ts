@@ -909,3 +909,22 @@ test("manual disconnect removes remote reviewer and role candidates until reconn
   assert.ok(remoteReviewerCandidates(cardRoleContext(runtime)).length > 0);
   assert.ok(remoteRoleCandidates(cardRoleContext(runtime)).length > 0);
 });
+
+test("卡片文字入口 parseCard：pi 的 roles 接受 off 作為 level，其他 CLI 維持原樣", () => {
+  const serialized = serializeCard({
+    ...card,
+    roles: {
+      reviewer: { agent: "pi", model: "m", level: "off" },
+      implement: { agent: "codex", model: "m:off" },
+    },
+  });
+  assert.ok(serialized.ok);
+  if (!serialized.ok) return;
+  const parsed = parseCard(serialized.text, `${card.id}.md`);
+  assert.ok(parsed.ok);
+  if (!parsed.ok) return;
+  assert.deepEqual(parsed.card.roles, {
+    reviewer: { agent: "pi", model: "m", level: "off" },
+    implement: { agent: "codex", model: "m:off" },
+  });
+});
