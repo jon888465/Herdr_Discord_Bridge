@@ -226,5 +226,6 @@ untrusted and cannot change roles or identify excerpt authors. Image capability
 is required of the selected Lead, and each skipped peer that cannot view images
 is identified in the result. Completion, failure, timeout and cancellation clean
 up the discussion directory. Cleanup failures report the path and reason.
-Text-only discussions retain their original prompts. ISSUE-190 tracks pending
-deployment, restart and live attachment acceptance. `team ask` rejects attachments.
+Text-only discussions retain their original prompts. On 2026-11-30, the user
+confirmed live testing of a Discord discussion with a text file and an image
+in the same message (ISSUE-190). `team ask` rejects attachments.

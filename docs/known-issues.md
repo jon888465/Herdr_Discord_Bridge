@@ -552,7 +552,7 @@
 
 ## ISSUE-190：`team ask`／`team discuss` 透過 Discord 傳檔案或圖片，附件被默默丟掉，Agent 沒有讀取
 
-更新日期：2026-11-27。狀態：**選項 1（`team ask`）已修正、待驗收；選項 3（`team discuss` 附件）2026-11-27 已修正、待驗收；選項 2（`team ask` 附件）尚未實作。** 選項 1 曾於 2026-11-24 以 main `e144dff` 部署重啟。本輪選項 3 尚未部署或重啟執行中的 bridge。
+更新日期：2026-11-30。狀態：**選項 1（`team ask`）已修正、待驗收；選項 3（`team discuss` 附件）已驗收（同一則訊息帶文字檔與圖片，使用者確認）；選項 2（`team ask` 附件）尚未實作。** 選項 1 曾於 2026-11-24 以 main `e144dff` 部署重啟。
 
 **使用者可見症狀（2026-11-23，使用者回報）：**188（`team discuss` 的 Lead 提示）看起來正常，但現在透過 Discord 下 `team ask`、`team discuss` 時，訊息附上檔案或圖片，回答完全沒有讀取附件、沒有看檔案內容。同樣的附件對單一 Agent 的一般訊息是會被讀取的。
 
@@ -585,7 +585,9 @@
 - 單線抽驗 `node --test --test-concurrency=1 --test-name-pattern='Claude tools cannot complete|Grok boxed turn|same-session and unknown reviewers|unanswered questions expire|normalized CRLF|run.sh Herdr matrix -r --herdr' dist/test/cli-adapter.test.js dist/test/coding-workflow.test.js dist/test/run-sh-args.test.js dist/test/team-questions.test.js dist/test/team-task-engine.test.js`：6 項、4 通過、2 失敗。仍失敗的是 team questions 的 unanswered questions expire 與 task engine 的 normalized CRLF。另以 Node 模組載入器替換三個修改過的原始碼模組為基準 `ea4d4e7`，同兩項測試單線 2/2 通過。切回本輪 build 執行 `node --test --test-concurrency=1 --test-name-pattern='unanswered questions expire|normalized CRLF' dist/test/team-questions.test.js dist/test/team-task-engine.test.js`，1 通過、1 失敗；questions 案例仍在讀取缺少的結果時失敗。未確認是本卡造成，不調低時間或斷言標準。
 
 - 接手複驗（2026-11-27，macOS 本機，同一份程式 `e7276a9`）：`npm run build`、`npm run lint`（300 個 TypeScript 檔案）通過；完整 `npm test` 共 2,388 項，2,387 通過、0 失敗、1 跳過。上面 Linux 遠端機器的 28 項失敗在這裡**沒有重現**，所以那些失敗與這次變更無關的可能性高，但根因仍未確認；以 CI（ubuntu、macOS）結果為準，見 PR。
-**待驗收：**本輪未部署或重啟，舊訊息不會補送。部署重啟後從 Discord 新送 `team discuss`，同附可辨識的文字檔與圖片，確認每輪同儕與 Lead 引用實際內容，結果列出 `Worktree fingerprints matched`，再記錄日期、環境與結果。`team ask` 另需實測拒絕訊息，附件交付屬尚未實作的 `REQ-20261124-team-ask-attachments`。
+**Discord 實機驗收（2026-11-30 使用者確認）：**同一則 `team discuss` 同附文字檔與圖片的情境已驗過，`REQ-20261124-team-discuss-attachments` 收尾。驗收依使用者回報記錄，當次部署版本、各輪回覆與指紋輸出原文未補錄。本次文件與卡片同步未重新部署或重啟。
+
+**剩餘工作：**`team ask` 的附件拒絕訊息仍待實機驗收，附件交付由 `REQ-20261124-team-ask-attachments` 追蹤。
 
 ## ISSUE-189：Team 名單殘留一個失效 Worker，整個 `team ask` 直接失敗
 
@@ -740,7 +742,7 @@
 - **診斷日誌的第一筆實證（2026-11-23 08:39 UTC，ISSUE-191 重跑的第一輪，task `task-762ce9df…` 的診斷指派逾時，bridge console 的 `[turn-timeout-diag]`）：**`agent: claude`、`lastStatus: idle`、`hookMode: wired`、`hook: {present: true, chars: 3230, begins: 0, ends: 1, frame: false}`、`transcript: none`；四個讀取來源（`recent_unwrapped`、`recent`、`visible`、`detection`）逾時當下都是 `begins: 0, ends: 0`（畫面內容在 08:00 與 08:39 之間已不同）。**這與上一則「claude 漏寫開頭標記」的根因一致**：hook 訊息有到、長度與 claude 逐字稿相同、只有結尾標記。指派等到 60 分鐘的回合上限才失敗（`Timed out waiting for current response…; no verified completion`）。
 - **修正 #355 的部署與驗證狀態（2026-11-23）：**含 #355 的 build 已於 08:44 UTC 部署（`dist` 內有 `extractUnopenedFrame`），之後的重跑沒有再遇到 claude 漏開頭標記，所以**修正尚未被真實情境觸發過，仍是「已修正、待驗收」**；agy 那種「標記成對卻判逾時」仍是根因未確認。
 
-- **討論附件的唯讀檢查（2026-11-27，ISSUE-190 選項 3，已修正、待驗收）：**Linux 自動化測試在每輪與 Lead 讀取期間比對 `inspectRepository` 指紋、唯讀權限與參與者外部的路徑；結束後結果仍顯示 `Worktree fingerprints matched`。突變與全套測試紀錄見 ISSUE-190。本輪未部署重啟，先前 Discord 無附件驗收不涵蓋此功能；同附文字檔與圖片的 Discord 實機驗收待辦。agy 的既有調查繼續獨立追蹤。
+- **討論附件的唯讀檢查（2026-11-27，ISSUE-190 選項 3，自動化驗證）：**Linux 自動化測試在每輪與 Lead 讀取期間比對 `inspectRepository` 指紋、唯讀權限與參與者外部的路徑；結束後結果仍顯示 `Worktree fingerprints matched`。突變與全套測試紀錄見 ISSUE-190。2026-11-30 使用者確認 Discord 同附文字檔與圖片的情境已驗過，驗收範圍見 ISSUE-190。agy 的既有調查繼續獨立追蹤。
 
 ## ISSUE-185：卡片指派的 Lead 剛就緒就送提示，撞到跳過更新選單後短暫的 `working`，任務沒有啟動（`agent is busy`）
 
