@@ -970,6 +970,15 @@ card review／fix／loop 的 CLI agent 與卡片指定衝突時開 pane 前拒�
 
 ISSUE-138 r1 修正契約（2026-11-10，仍待實機驗收）：profile.model 省略時允許 CLI 預設的可觀察 model，保留值並標 observed；只有明確配置 model 才要求相等。fresh Worker cleanup 區分派工前失敗／確認完成（可關閉 owned terminal）與執行中 blocked／逾時／送達不明（保留 pane／session，由既有任務停止／清理處理，問題可回覆續接）。每次實際 prompt 嘗試前重新驗 terminal／session／model，包含 agent_not_ready 重試；beforeDispatch 事件仍只一次。角色拒絕只適用 ready 且 autopickFor 政策選用的 eligible 卡；draft／done／未 opt-in 卡不記事件不通知。壞卡 Agent 通知與正常 notifier 共用完整選單檢查，兩次送前核對，且讀畫面後再確認身分／狀態。文件 roles 範例必須是 parser 可讀的單行 inline map，以 prettier-ignore 保護並由回歸測試解析。
 
+### 卡片預設 Lead、角色與 profile default（2026-11-30，ISSUE-231，REQ-20261130-default-role-config，已修正、待實機驗收）
+
+- `config.json` 選填 `cardDefaults: { lead?: "<machine:agent:model:level>", roles?: { implement, diagnose, review, verify, reviewer, fixer } }`，沿用與卡片 frontmatter 相同的四段字串與驗證規則（`parseLead`／`parseCardRoles`）；未知鍵或不合法值於載入設定時拒絕。
+- `agentProfiles[]` 新增選填布林欄位 `default`：每個 `kind` 至多一個 profile 可設為 `default: true`，重複宣告或非布林於載入驗證時拒絕。當卡片或 `cardDefaults.roles` 的某角色只指定 `agent`（省略 `model` 與 `level`）且該 `kind` 存在已開放給該角色的 `default: true` profile 時，自動繼承其 `model` 與 `level`（本機與共用 `agentProfiles` 的遠端角色皆適用，避免 Worker 誤用高耗模型或高 level）。
+- 有效 Lead 優先序為：`card.lead`／`card.leadSpec` > `config.json` `cardDefaults.lead` > `policy.yml` `autopick_lead` 第一項（仍須通過 `policy.yml` 的 `autopick_lead` 與 `leadGate` 守門）。本機 Lead 若省略 `model` 與 `effort` 且該 `kind` 有 `default: true` profile，亦自動套用其 `model` 與 `level`；手動 `card assign --worktree` 亦套用該 `kind` 的 `default: true` profile 啟動參數。
+- 本機 Lead 指定 `model`／`effort` 時，由 `preflightLead` 依 `agentProfiles` 允許清單驗證並產生啟動參數（`leadLaunchArgs`）傳入 `worktree` 與 `readonly` Lead 啟動流程；找不到符合 `model`／`level` 的 profile，或同 `model` 有多個不同 `level` 的 profile 且未設 `default: true` 時一律 fail-closed 拒絕，絕不靜默退回無 `level` 啟動。遠端 Lead 仍維持 ISSUE-225 第 1 階段的拒絕檢查（尚未實作啟動）。
+- 卡片省略 `roles`（或省略部分角色）且為 coding 任務（非 `mode: readonly`）時，合併 `cardDefaults.roles` 與卡片 `roles`（卡片覆寫預設），於 `card assign` 建 worktree 前預檢並在任務開始時凍結進 `roleSnapshot`；autopick 在有有效角色（含 `cardDefaults.roles`）時不傳 `--agent` 給 `card loop`，避免覆寫預設 `reviewer`。`readonly` 卡片不套用 `cardDefaults.roles`。
+- `agy` CLI 補上 `--model`（預設 `modelFlag`）與 `--effort <level>`（`levelArgsFor`），適用於 `agentProfiles`、`agent start`、角色與本機 Lead；`pi` 仍無已確認參數維持拒絕。**注意：**`agy` 的 `--model`／`--effort` 及本功能的端到端行為目前僅完成自動化測試，尚未實機啟動驗證。
+
 ### Desktop 中文輸入 launcher（2026-11-12，ISSUE-152）
 
 `scripts/run-herdr-app.sh` 與 bridge 的 run.sh 分開。僅 Linux 且 XDG_SESSION_TYPE=x11 時，以 Python 3 ctypes／libX11 的 XGetSelectionOwner 查 `@server=ibus-herdr` 的實際 owner；owner=0 視為未啟動，不能僅憑 root XIM_SERVERS 的殘留名字重用；查詢失敗拒絕。不存在時以 en_US.UTF-8 啟動獨立 ibus-x11（不帶 --kill-daemon），最多約 5 秒輪詢登記；以使用者擁有的絕對 XDG_RUNTIME_DIR 下 flock 序列化啟動，取得鎖最多等 10 秒。已存在者重用（無法驗證外部同名服務的 locale），不重啟全域 ibus。新 XIM 保持執行，不隨 Desktop 關閉；log 放 runtime directory。成功才以 XMODIFIERS=@im=ibus-herdr 啟動 Desktop，原樣傳 argv；其他 OS／session 直接 passthrough。既有 Desktop 視窗不自動關閉或重啟；使用者需先關閉用舊輸入環境開的視窗。腳本不改設定、不啟動 bridge／Core terminal，也不改 run.sh --core 契約。macOS 不走 X11 XIM，因此此特定轉碼原因不適用；本輪未做 macOS 實機中文輸入驗收。

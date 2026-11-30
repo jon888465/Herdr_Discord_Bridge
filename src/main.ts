@@ -189,7 +189,9 @@ import {
   routeConsoleCommand,
   createConsoleContext,
 } from "./console.js";
-import { preflightLead } from "./card-lead.js";
+import { defaultProfileFor } from "./agent-pool.js";
+import { leadLaunchArgs, LEAD_KINDS, preflightLead, type LeadKind } from "./card-lead.js";
+import { effectiveCardRoles, sameCardRoles } from "./card-defaults.js";
 import { AUTOPICK_USER, createAutopickSteps, sourceLeadRecord, type WorktreeSource } from "./autopick-wiring.js";
 import {
   leadRejectionEvent,
@@ -1243,6 +1245,22 @@ export async function handleCommand(
           const { workspaceId, lead } = source
             ? { workspaceId: undefined, lead: sourceLeadRecord(source) }
             : await activeLeadFor(context, runtime);
+          const manualLeadArgs = (() => {
+            if (source) return source.args;
+            const kind = lead.agent;
+            if (!kind || !(LEAD_KINDS as readonly string[]).includes(kind)) return undefined;
+            const ctx = cardRoleContext(runtime);
+            const def = defaultProfileFor(ctx.profiles, kind);
+            if (!def || (!def.model && !def.level)) return undefined;
+            return leadLaunchArgs(
+              {
+                agent: kind as LeadKind,
+                ...(def.model ? { model: def.model } : {}),
+                ...(def.level ? { effort: def.level } : {}),
+              },
+              ctx,
+            );
+          })();
           return prepareCardWorktree(
             {
               port: runtime.herdr,
@@ -1251,6 +1269,7 @@ export async function handleCommand(
               repoRoot: gitRepoRoot,
               headSha: gitHeadSha,
               startAgent: (input) => startAgentInPane(runtime.herdr, input),
+              ...(manualLeadArgs?.length ? { leadArgs: manualLeadArgs } : {}),
               awaitReady: async (agent) => {
                 const ready = await waitUntilReady(
                   { panePort: doneAsReady(runtime.herdr), role: "Lead" },
@@ -1325,7 +1344,13 @@ export async function handleCommand(
           }
         },
         validateRoleCard: (card) => {
-          if (card.roles) preflightRoles(card.roles, cardRoleContext(runtime));
+          const ctx = cardRoleContext(runtime);
+          const effective = effectiveCardRoles(
+            card.roles,
+            card.mode === "readonly" ? undefined : runtime.config.cardDefaults,
+            ctx.profiles,
+          );
+          if (effective) preflightRoles(effective, ctx);
         },
         startTask: async (prompt, options) => {
           const pickedRoles = options.cardId
@@ -1340,10 +1365,7 @@ export async function handleCommand(
             const fresh = new CardStore(join(stateDirectory(), "cards"), {
               maxFileBytes: LEDGER_MAX_FILE_BYTES,
             }).read(options.cardId);
-            if (
-              !fresh.ok ||
-              JSON.stringify(fresh.card.roles) !== JSON.stringify(expectedRoles)
-            )
+            if (!fresh.ok || !sameCardRoles(fresh.card.roles, expectedRoles))
               throw new Error("卡片角色宣告在 preflight 後改變，未啟動任務");
           }
           started = await startTeamTask(
@@ -2348,14 +2370,15 @@ export function cardRoleContext(runtime: {
   pool?: { profiles: Runtime["config"]["agentProfiles"] };
 }): RoleContext {
   const profiles = runtime.pool?.profiles ?? runtime.config.agentProfiles ?? [];
+  const machines = runtime.config.machines ?? [];
   return {
     isDisconnected: (id) => runtime.herdr instanceof HerdrHub && runtime.herdr.isDisconnected(id),
-    machineIds: runtime.config.machines.map((m) => m.id),
+    machineIds: machines.map((m) => m.id),
     profiles,
     // 只有設定了 cardReview 的遠端才帶；沒有時與以前完全相同。
-    ...(runtime.config.machines.some((m) => m.cardReview)
+    ...(machines.some((m) => m.cardReview)
       ? {
-          remoteMachines: runtime.config.machines.flatMap((m) =>
+          remoteMachines: machines.flatMap((m) =>
             m.cardReview && !(runtime.herdr instanceof HerdrHub && runtime.herdr.isDisconnected(m.id)) ? [{ id: m.id, kinds: [...m.cardReview.kinds], ...(m.cardReview.toolchain ? { toolchain: true } : {}), ...(m.cardReview.lead ? { lead: true } : {}), ...(m.hookSocket ? { hook: true } : {}), ...(m.cardReview.write ? { write: true } : {}) }] : [],
           ),
         }
@@ -2386,10 +2409,19 @@ async function startTeamTask(
       }).read(cardId)
     : undefined;
   if (roleCard && !roleCard.ok) throw new Error(roleCard.error);
-  const roleSnapshot =
-    roleCard?.ok && roleCard.card.roles
-      ? preflightRoles(roleCard.card.roles, cardRoleContext(runtime))
-      : undefined;
+  const profiles = runtime.pool?.profiles ?? runtime.config.agentProfiles ?? [];
+  const effectiveRoles = roleCard?.ok
+    ? effectiveCardRoles(
+        roleCard.card.roles,
+        coding && roleCard.card.mode !== "readonly"
+          ? runtime.config.cardDefaults
+          : undefined,
+        profiles,
+      )
+    : undefined;
+  const roleSnapshot = effectiveRoles
+    ? preflightRoles(effectiveRoles, cardRoleContext(runtime))
+    : undefined;
   if (roleSnapshot && !coding) throw new Error("卡片角色指定需要 --coding");
   const workspaceId = await teamWorkspaceId(context, runtime);
   if (coding && !prompt) throw new Error("usage: team ask --coding <prompt>");
@@ -3488,17 +3520,35 @@ function startAutopick(runtime: Runtime): () => void {
     steps: createAutopickSteps({
       validateJob: (job) => {
         const current = readCard(job.card.id);
-        if (!job.card.roles && !current?.roles) return;
+        const ctx = cardRoleContext(runtime);
+        const currentEffective = current
+          ? effectiveCardRoles(
+              current.roles,
+              current.mode === "readonly" ? undefined : runtime.config.cardDefaults,
+              ctx.profiles,
+            )
+          : undefined;
+        if (
+          !job.card.roles &&
+          !current?.roles &&
+          !job.leadSpec &&
+          !current?.leadSpec &&
+          !currentEffective &&
+          current?.lead === job.card.lead
+        )
+          return;
         if (
           !current ||
           current.status !== "ready" ||
-          JSON.stringify(current.roles) !== JSON.stringify(job.card.roles) ||
-          current.lead !== job.card.lead
+          !sameCardRoles(current.roles, job.card.roles) ||
+          current.lead !== job.card.lead ||
+          JSON.stringify(current.leadSpec) !== JSON.stringify(job.card.leadSpec)
         )
           throw new Error("卡片角色宣告在 preflight 後改變，未啟動 Lead");
-        if (current.roles)
-          preflightRoles(current.roles, cardRoleContext(runtime));
+        if (job.leadSpec) preflightLead(job.leadSpec, ctx);
+        if (currentEffective) preflightRoles(currentEffective, ctx);
       },
+      leadArgs: (job) => leadLaunchArgs(job.leadSpec, cardRoleContext(runtime)),
       port: runtime.herdr,
       command,
       registerWorktreeSource: (id, source) => autopickSources.set(id, source),
@@ -3520,11 +3570,24 @@ function startAutopick(runtime: Runtime): () => void {
       sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
       now: () => Date.now(),
     }),
-    roleGate: (card) => {
-      if (!card.roles && !card.leadSpec) return;
+    defaults: {
+      ...(runtime.config.cardDefaults?.lead
+        ? { defaultLead: runtime.config.cardDefaults.lead }
+        : {}),
+      ...(runtime.config.cardDefaults?.roles ? { hasDefaultRoles: true } : {}),
+      profiles: runtime.pool?.profiles ?? runtime.config.agentProfiles ?? [],
+    },
+    roleGate: (card, leadSpec) => {
+      const ctx = cardRoleContext(runtime);
+      const effectiveRoles = effectiveCardRoles(
+        card.roles,
+        card.mode === "readonly" ? undefined : runtime.config.cardDefaults,
+        ctx.profiles,
+      );
+      if (!effectiveRoles && !leadSpec) return;
       try {
-        if (card.leadSpec) preflightLead(card.leadSpec, cardRoleContext(runtime));
-        if (card.roles) preflightRoles(card.roles, cardRoleContext(runtime));
+        if (leadSpec) preflightLead(leadSpec, ctx);
+        if (effectiveRoles) preflightRoles(effectiveRoles, ctx);
       } catch (error) {
         return error instanceof Error ? error.message : "卡片角色指定無效";
       }

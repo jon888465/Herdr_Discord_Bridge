@@ -457,6 +457,8 @@ async function assignCard(
       if (!coding) throw new Error("卡片角色指定需要 --coding");
       if (!deps.validateRoleCard) throw new Error("卡片角色驗證介面不存在");
       deps.validateRoleCard(card);
+    } else if (coding && card.mode !== "readonly") {
+      deps.validateRoleCard?.(card);
     }
     rememberThread(store, id, deps);
     const built = buildAssignmentPrompt(card);

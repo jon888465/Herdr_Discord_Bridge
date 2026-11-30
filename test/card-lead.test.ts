@@ -91,10 +91,18 @@ const reason = (s: LeadSpec, c: RoleContext) => {
   }
 };
 
-test("preflightLead：本機只有種類不擋；本機指定 model／effort 先拒絕", () => {
+test("preflightLead：本機只有種類不擋；本機指定 model／effort 依 agentProfiles 允許清單驗證並回傳 profile", () => {
   assert.equal(reason({ agent: "agy" }, context()), "");
   assert.equal(reason({ machine: "local", agent: "codex" }, context()), "");
-  assert.match(reason({ agent: "agy", model: "neon" }, context()), /model／effort 指定尚未支援/);
+  assert.match(reason({ agent: "agy", model: "neon" }, context()), /沒有已配置的 profile/);
+  const withProfiles = context({
+    profiles: [
+      { id: "agy-med", kind: "agy", model: "gemini-4-neon-medium", modelFlag: "--model", level: "medium", args: ["--effort", "medium"], capabilities: ["implementation"] },
+    ],
+  });
+  const matched = preflightLead({ agent: "agy", model: "gemini-4-neon-medium", effort: "medium" }, withProfiles);
+  assert.equal(matched?.id, "agy-med");
+  assert.match(reason({ agent: "agy", model: "gemini-4-neon-medium", effort: "high" }, withProfiles), /不合法 level high/);
 });
 
 test("preflightLead：遠端依序檢查 存在、斷線（含被排除出清單的實際形狀）、開放與種類、hook，全通過仍回尚未實作（不啟動、不 fallback）", () => {

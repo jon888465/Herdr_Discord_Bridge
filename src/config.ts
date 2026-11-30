@@ -2,6 +2,7 @@ import type { RuntimeKind } from "./runtime/types.js";
 import { resolveRuntimeKind } from "./runtime/select.js";
 import fs from "node:fs";
 import { validateProfiles, type AgentProfile } from "./agent-pool.js";
+import { validateCardDefaults, type CardDefaults } from "./card-defaults.js";
 import os from "node:os";
 import path from "node:path";
 import type { AgentStatus } from "./types.js";
@@ -33,6 +34,8 @@ export interface Config {
   /** Core 輸入操作的 terminal address 白名單；空清單僅允許讀取。 */
   coreAllowedTerminals: string[];
   agentProfiles?: AgentProfile[];
+  /** 卡片未指定時的預設 Lead 與各角色預設（ISSUE-231）；沿用 machine:agent:model:level 語法。 */
+  cardDefaults?: CardDefaults;
   /** 使用者明列的本機目錄（絕對路徑）：agy 在這些目錄啟動時，bridge 確保它在 agy 的信任清單內（ISSUE-113）。 */
   agyTrustedDirectories: string[];
   /** 啟動後確認 bridge 所在 workspace 有 Card 看板 pane，沒有就在另一個 tab 開一個；預設開啟。 */
@@ -270,6 +273,7 @@ export function loadConfig(): Config {
     runtime: resolveRuntimeKind({ env, config: source }),
     coreAllowedTerminals: stringArray(source.coreAllowedTerminals, []),
     agentProfiles: validateProfiles(source.agentProfiles),
+    cardDefaults: validateCardDefaults(source.cardDefaults),
     agyTrustedDirectories: stringArray(source.agyTrustedDirectories, []),
     autoOpenCardBoard: source.autoOpenCardBoard !== false,
     machines: validateMachines(source.machines),

@@ -84,14 +84,18 @@ test("level format rejects injection characters", () => {
     assert.ok(levelArgsFor("codex", level).ok, level);
 });
 
-test("level: agy and pi (no confirmed parameter) reject it", () => {
-  for (const kind of ["agy", "pi"])
-    assert.match(error(`:${kind}::high`), /沒有已確認的推理強度/);
+test("level: agy maps to --effort; pi (no confirmed parameter) rejects it", () => {
+  const agy = resolve(":agy::high");
+  assert.ok(agy.ok);
+  assert.deepEqual(agy.value.args, ["--effort", "high"]);
+  assert.match(error(":pi::high"), /沒有已確認的推理強度/);
 });
 
-test("model: no modelFlag for agy/pi, existing rules, all control characters", () => {
-  for (const kind of ["agy", "pi"])
-    assert.match(error(`:${kind}:some-model`), /modelFlag/);
+test("model: agy uses --model; pi rejects modelFlag; existing rules and control characters", () => {
+  const agy = resolve(":agy:gemini-4-neon-medium:medium");
+  assert.ok(agy.ok);
+  assert.deepEqual(agy.value.args, ["--model", "gemini-4-neon-medium", "--effort", "medium"]);
+  assert.match(error(":pi:some-model"), /modelFlag/);
   assert.ok(resolve(":agy").ok);
   error(`::${"m".repeat(201)}`);
   error("::--evil");
@@ -190,7 +194,7 @@ test("invalid specs fail before a pane is opened", async () => {
   const { port, calls } = fakePort();
   const run = (spec: string, deps = baseDeps(port)) =>
     runAgentStart(deps, { spec });
-  for (const spec of ["::opus:--x", ":agy::high", ":pi:m", "nowhere:codex"])
+  for (const spec of ["::opus:--x", ":pi::high", ":pi:m", "nowhere:codex"])
     await assert.rejects(run(spec), Error, spec);
   await assert.rejects(run("agy-machine:codex"), /只能在選定 Agent 所在的機器/);
   await assert.rejects(
@@ -319,7 +323,7 @@ test("handleCommand runs agent start", async () => {
     "-c",
     "model_reasoning_effort=high",
   ]);
-  await assert.rejects(start(":agy::high"), /沒有已確認的推理強度/);
+  await assert.rejects(start(":pi::high"), /沒有已確認的推理強度/);
 });
 
 // ISSUE-115
