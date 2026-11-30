@@ -920,7 +920,7 @@ test("卡片文字入口 parseCard：pi 的 roles 接受 off 作為 level，其�
   });
   assert.ok(serialized.ok);
   if (!serialized.ok) return;
-  const parsed = parseCard(serialized.text, "REQ-20261130-pi-off.md");
+  const parsed = parseCard(serialized.text, `${card.id}.md`);
   assert.ok(parsed.ok);
   if (!parsed.ok) return;
   assert.deepEqual(parsed.card.roles, {

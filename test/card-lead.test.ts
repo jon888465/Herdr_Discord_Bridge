@@ -75,13 +75,13 @@ test("卡片解析：lead 寫成四段時 lead 仍是 agent 種類（舊程式�
     assert.ok(text.ok && /^lead: agy$/m.test(text.text));
   }
   assert.equal(parseCard(card("agy-machine:agy:neon:turbo"), "REQ-20261127-lead.md").ok, false);
-  const piOff = parseCard(card(":pi:m:off"), "REQ-20261130-pi-off.md");
+  const piOff = parseCard(card(":pi:m:off"), "REQ-20261127-lead.md");
   assert.ok(piOff.ok);
   if (piOff.ok) {
     assert.equal(piOff.card.lead, "pi");
     assert.deepEqual(piOff.card.leadSpec, { agent: "pi", model: "m", effort: "off" });
   }
-  assert.equal(parseCard(card(":codex:m:off"), "REQ-20261130-codex-off.md").ok, false);
+  assert.equal(parseCard(card(":codex:m:off"), "REQ-20261127-lead.md").ok, false);
 });
 
 // 實際的 cardRoleContext：machineIds 含所有設定的 machine；斷線的 machine 會被排除出 remoteMachines（ISSUE-223）。
