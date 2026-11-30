@@ -7,7 +7,8 @@
 //   lead: machine:agent:model      再加 model
 //   lead: machine:agent:model:effort  再加 effort；model 不可含冒號（與 `roles` 不同，見設計文件 §3 B）
 
-import { CARD_MODEL, ROLE_EFFORTS, roleError, type RoleContext } from "./card-role-assignment.js";
+import { validateProfiles, type AgentProfile } from "./agent-pool.js";
+import { assertFreshProfile, CARD_MODEL, ROLE_EFFORTS, roleError, type RoleContext } from "./card-role-assignment.js";
 
 export const LEAD_KINDS = ["claude", "codex", "agy", "pi"] as const;
 export type LeadKind = (typeof LEAD_KINDS)[number];
@@ -59,16 +60,40 @@ export function formatLead(spec: LeadSpec): string {
 }
 
 /**
- * 撿卡前檢查（第 1 階段）。順序重要：實際的 `cardRoleContext` 在 machine 斷線時會把它從 `remoteMachines` 排除（ISSUE-223），
+ * 撿卡前檢查。順序重要：實際的 `cardRoleContext` 在 machine 斷線時會把它從 `remoteMachines` 排除（ISSUE-223），
  * 所以斷線要先於「有沒有開放」判斷。拒絕訊息不帶 machine 名稱的分類由 `card-notify` 處理。
- * 本機（沒寫或 `local`）：model／effort 的指定在第 4 階段才支援，先拒絕；只有種類時什麼都不擋。
+ * 本機（沒寫或 `local`）：只有種類時不擋（回傳 undefined）；指定 model／effort 時依 `agentProfiles`
+ * 允許清單驗證並回傳對應的 profile（ISSUE-231），找不到或 CLI 不支援 level 一律 fail-closed。
  * 遠端：通過所有檢查後仍拒絕（尚未實作），**不啟動任何東西、不 fallback 本機**。
  */
-export function preflightLead(spec: LeadSpec, context: RoleContext): void {
+export function preflightLead(spec: LeadSpec, context: RoleContext): AgentProfile | undefined {
   const machine = spec.machine ?? "local";
   if (machine === "local") {
-    if (spec.model || spec.effort) roleError("lead", "model／effort 指定尚未支援（ISSUE-225 第 4 階段）");
-    return;
+    if (!spec.model && !spec.effort) return undefined;
+    const kindProfiles = context.profiles.filter((p) => p.kind === spec.agent);
+    if (!kindProfiles.length)
+      roleError("lead", `agent ${spec.agent} 沒有已配置的 profile（指定 model／level 須在 agentProfiles 允許清單）`);
+    const modelMatches = kindProfiles.filter((p) => !spec.model || p.model === spec.model);
+    if (!modelMatches.length)
+      roleError("lead", `不合法 model ${spec.model}（須在同 kind 已配置 profile 的允許清單）`);
+    const matches = modelMatches.filter((p) => !spec.effort || p.level === spec.effort);
+    if (!matches.length)
+      roleError("lead", `不合法 level ${spec.effort}（須有同 kind、model 相符且設了 level: ${spec.effort} 的 profile；agentProfiles 要加 level 欄位）`);
+    let chosen = matches.find((p) => p.default);
+    if (!chosen) {
+      const levels = new Set(matches.map((p) => p.level ?? ""));
+      if (!spec.effort && matches.length > 1 && levels.size > 1)
+        roleError(
+          "lead",
+          `model ${spec.model ?? spec.agent} 有多個不同 level 的 profile，請明確指定 level 或在其中一個設 default: true`,
+        );
+      chosen = matches[0]!;
+    }
+    const [validated] = validateProfiles([chosen]);
+    assertFreshProfile(validated!);
+    if (validated!.model && (!CARD_MODEL.test(validated!.model) || !validated!.modelFlag))
+      roleError("lead", `profile ${validated!.id} 的 model／modelFlag 不合法`);
+    return structuredClone(validated!);
   }
   if (!context.machineIds.includes(machine)) roleError("lead", `不存在 machine ${machine}`);
   if (context.isDisconnected?.(machine)) roleError("lead", `machine 已斷線（${machine}），不會 fallback 到本機，連線後再重試`);
@@ -76,4 +101,15 @@ export function preflightLead(spec: LeadSpec, context: RoleContext): void {
   if (!remote || !remote.lead || !remote.kinds.includes(spec.agent)) roleError("lead", `machine 未開放遠端 Lead（${machine}）`);
   if (!remote.hook) roleError("lead", `machine 沒有設定 hookSocket，不能當 Lead（${machine}）`);
   roleError("lead", "遠端 Lead 尚未實作（ISSUE-225 第 2 階段）");
+}
+
+/** 依本機 LeadSpec 產生 CLI 啟動參數（modelFlag＋model 與含 level 的 profile args）；無 model／effort 回傳空陣列。 */
+export function leadLaunchArgs(spec: LeadSpec | undefined, context: RoleContext): string[] {
+  if (!spec) return [];
+  const profile = preflightLead(spec, context);
+  if (!profile) return [];
+  return [
+    ...(profile.model && profile.modelFlag ? [profile.modelFlag, profile.model] : []),
+    ...(profile.args ?? []),
+  ];
 }

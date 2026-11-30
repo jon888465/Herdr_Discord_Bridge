@@ -1,5 +1,25 @@
 # Known Issues
 
+## ISSUE-231：設定檔支援預設 Lead、各角色預設 agent／model／level 與 `agentProfiles[].default`
+
+2026-11-30。狀態：**已修正、待驗收**（原始碼、build、lint、完整單元測試與 Claude 唯讀 code review 完成；尚未部署、未重啟 bridge、尚未實機驗收）。需求卡：`REQ-20261130-default-role-config`（plugin 狀態目錄，不在 repo）。
+
+**背景與目標：**卡片若未指定 `lead` 或 `roles`，或只指定 agent（如 `codex`）省略 `model`／`level`，Worker 可能啟用到高耗 token 模型搭配高 reasoning level 迅速耗盡額度。使用者決定放 `config.json`，與 `agentProfiles` 結合：以 `agentProfiles[].default: true` 指定每個 `kind` 的預設 `model`／`level`，以 `cardDefaults`（四段字串 `machine:agent:model:level`）指定預設 `lead` 與六角色 `roles`，並一併支援本機 Lead 帶 `model`／`level` 與 `agy` 的 `--model`／`--effort`。
+
+**實作範圍（2026-11-30）：**
+- `src/agent-pool.ts`：`AgentProfile` 新增選填 `default?: boolean`（每個 `kind` 至多一個，重複或非布林於驗證時拒絕）、`defaultProfileFor`；`agy` 補上預設 `modelFlag: "--model"`。
+- `src/cli-adapter.ts`：`antigravityAdapter`（`agy`）補上 `levelArgs: (level) => ["--effort", level]`；`pi` 維持拒絕。
+- `src/card-defaults.ts`（新）：`validateCardDefaults`、`effectiveCardRoles`（卡片覆寫 `cardDefaults.roles`，省略 `model`／`level` 時套用已開放給該角色的 `agentProfiles[].default`）、`effectiveCardLead`（優先序：`card.lead` > `cardDefaults.lead` > `policy.yml` `autopick_lead`；本機省略 `model`／`effort` 時套用 `default: true` profile）、`sameCardRoles`（鍵順序無關比對）。
+- `src/config.ts`：`Config.cardDefaults` 載入並透過 `validateCardDefaults` 驗證。
+- `src/card-lead.ts`：`preflightLead` 支援本機 Lead 依 `agentProfiles` 允許清單驗證 `model`／`effort`（同 `model` 多個不同 `level` 且無 `default: true` 時 fail-closed 拒絕），並新增 `leadLaunchArgs`。遠端 Lead 維持 ISSUE-225 第 1 階段檢查（尚未實作啟動）。
+- `src/autopick.ts`、`src/autopick-wiring.ts`、`src/card-worktree-flow.ts`、`src/card-command.ts`、`src/main.ts`：串接 `cardDefaults` 與 `leadArgs`（含 worktree、readonly 與手動 `card assign --worktree`）；無 `card.roles` 的 coding 卡在建 worktree 前即執行 `validateRoleCard` 預檢；`readonly` 卡不套用 `cardDefaults.roles`；有有效角色時 `card loop` 不傳 `--agent` 覆寫預設 `reviewer`；`validateJob` 與 `startTask` 使用順序無關比對並檢查 `leadSpec` 變更。
+
+**Claude 唯讀 Code Review（2026-11-30，Sonnet）與修正：**審查指出 `card-command.ts` 無 `card.roles` 時略過預檢、`card-lead.ts` 同 model 多 level 時取第一筆可能誤選高 level、`validateJob` 無 roles 時提早 return 漏檢查 `leadSpec`、`startTeamTask` 未排除 `readonly` 卡、未開放給角色的 `default: true` profile 可能誤觸錯誤，以及手動 `card assign --worktree` 未套用 `default` profile。以上項目均已於同輪修正並補上回歸測試。
+
+**測試（2026-11-30，本機，`npm run build`、`npm run lint`（302 個 TypeScript 檔）通過）：**完整測試 2398 項，2397 通過、0 失敗、1 跳過。新增 `test/card-defaults.test.ts` 10 項；同步更新 `test/role-effort.test.ts`、`test/agent-launch.test.ts`（`agy` 支援 `--model`／`--effort`，`pi` 維持拒絕）與 `test/card-lead.test.ts`（本機 Lead 改由 `agentProfiles` 允許清單驗證）。
+
+**未驗證／限制：**尚未部署或重啟執行中的 bridge；尚未以真實沙盒卡在 Discord／Herdr／CLI 實機驗收（無 `lead`／`roles` 的卡自動套用 `cardDefaults`、部分覆寫、錯誤 `level` 撿前拒絕）；`agy` 的 `--model` 與 `--effort` 搭配含 effort 後綴的 model id（如 `gemini-4-neon-medium`）尚未實機啟動驗證；遠端 Lead 啟動仍待 ISSUE-225 後續階段；`pi` 仍不支援 `level`。**下一步：**審閱 diff 後決定是否 commit／重啟 bridge，並在沙盒 repo 跑一張無 `lead`／`roles` 的卡與一張 `agy` model／effort 實機驗證。
+
 ## ISSUE-230：卡片 `roles` 的鍵順序與 bridge 寫回的標準順序不同時，撿卡被誤判為「角色宣告改變」
 
 2026-11-27。狀態：**待修正（根因已確認、已重現）**。

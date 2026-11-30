@@ -16,6 +16,8 @@ export interface AgentProfile {
   modelFlag?: string;
   /** 推理強度（ISSUE-229）：驗證時換成該 CLI 的啟動參數併入 `args`；卡片 `roles` 的第四段與它比對。 */
   level?: string;
+  /** 該 kind 的預設 profile（ISSUE-231）：卡片或角色只指定 agent、省略 model／level 時自動套用；每個 kind 至多一個。 */
+  default?: boolean;
   args?: string[];
   capabilities?: string[];
 }
@@ -41,6 +43,7 @@ export function validateProfiles(value: unknown): AgentProfile[] {
   if (!Array.isArray(value) || value.length > 64)
     throw new Error("agentProfiles must be an array of at most 64 profiles");
   const ids = new Set<string>();
+  const defaultKinds = new Set<string>();
   return value.map((raw) => {
     if (!raw || typeof raw !== "object")
       throw new Error("invalid Agent profile");
@@ -53,6 +56,13 @@ export function validateProfiles(value: unknown): AgentProfile[] {
       throw new Error("Agent profile IDs must be unique lowercase names");
     if (typeof p.kind !== "string" || !/^[a-z][a-z0-9_-]*$/.test(p.kind))
       throw new Error(`invalid kind for profile ${p.id}`);
+    if (p.default !== undefined && typeof p.default !== "boolean")
+      throw new Error(`invalid default flag for profile ${p.id}`);
+    if (p.default) {
+      if (defaultKinds.has(p.kind))
+        throw new Error(`duplicate default Agent profile for kind ${p.kind}`);
+      defaultKinds.add(p.kind);
+    }
     for (const list of [p.args, p.capabilities])
       if (
         list !== undefined &&
@@ -73,7 +83,11 @@ export function validateProfiles(value: unknown): AgentProfile[] {
       throw new Error(`invalid model for profile ${p.id}`);
     const modelFlag =
       p.modelFlag ??
-      (p.kind === "codex" ? "-m" : p.kind === "claude" ? "--model" : undefined);
+      (p.kind === "codex"
+        ? "-m"
+        : p.kind === "claude" || p.kind === "agy"
+          ? "--model"
+          : undefined);
     if (
       (p.model && !modelFlag) ||
       (modelFlag && !/^--?[a-z][a-z-]*$/.test(modelFlag))
@@ -96,10 +110,19 @@ export function validateProfiles(value: unknown): AgentProfile[] {
       model: p.model,
       modelFlag,
       ...(p.level !== undefined ? { level: p.level } : {}),
+      ...(p.default ? { default: true } : {}),
       args,
       capabilities: p.capabilities ?? [],
     };
   });
+}
+
+/** 取得某個 kind 在 agentProfiles 裡標記 `default: true` 的預設 profile（沒有回傳 undefined）。 */
+export function defaultProfileFor(
+  profiles: readonly AgentProfile[],
+  kind: string,
+): AgentProfile | undefined {
+  return profiles.find((p) => p.kind === kind && p.default);
 }
 
 /** Persisted team permissions and session identities; release preserves CLI context. */

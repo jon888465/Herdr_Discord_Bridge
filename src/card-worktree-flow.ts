@@ -45,8 +45,11 @@ export interface PrepareDeps {
     paneId: string;
     kind: string;
     name: string;
+    args?: string[];
     cwd?: string;
   }): Promise<AgentRecord>;
+  /** 傳給新 worktree Lead 的啟動參數（例如 model／level，ISSUE-231）。 */
+  leadArgs?: string[];
   /**
    * 啟動回來時 Agent 還在初始化（例如 codex 先是 working）或卡在已知更新提示（blocked，可跳過）時，等它就緒；
    * 沒有提供就維持只看啟動回傳的狀態。逾時或仍 blocked 時回傳 undefined，沿用原本「還沒準備好、不啟動任務」的處理。
@@ -133,6 +136,7 @@ export async function prepareCardWorktree(
       paneId: created.rootPaneId,
       kind,
       name: agentNameForCard(cardId),
+      ...(deps.leadArgs?.length ? { args: deps.leadArgs } : {}),
       cwd: created.path,
     });
   } catch (error) {

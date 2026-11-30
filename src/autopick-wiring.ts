@@ -23,6 +23,8 @@ export const AUTOPICK_USER = "autopick";
 export interface WorktreeSource {
   repoPath: string;
   kind: string;
+  /** 本機 Lead 的額外啟動參數（modelFlag／model／level args，ISSUE-231）。 */
+  args?: string[];
 }
 
 /** 給 `prepareCardWorktree` 用的來源紀錄：它只讀工作目錄與種類，不需要真的有一個執行中的 agent。 */
@@ -41,6 +43,8 @@ export function sourceLeadRecord(source: WorktreeSource): AgentRecord {
 
 export interface AutopickWiringDeps {
   validateJob?: (job: AutopickJob) => void;
+  /** 依有效 Lead 解析啟動參數（model／level）；未提供或空陣列時不加參數。 */
+  leadArgs?: (job: AutopickJob) => string[] | undefined;
   /** 有提供時，worktree 卡的來源 workspace 不啟動 agent，改把來源登記起來（readonly 卡仍照舊啟動 Lead）。 */
   registerWorktreeSource?: (cardId: string, source: WorktreeSource) => void;
   port: AgentStartPort;
@@ -100,11 +104,13 @@ export function createAutopickSteps(deps: AutopickWiringDeps): AutopickSteps {
       if (!stat.isDirectory())
         throw new Error(`repo 路徑不是資料夾：${job.repoPath}`);
 
+      const launchArgs = deps.leadArgs?.(job) ?? [];
       if (job.card.mode !== "readonly" && deps.registerWorktreeSource) {
         // 有 worktree 的卡：不開來源 workspace、不啟動 agent；真正的 Lead 由 `card assign --worktree` 在 worktree workspace 啟動。
         deps.registerWorktreeSource(job.card.id, {
           repoPath: job.repoPath,
           kind: job.lead,
+          ...(launchArgs.length ? { args: launchArgs } : {}),
         });
         return { close: async () => {} };
       }
@@ -154,6 +160,7 @@ export function createAutopickSteps(deps: AutopickWiringDeps): AutopickSteps {
           paneId,
           kind: job.lead,
           name: `hdb-autopick-${randomUUID().slice(0, 8)}`,
+          ...(launchArgs.length ? { args: launchArgs } : {}),
           cwd: job.repoPath,
         });
         const ready = await waitUntilReady(

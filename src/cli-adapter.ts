@@ -526,7 +526,10 @@ const codexAdapter = new CodexCliAdapter(["› ", "❯ "], "/model", (level) => 
   "-c",
   `model_reasoning_effort=${level}`,
 ]);
-const antigravityAdapter = new MarkerCliAdapter(["> "]);
+const antigravityAdapter = new MarkerCliAdapter(["> "], "/model", (level) => [
+  "--effort",
+  level,
+]);
 const opencodeAdapter = new MarkerCliAdapter(["> "]);
 const genericAdapter = new MarkerCliAdapter([
   "› ",

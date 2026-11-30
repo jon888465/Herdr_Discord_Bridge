@@ -39,20 +39,41 @@
   ],
   // Profiles are definitions, not running panes. Enable them per workspace with team select.
   // Model names must be supported by your installed CLI/account; no model is forced here.
+  // Set `"default": true` on at most one profile per kind so cards/roles that specify only an agent
+  // (e.g. `codex` or `local:codex`) automatically inherit that kind's default model and level (ISSUE-231).
   "agentProfiles": [
     {
       "id": "helper",
       "kind": "codex",
+      "model": "gpt-6.2-astra",
+      "level": "low",
+      "default": true,
       "args": [],
       "capabilities": ["implementation", "analysis"],
     },
     {
       "id": "reviewer",
-      "kind": "codex",
+      "kind": "claude",
+      "model": "sonnet",
+      "level": "medium",
+      "default": true,
       "args": [],
       "capabilities": ["review"],
     },
   ],
+  // Optional defaults for cards that omit `lead` or `roles` (ISSUE-231).
+  // Uses the same `machine:agent:model:level` syntax as card frontmatter.
+  // "cardDefaults": {
+  //   "lead": "local:codex:gpt-6.2-astra:medium",
+  //   "roles": {
+  //     "implement": "local:codex:gpt-6.2-astra:low",
+  //     "diagnose": "local:claude:sonnet:low",
+  //     "review": "local:claude:sonnet:medium",
+  //     "verify": "local:codex:gpt-6-luna:low",
+  //     "reviewer": "local:claude:sonnet:medium",
+  //     "fixer": "local:codex:gpt-6.2-astra:low",
+  //   },
+  // },
   // 本機 agy 的工作目錄正好等於這裡的路徑時，bridge 會把它補進 agy 的信任清單（不自動移除；不含上層、子目錄、家目錄）。
   // 這等於替整個資料夾預先信任，請只列你自己確認過的目錄。預設空。
   "agyTrustedDirectories": [],

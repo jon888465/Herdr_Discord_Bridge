@@ -9,8 +9,11 @@
 // 這個模組只放邏輯（選卡、依序執行、停止條件），所有外部動作都經注入的 `AutopickSteps`，
 // 由接線層（main.ts）決定怎麼開 Lead、怎麼下指令。
 
+import type { AgentProfile } from "./agent-pool.js";
 import type { Card } from "./card.js";
+import { effectiveCardLead } from "./card-defaults.js";
 import type { CardEvent } from "./card-events.js";
+import type { LeadSpec } from "./card-lead.js";
 import {
   autopickFor,
   type AutopickLead,
@@ -26,6 +29,16 @@ export interface AutopickJob {
   level: PolicyLevel;
   lead: AutopickLead;
   leadSelection?: "card" | "policy";
+  /** 有效 Lead 的完整指定（含 machine／model／effort）；未指定 model／effort 的本機 Lead 為 undefined。 */
+  leadSpec?: LeadSpec;
+  /** 本卡是否有有效的角色預設（卡片 roles 或 config.json cardDefaults.roles）。 */
+  hasEffectiveRoles?: boolean;
+}
+
+export interface AutopickDefaults {
+  defaultLead?: LeadSpec;
+  hasDefaultRoles?: boolean;
+  profiles?: readonly AgentProfile[];
 }
 
 /** 卡片宣告的專案：`projects`（bridge 寫入）優先，其次舊的 `project` 欄位。 */
@@ -42,7 +55,8 @@ export function pickNext(
   cards: Card[],
   skip: ReadonlySet<string> = new Set(),
   leadGate?: LeadGate,
-  roleGate?: (card: Card) => string | undefined,
+  roleGate?: (card: Card, leadSpec?: LeadSpec) => string | undefined,
+  defaults?: AutopickDefaults,
 ): AutopickJob | undefined {
   const ordered = [...cards]
     .filter(
@@ -53,20 +67,33 @@ export function pickNext(
         ? a.id.localeCompare(b.id)
         : a.created.localeCompare(b.created),
     );
+  const cardDefaults = defaults?.defaultLead
+    ? { leadKind: defaults.defaultLead.agent, lead: defaults.defaultLead }
+    : undefined;
   for (const card of ordered)
     for (const project of declaredProjects(card)) {
       const enabled = autopickFor(policy, project);
+      if (!enabled) continue;
+      const effective = effectiveCardLead(
+        card,
+        enabled.lead,
+        cardDefaults,
+        defaults?.profiles ?? [],
+      );
       if (
-        enabled &&
-        !leadRejection(policy, card, leadGate) &&
-        !roleGate?.(card)
+        !leadRejection(policy, card, leadGate, defaults?.defaultLead?.agent) &&
+        !roleGate?.(card, effective.spec)
       )
         return {
           card,
           project,
           ...enabled,
-          lead: card.lead ?? enabled.lead,
-          leadSelection: card.lead ? "card" : "policy",
+          lead: effective.kind,
+          leadSelection: effective.selection,
+          ...(effective.spec ? { leadSpec: effective.spec } : {}),
+          ...(card.roles || (card.mode !== "readonly" && defaults?.hasDefaultRoles)
+            ? { hasEffectiveRoles: true }
+            : {}),
         };
     }
   return undefined;
@@ -91,10 +118,11 @@ export function leadRejection(
   policy: Policy,
   card: Card,
   leadGate?: LeadGate,
+  defaultLeadKind?: AutopickLead,
 ): string | undefined {
   const picked = eligibleAutopickProject(policy, card);
   if (!picked) return undefined;
-  const selected = card.lead ?? picked.lead;
+  const selected = card.lead ?? defaultLeadKind ?? picked.lead;
   if (!(policy.autopickLead ?? ["claude"]).includes(selected))
     return `Lead「${selected}」不在政策候選清單內，不撿這張卡`;
   const closed = leadGate?.(selected);
@@ -277,7 +305,7 @@ export async function runAutopick(
     step = "loop";
     const loop = await steps.loop(
       id,
-      job.card.roles ? "" : reviewerFor(job.lead),
+      job.card.roles || job.hasEffectiveRoles ? "" : reviewerFor(job.lead),
     );
     log.push("loop");
     if (!loop.merged)
@@ -300,7 +328,9 @@ export interface AutopickerDeps {
   /** Lead 種類的開放條件（agy、pi 要先在 config.json 宣告）；沒提供就不檢查。 */
   leadGate?: LeadGate;
   /** Lead 尚未開放時，每張卡只通知一次。 */
-  roleGate?: (card: Card) => string | undefined;
+  roleGate?: (card: Card, leadSpec?: LeadSpec) => string | undefined;
+  /** config.json 的 cardDefaults 與 agentProfiles，供解析有效 Lead 與角色預設。 */
+  defaults?: AutopickDefaults;
   onRejected?(card: Card, reason: string): unknown;
 }
 
@@ -321,11 +351,25 @@ export function createAutopicker(deps: AutopickerDeps) {
       const loaded = deps.policy();
       if (loaded.status !== "loaded") return undefined;
       const cards = deps.readyCards();
+      const cardDefaults = deps.defaults?.defaultLead
+        ? { leadKind: deps.defaults.defaultLead.agent, lead: deps.defaults.defaultLead }
+        : undefined;
       for (const card of cards) {
-        if (!eligibleAutopickProject(loaded.policy, card)) continue;
+        const picked = eligibleAutopickProject(loaded.policy, card);
+        if (!picked) continue;
+        const effective = effectiveCardLead(
+          card,
+          picked.lead,
+          cardDefaults,
+          deps.defaults?.profiles ?? [],
+        );
         const reason =
-          leadRejection(loaded.policy, card, deps.leadGate) ??
-          deps.roleGate?.(card);
+          leadRejection(
+            loaded.policy,
+            card,
+            deps.leadGate,
+            deps.defaults?.defaultLead?.agent,
+          ) ?? deps.roleGate?.(card, effective.spec);
         // 以卡片加原因當 key：政策每次掃描都重讀，原因換了要重新通報。
         const key = `${card.id}\n${reason}`;
         if (reason && !rejected.has(key)) {
@@ -338,6 +382,7 @@ export function createAutopicker(deps: AutopickerDeps) {
         attempted,
         deps.leadGate,
         deps.roleGate,
+        deps.defaults,
       );
       if (!job) return undefined;
       attempted.add(job.card.id);
