@@ -2,7 +2,7 @@
 
 ## ISSUE-232：`pi` 支援 `level`（`--thinking`）與預設 `modelFlag`（`--model`）
 
-2026-11-30。狀態：**已修正、待實機驗收**（原始碼、測試、Claude 唯讀 code review 與本機 build／lint／單元測試完成；尚未部署、未重啟 bridge，Discord／Herdr／真實 `pi` 端到端驗收尚未完成）。需求卡：`REQ-20261130-pi-level-support`。
+2026-11-30。狀態：**已驗收（範圍有限，見下方實機驗收）**（`wubuntu:pi:gpt-6-sol:low` 使用 `pi-acc-codex-ee1` 已實機完成 L0 沙盒卡 `impl-1`／`review-1`／`verify-1` 至 `committed`；`pi-inkling-local`、`off`、本機 `pi` Lead／`agent start` 與 L1／L2 PR 角色尚未實機驗收）。需求卡：`REQ-20261130-pi-level-support`。
 
 **使用者可見症狀與預期行為：**`pi` 設 `level` 時會在 `validateProfiles`、`agent start`、`preflightRoles` 與 `preflightLead` 被拒絕，且 `agentProfiles` 中 `kind: "pi"` 若未顯式指定 `modelFlag` 也會被拒絕；卡片角色／Lead 寫 `:pi:m:off` 時無法將 `off` 拆成 `level`。預期應依 2026-11-30 本機 `pi 1.3.0`（`pi --help`：`--model <pattern>`、`--provider <name>`、`--thinking <level>` 支援 `off, minimal, low, medium, high, xhigh, max`）與 `wubuntu` `pi 1.6.1` 實測支援 `--model` 作為預設 `modelFlag`（顯式指定者優先），並將 `level` 轉為 `--thinking <level>`，維持字串型別與 `LEVEL_FORMAT` 的 fail-closed 驗證、總 `args` 長度上限（≤32）與 `--thinking`／`level` 衝突檢查。
 
@@ -19,11 +19,15 @@
 - `npm run build`、`npm run lint`（302 個 TypeScript 檔）通過；`npm test` 2405 項，2404 通過、0 失敗、1 跳過。
 - Claude（Sonnet）唯讀 code review 完成並已修正測試檔名不符與文件狀態紀錄。
 
-**未驗證／下一步：**尚未部署或重啟 bridge，並待於實機環境完成 `pi`（含 `--model`、`--thinking`、`--provider`）、Herdr 與 Discord 的端到端驗收。
+**實機測試（2026-11-30，bridge `2fc721b`（PR #416），`scripts/run.sh -r --no-hooks` 已重啟部署）：**
+- **啟動參數驗證（沙盒卡 `REQ-20261130-pi-level-verify`，`wubuntu:pi:gpt-6.1-sol:low`）：**派送 `impl-1` 至 `wubuntu:wP:p1` 時，`pi 1.6.1` 畫面底列顯示 `(openai-codex) gpt-6.1-sol • low`，確認預設 `modelFlag: "--model"` 與 `level: "low"` → `--thinking low` 在遠端 `wubuntu` 實機生效（該輪因 `openai-codex` 未登入而未完成寫檔）。
+- **端到端實機驗收（2026-11-30 08:00–08:03 UTC，沙盒卡 `REQ-20261130-pi-level-verify2`，`local:hdb-write-sandbox` L0，`roles: {implement: "wubuntu:pi:gpt-6-sol:low", review: "wubuntu:pi:gpt-6-sol:low", verify: "wubuntu:pi:gpt-6-sol:low"}`）：通過。**`config.json` 的 `pi-wubuntu-codex` 改用 `provider: pi-acc-codex-ee1`、`model: gpt-6-sol`、`level: low`（無顯式 `modelFlag`、無手寫 `--thinking`）後，完整通過 `impl-1`（遠端套用 1 檔 `commit 89fced03b9ae`）、`review-1`、`verify-1`（三角色皆記 `pi（gpt-6-sol）；machine=wubuntu；v=2,s=C,ss=CCC,me=L`，均經 `hook Stop` 回傳）並完成到 `committed`（`status: done`）；沙盒 worktree、分支與暫存卡已清理。
+
+**未驗證／限制（範圍）：**僅 1 個 L0 遠端 `wubuntu:pi` 樣本；`pi-inkling-local`（LM Studio）、`off`（`--thinking off`）、本機 `pi` Lead／`agent start` 與 L1／L2 PR `reviewer`／`fixer` 皆尚未實機驗收。
 
 ## ISSUE-231：設定檔支援預設 Lead、各角色預設 agent／model／level 與 `agentProfiles[].default`
 
-2026-11-30。狀態：**已修正、待驗收**（原始碼、build、lint、完整單元測試與 Claude 唯讀 code review 完成；尚未部署、未重啟 bridge、尚未實機驗收）。需求卡：`REQ-20261130-default-role-config`（plugin 狀態目錄，不在 repo）。
+2026-11-30。狀態：**已驗收（範圍有限，見下方實機驗收）**（PR #415 `8e0e1f4` 已合併並以 `scripts/run.sh -r --no-hooks` 重啟 bridge 部署；1 個無 `lead`／`roles` 沙盒卡樣本已實機驗證預設 Lead、遠端 `agy` `--model`／`--effort`、遠端 `codex` 自動套用 `default: true` 與顯式 `medium`）。需求卡：`REQ-20261130-default-role-config`（plugin 狀態目錄，不在 repo）。
 
 **背景與目標：**卡片若未指定 `lead` 或 `roles`，或只指定 agent（如 `codex`）省略 `model`／`level`，Worker 可能啟用到高耗 token 模型搭配高 reasoning level 迅速耗盡額度。使用者決定放 `config.json`，與 `agentProfiles` 結合：以 `agentProfiles[].default: true` 指定每個 `kind` 的預設 `model`／`level`，以 `cardDefaults`（四段字串 `machine:agent:model:level`）指定預設 `lead` 與六角色 `roles`，並一併支援本機 Lead 帶 `model`／`level` 與 `agy` 的 `--model`／`--effort`。
 
@@ -39,7 +43,14 @@
 
 **測試（2026-11-30，本機，`npm run build`、`npm run lint`（302 個 TypeScript 檔）通過）：**完整測試 2398 項，2397 通過、0 失敗、1 跳過。新增 `test/card-defaults.test.ts` 10 項；同步更新 `test/role-effort.test.ts`、`test/agent-launch.test.ts`（`agy` 支援 `--model`／`--effort`，`pi` 維持拒絕）與 `test/card-lead.test.ts`（本機 Lead 改由 `agentProfiles` 允許清單驗證）。
 
-**未驗證／限制：**尚未部署或重啟執行中的 bridge；尚未以真實沙盒卡在 Discord／Herdr／CLI 實機驗收（無 `lead`／`roles` 的卡自動套用 `cardDefaults`、部分覆寫、錯誤 `level` 撿前拒絕）；`agy` 的 `--model` 與 `--effort` 搭配含 effort 後綴的 model id（如 `gemini-4-neon-medium`）尚未實機啟動驗證；遠端 Lead 啟動仍待 ISSUE-225 後續階段；`pi` 仍不支援 `level`。**下一步：**審閱 diff 後決定是否 commit／重啟 bridge，並在沙盒 repo 跑一張無 `lead`／`roles` 的卡與一張 `agy` model／effort 實機驗證。
+**實機驗收（2026-11-30 06:14–06:23 UTC，bridge `8e0e1f4`（PR #415），沙盒 repo `local:hdb-write-sandbox` L0，沙盒卡 `REQ-20261130-defaults-verify`，刻意不寫 `lead` 與 `roles`）：**
+- **預設本機 Lead（`cardDefaults.lead: "local:claude"`＋`claude` `default: true`）：通過。**`role_assigned` 記 `lead：claude；machine=local；leadSelection=policy`，本機 `ps` 確認程序實際以 `claude --model sonnet --effort medium` 啟動（pane `w5G:p1`，`hook Stop` 正常回傳）。
+- **遠端 `implement`（`cardDefaults.roles.implement: "agy-pod:agy:gemini-4-hydrogen-medium:medium"`）：通過。**`role_assigned` 記 `impl-1：agy（gemini-4-hydrogen-medium）；machine=agy-pod；v=2,cr=i,s=C,ss=CCC,me=L`；`agy-pod` 成功以 `--model gemini-4-hydrogen-medium --effort medium` 啟動、建立 `docs/defaults-verify-20261130.txt`（內容 `defaults-ok-20261130`）、回傳 `hook Stop` 並由 bridge 套用 commit `ef77d4b58df7`。
+- **遠端 `verify`（`cardDefaults.roles.verify: "wubuntu:codex"`＋`codex-luna-low` `default: true`）：通過。**省略 `model`／`level` 自動補成 `gpt-6-luna:low`，`role_assigned` 記 `verify-1`/`verify-2：codex（gpt-6-luna）；machine=wubuntu；v=2,cr=v,s=C,ss=CCC,me=L`，hook Stop 正常回傳。
+- **遠端 `review`（`cardDefaults.roles.review: "wubuntu:codex:gpt-6.2-astra:medium"`）：通過。**`role_assigned` 記 `review-1`/`review-2`/`review-3：codex（gpt-6.2-astra）；machine=wubuntu；v=2,cr=r,s=C,ss=CCC,me=L`，hook Stop 正常回傳。
+- **備註：**該沙盒卡最後因驗收條件寫成「`git status --short` 顯示該新增檔案」，但遠端 `implement` 已由 bridge 自動 commit 導致工作樹乾淨，使 `review` 標記 `unhandled findings` 停在 task 階段（非 `ISSUE-231` 缺陷）；沙盒 worktree、分支與暫存卡已清理。
+
+**未驗證／限制（範圍）：**僅 1 個 L0 樣本；`diagnose`（`local:claude`）、PR 階段 `reviewer`／`fixer`（L1／L2 `card loop`）、卡片部分覆寫單一角色、錯誤 `level` 撿卡前拒絕、以及手動 `card assign --worktree` 套用 `default: true` 皆尚無實機樣本（僅單元測試覆蓋）；遠端 Lead 啟動仍待 ISSUE-225 後續階段；`pi` 仍不支援 `level`。
 
 ## ISSUE-230：卡片 `roles` 的鍵順序與 bridge 寫回的標準順序不同時，撿卡被誤判為「角色宣告改變」
 
