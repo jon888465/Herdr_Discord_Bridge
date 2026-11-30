@@ -435,6 +435,10 @@ class PiCliAdapter implements CliOutputAdapter {
     return "/model " + model;
   }
 
+  levelArgs(level: string): string[] {
+    return ["--thinking", level];
+  }
+
   extractLatestResponse(
     prompt: string,
     output: string,

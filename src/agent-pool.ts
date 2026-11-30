@@ -85,7 +85,7 @@ export function validateProfiles(value: unknown): AgentProfile[] {
       p.modelFlag ??
       (p.kind === "codex"
         ? "-m"
-        : p.kind === "claude" || p.kind === "agy"
+        : p.kind === "claude" || p.kind === "agy" || p.kind === "pi"
           ? "--model"
           : undefined);
     if (

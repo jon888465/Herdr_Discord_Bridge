@@ -597,6 +597,7 @@ import {
   CODEX_ADD_DIR_IGNORED,
   detectIgnoredAddDir,
   extraLaunchArgsFor,
+  levelArgsFor,
   type GitDirs,
 } from "../src/cli-adapter.js";
 
@@ -695,4 +696,14 @@ test("detectIgnoredAddDir recognises codex refusing --add-dir and nothing else",
   assert.ok(detectIgnoredAddDir("the effective permissions do not allow additional writable roots"));
   assert.ok(!detectIgnoredAddDir("Trust this folder?"));
   assert.ok(CODEX_ADD_DIR_IGNORED.includes("--add-dir 被忽略，有效沙箱不是 workspace-write"));
+});
+
+test("pi levelArgsFor accepts documented thinking levels and rejects invalid formats", () => {
+  for (const level of ["off", "minimal", "low", "medium", "high", "xhigh", "max"]) {
+    assert.deepEqual(levelArgsFor("pi", level), { ok: true, args: ["--thinking", level] }, level);
+  }
+  for (const bad of ["", "-x", "--thinking", "high;ls", "hi gh", "high\nx", "high\0", "a".repeat(33)]) {
+    const res = levelArgsFor("pi", bad);
+    assert.equal(res.ok, false, JSON.stringify(bad));
+  }
 });

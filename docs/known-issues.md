@@ -1,5 +1,25 @@
 # Known Issues
 
+## ISSUE-232：`pi` 支援 `level`（`--thinking`）與預設 `modelFlag`（`--model`）
+
+2026-11-30。狀態：**已修正、待驗收**（原始碼、單元測試與文件已更新；目前執行環境未安裝 Node.js／`npm`，尚未執行 `npm test`／`npx tsc --noEmit`，亦未完成 Discord／Herdr／真實 `pi` 端到端驗收）。需求卡：`REQ-20261130-pi-level-support`。
+
+**使用者可見症狀與預期行為：**`pi` 設 `level` 時會在 `validateProfiles`、`agent start`、`preflightRoles` 與 `preflightLead` 被拒絕，且 `agentProfiles` 中 `kind: "pi"` 若未顯式指定 `modelFlag` 也會被拒絕。預期應依實測 `pi --help` 支援 `--model` 作為預設 `modelFlag`，並將 `level` 轉為 `--thinking <level>`（支援 `off`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max`），同時維持不合法 `level` 格式的 fail-closed 驗證與既有的 `--provider`／`--thinking` 參數相容性。
+
+**已確認根因：**`src/cli-adapter.ts` 的 `PiCliAdapter`（`piAdapter`）未實作 `levelArgs`，導致 `levelArgsFor("pi", ...)` 一律回傳拒絕；`src/agent-pool.ts` 的 `validateProfiles` 只為 `codex`（`-m`）、`claude`（`--model`）、`agy`（`--model`）設定預設 `modelFlag`，未包含 `pi`。
+
+**修正範圍（2026-11-30）：**
+- `src/cli-adapter.ts`：`PiCliAdapter` 新增 `levelArgs(level) { return ["--thinking", level]; }`，沿用 `LEVEL_FORMAT` 的 fail-closed 格式檢查（僅接受英數字與 `-`／`_`、不得以 `-` 開頭、≤32 字元）。
+- `src/agent-pool.ts`：`validateProfiles` 為 `kind === "pi"` 補上預設 `modelFlag: "--model"`（顯式 `modelFlag` 仍優先），並維持與既有 `args`（如 `--provider`、`--thinking`）的相容與重複驗證冪等性。
+- `test/cli-adapter.test.ts`、`test/agent-pool.test.ts`：補上 `pi` 的 `levelArgsFor`（`off`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max` 與不合法格式拒絕）、預設與顯式 `modelFlag`、`--provider`／`--thinking` 共存、重複驗證冪等性，以及 `resolveLaunch`（`agent start`）、`preflightRoles`、`preflightLead` 不再拒絕 `pi` 帶 `level` 的測試。
+- `SPEC.md`、`README.md`、`README.zh-TW.md`、`docs/known-issues.md`：同步行為契約與問題紀錄。
+
+**測試命令與結果（2026-11-30）：**
+- `npm test`、`npx tsc --noEmit` / `npm run typecheck`：受限於本執行環境未安裝 Node.js、`npm` 與 `node_modules`，本輪**未執行**（無法驗證建置、型別檢查與測試結果）。
+- 已知待同步測試：`test/agent-launch.test.ts`（第 91、98、197、326 行）與 `test/role-effort.test.ts`（第 29 行）不在本任務寫入範圍內，仍保留舊有「`pi` 拒絕 `level`／`modelFlag`」斷言，後續在有完整工具鏈與寫入權限時須一併更新。
+
+**未驗證／下一步：**在具備 Node.js 工具鏈的環境執行 `npm run typecheck` 與 `npm test`、更新 `test/agent-launch.test.ts` 與 `test/role-effort.test.ts` 的舊斷言，並於實機環境完成 `pi`（含 `--model`、`--thinking` 與 `--provider`）、Herdr 與 Discord 的端到端驗收。
+
 ## ISSUE-231：設定檔支援預設 Lead、各角色預設 agent／model／level 與 `agentProfiles[].default`
 
 2026-11-30。狀態：**已修正、待驗收**（原始碼、build、lint、完整單元測試與 Claude 唯讀 code review 完成；尚未部署、未重啟 bridge、尚未實機驗收）。需求卡：`REQ-20261130-default-role-config`（plugin 狀態目錄，不在 repo）。

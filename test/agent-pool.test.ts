@@ -4,6 +4,9 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { AgentPool, validateProfiles } from "../src/agent-pool.js";
+import { parseLaunchSpec, resolveLaunch } from "../src/agent-launch-spec.js";
+import { preflightRoles, resolveFlowRole } from "../src/card-role-assignment.js";
+import { leadLaunchArgs, preflightLead } from "../src/card-lead.js";
 import type { AgentRecord } from "../src/types.js";
 
 const lead: AgentRecord = {
@@ -388,6 +391,78 @@ test("profile validation rejects ambiguous IDs and unsupported model flags", () 
     /invalid/,
   );
   assert.equal(validateProfiles([profile])[0].modelFlag, "-m");
+});
+
+test("pi profiles default modelFlag to --model, map level to --thinking, coexist with args, and stay idempotent", () => {
+  const [plain] = validateProfiles([{ id: "pi-plain", kind: "pi", model: "openai-codex/gpt-6.1-sol" }]);
+  assert.equal(plain!.modelFlag, "--model");
+
+  const [explicitFlag] = validateProfiles([
+    { id: "pi-custom-flag", kind: "pi", model: "gpt-6.1-sol", modelFlag: "-m" },
+  ]);
+  assert.equal(explicitFlag!.modelFlag, "-m");
+
+  const [withArgsAndLevel] = validateProfiles([
+    {
+      id: "pi-full",
+      kind: "pi",
+      model: "gpt-6.1-sol",
+      level: "high",
+      args: ["--provider", "openai-codex"],
+    },
+  ]);
+  assert.equal(withArgsAndLevel!.modelFlag, "--model");
+  assert.deepEqual(withArgsAndLevel!.args, ["--provider", "openai-codex", "--thinking", "high"]);
+
+  const [revalidated] = validateProfiles([withArgsAndLevel!]);
+  assert.equal(revalidated!.modelFlag, "--model");
+  assert.deepEqual(revalidated!.args, withArgsAndLevel!.args);
+
+  const [withExistingThinking] = validateProfiles([
+    {
+      id: "pi-manual-thinking",
+      kind: "pi",
+      model: "gpt-6.1-sol",
+      args: ["--provider", "openai-codex", "--thinking", "medium"],
+    },
+  ]);
+  assert.equal(withExistingThinking!.modelFlag, "--model");
+  assert.deepEqual(withExistingThinking!.args, ["--provider", "openai-codex", "--thinking", "medium"]);
+
+  for (const bad of ["-x", "high;ls", "a".repeat(33)]) {
+    assert.throws(
+      () => validateProfiles([{ id: "pi-bad", kind: "pi", level: bad }]),
+      /invalid level/,
+      JSON.stringify(bad),
+    );
+  }
+});
+
+test("pi with level and model is accepted by agent start launch spec, preflightRoles, and preflightLead", () => {
+  const parsed = parseLaunchSpec(":pi:openai-codex/gpt-6.1-sol:medium");
+  assert.ok(parsed.ok);
+  const resolved = resolveLaunch(parsed.value, { machine: "local", kind: "claude" }, []);
+  assert.ok(resolved.ok);
+  assert.deepEqual(resolved.value.args, ["--model", "openai-codex/gpt-6.1-sol", "--thinking", "medium"]);
+
+  const profiles = validateProfiles([
+    { id: "pi-med", kind: "pi", model: "gpt-6.1-sol", level: "medium", capabilities: ["implementation", "review"] },
+  ]);
+  const roleContext = { machineIds: [], profiles, remoteMachines: [] };
+  const snapshot = preflightRoles(
+    { reviewer: { agent: "pi", model: "gpt-6.1-sol", level: "medium" } },
+    roleContext,
+  );
+  const picked = resolveFlowRole(snapshot, "reviewer", "pi");
+  assert.equal(picked.modelFlag, "--model");
+  assert.deepEqual(picked.args, ["--thinking", "medium"]);
+
+  const leadProfile = preflightLead(
+    { agent: "pi", model: "gpt-6.1-sol", effort: "medium" },
+    roleContext,
+  );
+  assert.equal(leadProfile?.id, "pi-med");
+  assert.deepEqual(leadLaunchArgs(leadProfile), ["--model", "gpt-6.1-sol", "--thinking", "medium"]);
 });
 
 // ISSUE-091：agent.start 回傳時 Agent 還沒被偵測到（沒有 agent 欄位、狀態 unknown），之後才變 idle。
