@@ -429,13 +429,84 @@ test("pi profiles default modelFlag to --model, map level to --thinking, coexist
   assert.equal(withExistingThinking!.modelFlag, "--model");
   assert.deepEqual(withExistingThinking!.args, ["--provider", "openai-codex", "--thinking", "medium"]);
 
-  for (const bad of ["-x", "high;ls", "a".repeat(33)]) {
+  for (const bad of ["-x", "high;ls", "a".repeat(33), true, 123, null]) {
     assert.throws(
-      () => validateProfiles([{ id: "pi-bad", kind: "pi", level: bad }]),
+      () => validateProfiles([{ id: "pi-bad", kind: "pi", level: bad as never }]),
       /invalid level/,
       JSON.stringify(bad),
     );
   }
+
+  const [sameThinking] = validateProfiles([
+    {
+      id: "pi-same-thinking",
+      kind: "pi",
+      model: "gpt-6.1-sol",
+      level: "medium",
+      args: ["--provider", "openai-codex", "--thinking", "medium"],
+    },
+  ]);
+  assert.deepEqual(sameThinking!.args, ["--provider", "openai-codex", "--thinking", "medium"]);
+
+  const [sameThinkingEq] = validateProfiles([
+    {
+      id: "pi-same-thinking-eq",
+      kind: "pi",
+      model: "gpt-6.1-sol",
+      level: "medium",
+      args: ["--thinking=medium"],
+    },
+  ]);
+  assert.deepEqual(sameThinkingEq!.args, ["--thinking=medium"]);
+
+  assert.throws(
+    () =>
+      validateProfiles([
+        {
+          id: "pi-conflict",
+          kind: "pi",
+          level: "high",
+          args: ["--thinking", "low"],
+        },
+      ]),
+    /conflicts with level/,
+  );
+  assert.throws(
+    () =>
+      validateProfiles([
+        {
+          id: "pi-conflict-eq",
+          kind: "pi",
+          level: "high",
+          args: ["--thinking=low"],
+        },
+      ]),
+    /conflicts with level/,
+  );
+
+  assert.throws(
+    () =>
+      validateProfiles([
+        {
+          id: "pi-31-args",
+          kind: "pi",
+          level: "high",
+          args: Array.from({ length: 31 }, (_, i) => `--arg-${i}`),
+        },
+      ]),
+    /invalid args\/capabilities/,
+  );
+  const [thirtyArgs] = validateProfiles([
+    {
+      id: "pi-30-args",
+      kind: "pi",
+      level: "high",
+      args: Array.from({ length: 30 }, (_, i) => `--arg-${i}`),
+    },
+  ]);
+  assert.equal(thirtyArgs!.args?.length, 32);
+  const [thirtyArgsAgain] = validateProfiles([thirtyArgs!]);
+  assert.deepEqual(thirtyArgsAgain!.args, thirtyArgs!.args);
 });
 
 test("pi with level and model is accepted by agent start launch spec, preflightRoles, and preflightLead", () => {
@@ -457,12 +528,10 @@ test("pi with level and model is accepted by agent start launch spec, preflightR
   assert.equal(picked.modelFlag, "--model");
   assert.deepEqual(picked.args, ["--thinking", "medium"]);
 
-  const leadProfile = preflightLead(
-    { agent: "pi", model: "gpt-6.1-sol", effort: "medium" },
-    roleContext,
-  );
+  const leadSpec = { agent: "pi", model: "gpt-6.1-sol", effort: "medium" } as const;
+  const leadProfile = preflightLead(leadSpec, roleContext);
   assert.equal(leadProfile?.id, "pi-med");
-  assert.deepEqual(leadLaunchArgs(leadProfile), ["--model", "gpt-6.1-sol", "--thinking", "medium"]);
+  assert.deepEqual(leadLaunchArgs(leadSpec, roleContext), ["--model", "gpt-6.1-sol", "--thinking", "medium"]);
 });
 
 // ISSUE-091：agent.start 回傳時 Agent 還沒被偵測到（沒有 agent 欄位、狀態 unknown），之後才變 idle。

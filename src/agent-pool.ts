@@ -97,11 +97,37 @@ export function validateProfiles(value: unknown): AgentProfile[] {
       );
     let args = p.args ?? [];
     if (p.level !== undefined) {
+      if (typeof p.level !== "string")
+        throw new Error(`invalid level for profile ${p.id}: level must be a string`);
       const mapped = levelArgsFor(p.kind, p.level);
       if (!mapped.ok) throw new Error(`invalid level for profile ${p.id}: ${mapped.reason}`);
+      if (p.kind === "pi") {
+        for (let i = 0; i < args.length; i++) {
+          const arg = args[i]!;
+          if (arg === "--thinking") {
+            const existing = args[i + 1];
+            if (existing !== p.level) {
+              throw new Error(
+                `invalid level for profile ${p.id}: --thinking (${existing ?? "missing"}) conflicts with level (${p.level})`,
+              );
+            }
+          } else if (arg.startsWith("--thinking=")) {
+            const existing = arg.slice("--thinking=".length);
+            if (existing !== p.level) {
+              throw new Error(
+                `invalid level for profile ${p.id}: --thinking=${existing} conflicts with level (${p.level})`,
+              );
+            }
+          }
+        }
+      }
       // 已經帶過（重複驗證）就不再加，避免 args 越疊越長。
-      const has = args.some((_, i) => mapped.args.every((a, j) => args[i + j] === a));
+      const has =
+        args.some((_, i) => mapped.args.every((a, j) => args[i + j] === a)) ||
+        (p.kind === "pi" && args.includes(`--thinking=${p.level}`));
       if (!has) args = [...args, ...mapped.args];
+      if (args.length > 32)
+        throw new Error(`invalid args/capabilities for profile ${p.id}`);
     }
     ids.add(p.id);
     return {

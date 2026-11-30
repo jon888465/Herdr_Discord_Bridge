@@ -84,19 +84,24 @@ test("level format rejects injection characters", () => {
     assert.ok(levelArgsFor("codex", level).ok, level);
 });
 
-test("level: agy maps to --effort; pi (no confirmed parameter) rejects it", () => {
+test("level: agy maps to --effort; pi maps to --thinking", () => {
   const agy = resolve(":agy::high");
   assert.ok(agy.ok);
   assert.deepEqual(agy.value.args, ["--effort", "high"]);
-  assert.match(error(":pi::high"), /沒有已確認的推理強度/);
+  const pi = resolve(":pi::high");
+  assert.ok(pi.ok);
+  assert.deepEqual(pi.value.args, ["--thinking", "high"]);
 });
 
-test("model: agy uses --model; pi rejects modelFlag; existing rules and control characters", () => {
+test("model: agy and pi use --model; existing rules and control characters", () => {
   const agy = resolve(":agy:gemini-4-neon-medium:medium");
   assert.ok(agy.ok);
   assert.deepEqual(agy.value.args, ["--model", "gemini-4-neon-medium", "--effort", "medium"]);
-  assert.match(error(":pi:some-model"), /modelFlag/);
+  const pi = resolve(":pi:some-model:off");
+  assert.ok(pi.ok);
+  assert.deepEqual(pi.value.args, ["--model", "some-model", "--thinking", "off"]);
   assert.ok(resolve(":agy").ok);
+  assert.ok(resolve(":pi").ok);
   error(`::${"m".repeat(201)}`);
   error("::--evil");
   for (const ch of ["\u001b", "\u0007", "\u007f", "\u0085"])
@@ -194,7 +199,7 @@ test("invalid specs fail before a pane is opened", async () => {
   const { port, calls } = fakePort();
   const run = (spec: string, deps = baseDeps(port)) =>
     runAgentStart(deps, { spec });
-  for (const spec of ["::opus:--x", ":pi::high", ":pi:m", "nowhere:codex"])
+  for (const spec of ["::opus:--x", ":pi::-x", ":pi:--evil", "nowhere:codex"])
     await assert.rejects(run(spec), Error, spec);
   await assert.rejects(run("agy-machine:codex"), /只能在選定 Agent 所在的機器/);
   await assert.rejects(
@@ -202,6 +207,10 @@ test("invalid specs fail before a pane is opened", async () => {
     /尚未選定 Agent/,
   );
   assert.equal(calls.length, 0);
+
+  const pi = fakePort("idle", { agent: "pi" });
+  await runAgentStart(baseDeps(pi.port), { spec: ":pi:gpt-6.1-sol:high" });
+  assert.deepEqual(startParams(pi.calls).args, ["--model", "gpt-6.1-sol", "--thinking", "high"]);
 });
 
 test("--cwd must exist and stay inside the workspace when restricted", async () => {
@@ -323,7 +332,22 @@ test("handleCommand runs agent start", async () => {
     "-c",
     "model_reasoning_effort=high",
   ]);
-  await assert.rejects(start(":pi::high"), /沒有已確認的推理強度/);
+  await assert.rejects(start(":pi::--bad"), /不合法的 level/);
+
+  const pi = fakePort("idle", { agent: "pi" });
+  const piRuntime = {
+    ...runtime,
+    herdr: Object.assign(pi.port, {
+      listWorkspaces: async () => [{ workspace_id: "w1", path: PLAIN_DIR }],
+    }),
+  } as unknown as Parameters<typeof handleCommand>[3];
+  await handleCommand("agent", ["start", ":pi:gpt-6.1-sol:high"], context, piRuntime);
+  assert.deepEqual(startParams(pi.calls).args, [
+    "--model",
+    "gpt-6.1-sol",
+    "--thinking",
+    "high",
+  ]);
 });
 
 // ISSUE-115

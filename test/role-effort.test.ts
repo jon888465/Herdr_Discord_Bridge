@@ -26,7 +26,10 @@ test("profile 的 level：換成該 CLI 的啟動參數併入 args、重複驗�
   const [agy] = validateProfiles([{ id: "a", kind: "agy", model: "gemini-4-neon-high", level: "high" }]);
   assert.equal(agy!.modelFlag, "--model");
   assert.deepEqual(agy!.args, ["--effort", "high"]);
-  assert.throws(() => validateProfiles([{ id: "p2", kind: "pi", level: "high" }]), /level/);
+  const [pi] = validateProfiles([{ id: "p2", kind: "pi", model: "gpt-6.1-sol", level: "high" }]);
+  assert.equal(pi!.modelFlag, "--model");
+  assert.deepEqual(pi!.args, ["--thinking", "high"]);
+  assert.throws(() => validateProfiles([{ id: "u", kind: "custom", level: "high" }]), /level/);
   assert.throws(() => validateProfiles([{ id: "b", kind: "codex", level: "--bad" }]), /level/);
 });
 

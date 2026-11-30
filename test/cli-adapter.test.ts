@@ -702,8 +702,8 @@ test("pi levelArgsFor accepts documented thinking levels and rejects invalid for
   for (const level of ["off", "minimal", "low", "medium", "high", "xhigh", "max"]) {
     assert.deepEqual(levelArgsFor("pi", level), { ok: true, args: ["--thinking", level] }, level);
   }
-  for (const bad of ["", "-x", "--thinking", "high;ls", "hi gh", "high\nx", "high\0", "a".repeat(33)]) {
-    const res = levelArgsFor("pi", bad);
+  for (const bad of ["", "-x", "--thinking", "high;ls", "hi gh", "high\nx", "high\0", "a".repeat(33), true, 123, null]) {
+    const res = levelArgsFor("pi", bad as never);
     assert.equal(res.ok, false, JSON.stringify(bad));
   }
 });

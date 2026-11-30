@@ -12,6 +12,8 @@ test("parseLead：只有種類維持舊行為；machine:agent[:model[:effort]] �
   assert.deepEqual(parseLead("local:codex"), { ok: true, kind: "codex", spec: { machine: "local", agent: "codex" } });
   assert.deepEqual(parseLead(":claude:opus"), { ok: true, kind: "claude", spec: { agent: "claude", model: "opus" } });
   assert.deepEqual(parseLead("m1:pi::high"), { ok: true, kind: "pi", spec: { machine: "m1", agent: "pi", effort: "high" } });
+  assert.deepEqual(parseLead(":pi:m:off"), { ok: true, kind: "pi", spec: { agent: "pi", model: "m", effort: "off" } });
+  assert.deepEqual(parseLead("m1:pi::off"), { ok: true, kind: "pi", spec: { machine: "m1", agent: "pi", effort: "off" } });
 });
 
 test("parseLead：不合法的寫法整個拒絕，並說明哪一段", () => {
@@ -26,6 +28,7 @@ test("parseLead：不合法的寫法整個拒絕，並說明哪一段", () => {
   bad("m1:gemini", /agent/);
   bad("m1:agy:bad model", /model/);
   bad("m1:agy:neon:turbo", /effort/);
+  bad("m1:agy:neon:off", /effort/);
   bad("m1:agy:neon:Medium", /effort/);
 });
 
@@ -72,6 +75,13 @@ test("卡片解析：lead 寫成四段時 lead 仍是 agent 種類（舊程式�
     assert.ok(text.ok && /^lead: agy$/m.test(text.text));
   }
   assert.equal(parseCard(card("agy-machine:agy:neon:turbo"), "REQ-20261127-lead.md").ok, false);
+  const piOff = parseCard(card(":pi:m:off"), "REQ-20261130-pi-off.md");
+  assert.ok(piOff.ok);
+  if (piOff.ok) {
+    assert.equal(piOff.card.lead, "pi");
+    assert.deepEqual(piOff.card.leadSpec, { agent: "pi", model: "m", effort: "off" });
+  }
+  assert.equal(parseCard(card(":codex:m:off"), "REQ-20261130-codex-off.md").ok, false);
 });
 
 // 實際的 cardRoleContext：machineIds 含所有設定的 machine；斷線的 machine 會被排除出 remoteMachines（ISSUE-223）。

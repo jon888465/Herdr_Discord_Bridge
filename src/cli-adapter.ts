@@ -609,10 +609,10 @@ export function levelArgsFor(
   agentKind: string,
   level: string,
 ): { ok: true; args: string[] } | { ok: false; reason: string } {
-  if (!LEVEL_FORMAT.test(level))
+  if (typeof level !== "string" || !LEVEL_FORMAT.test(level))
     return {
       ok: false,
-      reason: `不合法的 level "${level.slice(0, 40)}"（只接受英數字與 - _，不得以 - 開頭，≤32 字元）`,
+      reason: `不合法的 level "${String(level).slice(0, 40)}"（只接受英數字與 - _，不得以 - 開頭，≤32 字元）`,
     };
   const adapter = adapterFor(agentKind);
   if (!adapter.levelArgs)

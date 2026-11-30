@@ -8,7 +8,7 @@
 //   lead: machine:agent:model:effort  再加 effort；model 不可含冒號（與 `roles` 不同，見設計文件 §3 B）
 
 import { validateProfiles, type AgentProfile } from "./agent-pool.js";
-import { assertFreshProfile, CARD_MODEL, ROLE_EFFORTS, roleError, type RoleContext } from "./card-role-assignment.js";
+import { assertFreshProfile, CARD_MODEL, isRoleEffort, ROLE_EFFORTS, roleError, type RoleContext } from "./card-role-assignment.js";
 
 export const LEAD_KINDS = ["claude", "codex", "agy", "pi"] as const;
 export type LeadKind = (typeof LEAD_KINDS)[number];
@@ -39,8 +39,8 @@ export function parseLead(value: string): LeadParse {
   if (machine && !MACHINE.test(machine)) return { ok: false, error: "invalid lead machine" };
   if (!(LEAD_KINDS as readonly string[]).includes(agent)) return { ok: false, error: "invalid lead agent; use claude, codex, agy or pi" };
   if (model && !CARD_MODEL.test(model)) return { ok: false, error: "invalid lead model" };
-  if (effort && !(LEAD_EFFORTS as readonly string[]).includes(effort))
-    return { ok: false, error: `invalid lead effort; use ${LEAD_EFFORTS.join(", ")}` };
+  if (effort && !isRoleEffort(agent, effort))
+    return { ok: false, error: `invalid lead effort; use ${LEAD_EFFORTS.join(", ")}${agent === "pi" ? ", off" : ""}` };
   return {
     ok: true,
     kind: agent as LeadKind,
