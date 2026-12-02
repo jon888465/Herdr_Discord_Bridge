@@ -600,6 +600,14 @@ test("remote hook lookup falls back from missing session event to machine-prefix
   const agent = { ...base, agent: "claude", pane_id: "pod:w1:p1", agent_session: { kind: "id", value: "s1" } };
   assert.equal(fn(agent, 1), "hook plan");
   assert.deepEqual(calls, ["session:s1", "pane:pod:w1:p1"]);
+
+  calls.length = 0;
+  const matched = createTurnHookFinal({ claude: "auto" }, {
+    stopSince: (session) => { calls.push(`session:${session}`); return { message: "session plan" } as never; },
+    stopForPane: (pane) => { calls.push(`pane:${pane}`); return { message: "pane plan" } as never; },
+  });
+  assert.equal(matched(agent, 1), "session plan");
+  assert.deepEqual(calls, ["session:s1"]);
 });
 
 test("Team engine and both card flows wire the shared hook lookup", async () => {
