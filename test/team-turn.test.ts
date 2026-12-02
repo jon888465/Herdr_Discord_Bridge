@@ -590,6 +590,18 @@ test("shared hook lookup falls back to screen for missing messages and never rea
   }
 });
 
+test("remote hook lookup falls back from missing session event to machine-prefixed pane", async () => {
+  const { createTurnHookFinal } = await import("../src/turn-hook-final.js");
+  const calls: string[] = [];
+  const fn = createTurnHookFinal({ claude: "auto" }, {
+    stopSince: (session) => { calls.push(`session:${session}`); return undefined; },
+    stopForPane: (pane) => { calls.push(`pane:${pane}`); return { message: "hook plan" } as never; },
+  });
+  const agent = { ...base, agent: "claude", pane_id: "pod:w1:p1", agent_session: { kind: "id", value: "s1" } };
+  assert.equal(fn(agent, 1), "hook plan");
+  assert.deepEqual(calls, ["session:s1", "pane:pod:w1:p1"]);
+});
+
 test("Team engine and both card flows wire the shared hook lookup", async () => {
   const { readFileSync } = await import("node:fs");
   const source = readFileSync(

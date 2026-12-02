@@ -10,6 +10,7 @@ import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import { startAgentInPane, type AgentStartPort } from "./agent-start.js";
 import type { AutopickJob, AutopickSteps } from "./autopick.js";
+import type { RoleCleanupReason } from "./card-role-session.js";
 import type { AgentRecord } from "./types.js";
 
 export const AUTOPICK_USER = "autopick";
@@ -42,6 +43,9 @@ export function sourceLeadRecord(source: WorktreeSource): AgentRecord {
 }
 
 export interface AutopickWiringDeps {
+  startRemoteLead?: (job: AutopickJob) => Promise<{ agent: AgentRecord; cleanup(reason?: RoleCleanupReason): Promise<unknown>; afterTurn(): Promise<void> }>;
+  registerRemoteLead?: (cardId: string, lead: { agent: AgentRecord; afterTurn(): Promise<void> }) => void;
+  clearRemoteLead?: (cardId: string) => void;
   validateJob?: (job: AutopickJob) => void;
   /** 依有效 Lead 解析啟動參數（model／level）；未提供或空陣列時不加參數。 */
   leadArgs?: (job: AutopickJob) => string[] | undefined;
@@ -91,6 +95,24 @@ export function createAutopickSteps(deps: AutopickWiringDeps): AutopickSteps {
   return {
     async startLead(job: AutopickJob) {
       deps.validateJob?.(job);
+      if (job.leadSpec?.machine && job.leadSpec.machine !== "local") {
+        if (job.card.mode !== "readonly") throw new Error("遠端 Lead 目前僅支援 mode: readonly");
+        if (!deps.startRemoteLead) throw new Error("遠端 Lead 尚未實作，未 fallback 到本機");
+        const remote = await deps.startRemoteLead(job);
+        try {
+          deps.registerRemoteLead?.(job.card.id, remote);
+          await deps.command(`wk use ${remote.agent.workspace_id}`);
+          await deps.command(`agent use ${remote.agent.pane_id}`);
+        } catch (error) {
+          deps.clearRemoteLead?.(job.card.id);
+          await remote.cleanup("before_dispatch_failure").catch(() => undefined);
+          throw error;
+        }
+        return { cleanupOnExit: true, close: async (reason?: RoleCleanupReason) => {
+          deps.clearRemoteLead?.(job.card.id);
+          await remote.cleanup(reason ?? "completed");
+        } };
+      }
       if (deps.allowedWorkspaceIds.length)
         throw new Error(
           "workspace 白名單（allowedWorkspaceIds）非空時，自動撿卡新開的 workspace 不在名單內，第一版不支援",

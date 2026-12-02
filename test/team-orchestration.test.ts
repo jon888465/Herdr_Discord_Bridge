@@ -271,6 +271,8 @@ test("terminal repair preserves JSON escapes and existing whitespace", () => {
     () => parseAssignmentPlan('{"assignments":[', true),
     /JSON Assignment plan/,
   );
+  const damaged = '{"assignments":[{"id":"fix","workerPaneId":"w2:p6","instruction":"say "quoted" words"}]}';
+  assert.equal(parseAssignmentPlan(damaged, true).assignments[0].instruction, 'say "quoted" words');
 });
 
 test("planning consumes the matching structured final rather than terminal JSON", async () => {

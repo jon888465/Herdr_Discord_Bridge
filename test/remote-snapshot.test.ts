@@ -111,7 +111,7 @@ const ROOT = "/home/pod/r";
 const [SHA, TREE] = ["1".repeat(40), "2".repeat(40)];
 const profile = validateProfiles([{ id: "claude", kind: "claude", model: "opus" }])[0]!;
 const podAgent = { pane_id: "pod:w3:p1", terminal_id: "pod:t", workspace_id: "pod:w3", tab_id: "", agent: "claude", agent_status: "idle" };
-type Opts = { failOn?: string; cutOn?: string; status?: string[]; digests?: string[]; toolchain?: boolean; abortOn?: string; wsFails?: boolean; found?: number[]; workerReads?: (typeof podAgent)[] };
+type Opts = { failOn?: string; cutOn?: string; status?: string[]; digests?: string[]; toolchain?: boolean; lead?: boolean; hook?: boolean; abortOn?: string; wsFails?: boolean; found?: number[]; workerReads?: (typeof podAgent)[] };
 
 /** fake pod：failOn 回 exit 1，cutOn 斷線（uncertain），abortOn 觸發取消。 */
 function harness(o: Opts = {}) {
@@ -132,7 +132,7 @@ function harness(o: Opts = {}) {
     return { code: argv[0] === "test" ? (argv[1] === "-e" && exists ? 0 : 1) : 0, stdout: out };
   };
   const deps: RemoteRoleDeps = {
-    machine: (id) => (id === "pod" ? { id, ssh: "pod", socket: "/s", cardReview: { root: ROOT, kinds: ["claude"], ...(o.toolchain ? { toolchain: true } : {}) } } : undefined),
+    machine: (id) => (id === "pod" ? { id, ssh: "pod", socket: "/s", ...(o.hook === false ? {} : { hookSocket: "/hook" }), cardReview: { root: ROOT, kinds: ["claude"], ...(o.lead === false ? {} : { lead: true }), ...(o.toolchain ? { toolchain: true } : {}) } } : undefined),
     exec: () => exec,
     originUrl: async () => "git@github.com:acme/repo.git\n",
     createWorkspace: async (m, cwd, label) => {
@@ -207,6 +207,16 @@ test("remote role failures: fixed labels, snapshot disposed, no local start, pod
 test("remote role read-only and version binding: pod change or later local change invalidates the result", async () => {
   await rejects((await harness({ status: ["", " M a.txt\n"] }).start()).afterTurn(), fixed(/被改動/));
   await rejects((await harness({ digests: ["d1"] }).start()).afterTurn(), fixed(/快照已作廢/));
+});
+
+test("remote Lead requires lead gate and hook, and uses readonly afterTurn/cleanup", async () => {
+  const h = harness();
+  const lead = await h.start("lead");
+  await lead.afterTurn();
+  await lead.cleanup("completed");
+  eq(h.log, OK_LOG);
+  await rejects(harness({ lead: false }).start("lead", profile), fixed(/machine 未開放遠端 Lead/));
+  await rejects(harness({ hook: false }).start("lead", profile), fixed(/沒有設定 hookSocket/));
 });
 
 test("remote role: task snapshot dir differs from the PR-stage remote reviewer dir for the same key (ISSUE-143 F2)", async () => {

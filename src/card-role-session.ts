@@ -39,7 +39,7 @@ export function assertReadyIdentity(
     );
 }
 export type RoleCleanupReason =
-  "before_dispatch_failure" | "completed" | "blocked" | "timeout" | "uncertain";
+  "before_dispatch_failure" | "completed" | "blocked" | "timeout" | "uncertain" | "cancelled" | "failed";
 /** A fresh launch per assignment: no persistent binding, no reused model/session. */
 const launchQueues = new WeakMap<object, Promise<void>>();
 export async function startFreshProfileSession(

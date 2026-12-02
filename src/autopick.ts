@@ -14,6 +14,7 @@ import type { Card } from "./card.js";
 import { effectiveCardLead } from "./card-defaults.js";
 import type { CardEvent } from "./card-events.js";
 import type { LeadSpec } from "./card-lead.js";
+import type { RoleCleanupReason } from "./card-role-session.js";
 import {
   autopickFor,
   type AutopickLead,
@@ -136,7 +137,8 @@ export type AutopickStep =
 
 export interface LeadHandle {
   /** 關閉 bridge 自己為這張卡開的 Lead workspace（只在成功收尾時呼叫）。 */
-  close(): Promise<void>;
+  close(reason?: RoleCleanupReason): Promise<void>;
+  cleanupOnExit?: boolean;
 }
 
 export interface AutopickSteps {
@@ -250,12 +252,25 @@ export async function runAutopick(
     );
 
   let lead: LeadHandle;
+  let leadStarted = false;
   try {
     lead = await steps.startLead(job);
+    leadStarted = true;
   } catch (error) {
     return fail("lead", error);
   }
   log.push("lead");
+  const cleanup = async (reason: RoleCleanupReason) => {
+    if (leadStarted && lead.cleanupOnExit) await lead.close(reason).catch(() => undefined);
+  };
+  const mappedReason = (detail: string): RoleCleanupReason =>
+    /blocked|需要人|卡住/i.test(detail)
+      ? "blocked"
+      : /逾時|timeout/i.test(detail)
+        ? "timeout"
+        : /cancel|取消/i.test(detail)
+          ? "cancelled"
+          : "failed";
 
   const run = async (step: AutopickStep, text: string): Promise<string> => {
     const reply = await steps.command(text);
@@ -271,20 +286,27 @@ export async function runAutopick(
       "assign",
       readonly ? `card assign ${id}` : `card assign ${id} --worktree --coding`,
     );
-    if (/任務沒有啟動/.test(assigned)) return report("stopped", "assign", NOT_STARTED);
+    if (/任務沒有啟動/.test(assigned)) {
+      await cleanup("failed");
+      return report("stopped", "assign", NOT_STARTED);
+    }
 
     step = "task";
     const task = await steps.waitTask(id);
     log.push("task");
-    if (!task.completed)
+    if (!task.completed) {
+      await cleanup(mappedReason(task.detail));
       return report("stopped", "task", `task 沒有完成：${task.detail}`);
+    }
 
     step = "card_done";
-    if (!(await steps.waitCardDone(id)))
+    if (!(await steps.waitCardDone(id))) {
+      await cleanup("timeout");
       return report("stopped", "card_done", "卡片狀態沒有在時限內同步成 done");
+    }
     log.push("card_done");
     if (readonly) {
-      await lead.close();
+      if (lead.cleanupOnExit) await lead.close("completed"); else await lead.close();
       return report("reached", "card_done");
     }
 
@@ -309,10 +331,14 @@ export async function runAutopick(
     );
     log.push("loop");
     if (!loop.merged)
-      return report("stopped", "loop", loopStopReason(loop.text));
+      {
+        await cleanup(mappedReason(loop.text));
+        return report("stopped", "loop", loopStopReason(loop.text));
+      }
     await lead.close();
     return report("reached", "loop");
   } catch (error) {
+    await cleanup(mappedReason(error instanceof Error ? error.message : String(error)));
     return fail(step, error);
   }
 }

@@ -261,6 +261,21 @@ test("an unfinished task, a card that never becomes done, or a loop that did not
   assert.equal(noMerge.closed(), 0);
 });
 
+test("remote Lead cleanup runs on readonly completion and failure; local cleanup behavior stays unchanged", async () => {
+  let reason = "";
+  const steps = fakeSteps({ startLead: async () => ({ cleanupOnExit: true, close: async (r) => { reason = r ?? "completed"; } }) });
+  const complete = await runAutopick(job("L0"), steps.steps);
+  assert.equal(complete.outcome, "reached");
+  assert.equal(reason, "completed");
+  reason = "";
+  const failed = fakeSteps({ startLead: async () => ({ cleanupOnExit: true, close: async (r) => { reason = r ?? "completed"; } }), waitTask: async () => ({ completed: false, detail: "timeout" }) });
+  await runAutopick(job("L0"), failed.steps);
+  assert.equal(reason, "timeout");
+  const local = fakeSteps();
+  await runAutopick(job("L0"), local.steps);
+  assert.equal(local.closed(), 1);
+});
+
 test("loop stop reason uses the final cause, retaining inconclusive detail and tail fallback", async () => {
   const sensitive = `review 完成：REQ-20261109-multi-lead-card-lead · PR #189（head e1a3174b2a24）· 第 1 輪\n判定：changes_requested\n${"舊摘要 ".repeat(30)}\nreview 完成：PR #189 · 第 2 輪\n判定：pass\nloop 停下來了：（共 4 個步驟，停在 merge）。\n原因：card merge 拒絕或失敗：不 merge PR #189（1 項條件不成立）：\n- 這個 PR 動到敏感路徑：src/policy.ts。這類 PR 一律由人 merge，不自動 merge\n卡片的狀態維持在這一步之後：merge`;
   const detail = "reviewer 的回覆不是單一 JSON 物件";

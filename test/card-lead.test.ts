@@ -115,7 +115,7 @@ test("preflightLead：本機只有種類不擋；本機指定 model／effort 依
   assert.match(reason({ agent: "agy", model: "gemini-4-neon-medium", effort: "high" }, withProfiles), /不合法 level high/);
 });
 
-test("preflightLead：遠端依序檢查 存在、斷線（含被排除出清單的實際形狀）、開放與種類、hook，全通過仍回尚未實作（不啟動、不 fallback）", () => {
+test("preflightLead：遠端依序檢查 Stage 1，readonly 無 model/effort 通過，其他 mode 與 model/effort 拒絕", () => {
   assert.match(reason(spec(), context({ machineIds: [] })), /不存在 machine/);
   const real = context({ isDisconnected: (id) => id === "m1", remoteMachines: [] });
   assert.match(reason(spec(), real), /machine 已斷線（m1），不會 fallback 到本機/);
@@ -124,6 +124,10 @@ test("preflightLead：遠端依序檢查 存在、斷線（含被排除出清單
   assert.match(reason(spec({ agent: "codex" }), context()), /machine 未開放遠端 Lead/);
   assert.match(reason(spec(), context({ machine: { hook: false } })), /沒有設定 hookSocket/);
   assert.match(reason(spec(), context()), /遠端 Lead 尚未實作/);
+  assert.equal(preflightLead(spec(), context(), { mode: "readonly" }), undefined);
+  assert.match(reason(spec(), context()), /遠端 Lead 尚未實作/);
+  assert.match((() => { try { preflightLead(spec({ model: "m" }), context(), { mode: "readonly" }); return ""; } catch (e) { return String(e); } })(), /model／effort 指定尚未支援/);
+  assert.match((() => { try { preflightLead(spec(), context(), { mode: "coding" }); return ""; } catch (e) { return String(e); } })(), /目前僅支援 mode: readonly/);
 });
 
 test("通知只放分類過的固定標籤，不帶 machine 名稱", () => {

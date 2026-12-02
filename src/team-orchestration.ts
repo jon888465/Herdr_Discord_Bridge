@@ -379,7 +379,7 @@ export async function runTeamTask(
       try {
         plan = parseAssignmentPlan(
           planned.text,
-          planned.terminal && input.lead.agent?.toLowerCase().includes("codex"),
+          Boolean(planned.terminal && (input.lead.agent?.toLowerCase().includes("codex") || Boolean(input.lead.machine))),
           input.coding === true,
         );
         validateAssignmentPlan(
@@ -836,13 +836,15 @@ async function runAssignment(
 
 export function parseAssignmentPlan(
   output: string,
-  codexTerminal = false,
+  terminalFallback = false,
   codingMode = false,
 ): AssignmentPlan {
   const text = stripAnsi(output);
-  const object =
-    extractJsonObject(text) ??
-    (codexTerminal ? extractJsonObject(unwrapCodexJson(text)) : undefined);
+  const object = extractJsonObject(text) ?? (terminalFallback
+    ? extractJsonObject(unwrapCodexJson(text)) ??
+      extractJsonObject(repairJsonStrings(text)) ??
+      extractJsonObject(repairJsonStrings(unwrapCodexJson(text)))
+    : undefined);
   if (!object || typeof object !== "object")
     throw new Error("Lead did not return a JSON Assignment plan");
   const assignments = (object as { assignments?: unknown }).assignments;

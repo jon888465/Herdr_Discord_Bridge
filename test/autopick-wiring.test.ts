@@ -92,6 +92,16 @@ test("the Lead gets its own workspace in the repo, is started there, and the aut
   });
 });
 
+test("remote Lead starts and routes remotely; dispatch failure clears and cleans it without local fallback", async () => {
+  const calls: string[] = [];
+  let cleaned = "";
+  const remote = { agent: { pane_id: "pod:w3:p1", terminal_id: "pod:t", workspace_id: "pod:w3", tab_id: "", agent: "claude", agent_status: "idle", machine: "pod" } as AgentRecord, afterTurn: async () => {}, cleanup: async (reason?: "before_dispatch_failure" | "completed") => { cleaned = reason ?? "completed"; } };
+  const h = harness({ startRemoteLead: async () => remote, registerRemoteLead: () => calls.push("register"), clearRemoteLead: () => calls.push("clear"), command: async (s) => { calls.push(s); if (s.startsWith("agent use")) throw new Error("dispatch"); return "ok"; } });
+  await assert.rejects(h.steps.startLead(job({ leadSpec: { machine: "pod", agent: "claude" }, card: { mode: "readonly" } as Card })), /dispatch/);
+  assert.deepEqual(calls, ["register", "wk use pod:w3", "agent use pod:w3:p1", "clear"]);
+  assert.equal(cleaned, "before_dispatch_failure");
+});
+
 test("a restricted workspace allowlist or a missing repo path is refused before anything is created", async () => {
   const restricted = harness({ allowedWorkspaceIds: ["w1"] });
   await assert.rejects(restricted.steps.startLead(job()), /白名單/);

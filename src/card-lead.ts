@@ -66,7 +66,7 @@ export function formatLead(spec: LeadSpec): string {
  * 允許清單驗證並回傳對應的 profile（ISSUE-231），找不到或 CLI 不支援 level 一律 fail-closed。
  * 遠端：通過所有檢查後仍拒絕（尚未實作），**不啟動任何東西、不 fallback 本機**。
  */
-export function preflightLead(spec: LeadSpec, context: RoleContext): AgentProfile | undefined {
+export function preflightLead(spec: LeadSpec, context: RoleContext, options?: { mode?: string }): AgentProfile | undefined {
   const machine = spec.machine ?? "local";
   if (machine === "local") {
     if (!spec.model && !spec.effort) return undefined;
@@ -100,13 +100,16 @@ export function preflightLead(spec: LeadSpec, context: RoleContext): AgentProfil
   const remote = context.remoteMachines?.find((m) => m.id === machine);
   if (!remote || !remote.lead || !remote.kinds.includes(spec.agent)) roleError("lead", `machine 未開放遠端 Lead（${machine}）`);
   if (!remote.hook) roleError("lead", `machine 沒有設定 hookSocket，不能當 Lead（${machine}）`);
-  roleError("lead", "遠端 Lead 尚未實作（ISSUE-225 第 2 階段）");
+  if (spec.model || spec.effort) roleError("lead", "model／effort 指定尚未支援（ISSUE-225 第 4 階段）");
+  if (options?.mode !== "readonly") roleError("lead", "遠端 Lead 尚未實作（ISSUE-225 第 3 階段，目前僅支援 mode: readonly）");
+  return undefined;
 }
 
 /** 依本機 LeadSpec 產生 CLI 啟動參數（modelFlag＋model 與含 level 的 profile args）；無 model／effort 回傳空陣列。 */
-export function leadLaunchArgs(spec: LeadSpec | undefined, context: RoleContext): string[] {
+export function leadLaunchArgs(spec: LeadSpec | undefined, context: RoleContext, options?: { mode?: string }): string[] {
   if (!spec) return [];
-  const profile = preflightLead(spec, context);
+  if (spec.machine && spec.machine !== "local") return [];
+  const profile = preflightLead(spec, context, options);
   if (!profile) return [];
   return [
     ...(profile.model && profile.modelFlag ? [profile.modelFlag, profile.model] : []),
