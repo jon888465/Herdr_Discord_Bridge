@@ -133,6 +133,7 @@ export function classifyRoleRejection(text: string): string {
     "machine 未開放遠端 Lead",
     "machine 沒有設定 hookSocket",
     "遠端 Lead 尚未實作",
+    "遠端 Lead 目前僅支援 mode: readonly",
     "model／effort 指定尚未支援",
   ])
     if (detail!.startsWith(label)) return `卡片角色指定無效：${role}：${label}`;

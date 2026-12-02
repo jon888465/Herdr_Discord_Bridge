@@ -99,7 +99,7 @@ export function preflightLead(spec: LeadSpec, context: RoleContext, options?: { 
   const remote = context.remoteMachines?.find((m) => m.id === machine);
   if (!remote || !remote.lead || !remote.kinds.includes(spec.agent)) roleError("lead", `machine 未開放遠端 Lead（${machine}）`);
   if (!remote.hook) roleError("lead", `machine 沒有設定 hookSocket，不能當 Lead（${machine}）`);
-  if (options?.mode !== "readonly") roleError("lead", "遠端 Lead 尚未實作（ISSUE-225 第 3 階段，目前僅支援 mode: readonly）");
+  if (options?.mode !== "readonly") roleError("lead", "遠端 Lead 目前僅支援 mode: readonly（ISSUE-225 第 3 階段）");
   if (spec.model || spec.effort) roleError("lead", "model／effort 指定尚未支援（ISSUE-225 第 4 階段）");
   return undefined;
 }
