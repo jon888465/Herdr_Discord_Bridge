@@ -2508,7 +2508,7 @@ async function startTeamTask(
       },
       prompt,
       lead: readyLead,
-      ...(remoteLead ? { beforeTurnComplete: remoteLead.afterTurn } : {}),
+      ...(remoteLead ? { afterLeadTurn: remoteLead.afterTurn } : {}),
       workers,
       replan: true,
       labelWorker: (worker, role) => runtime.herdr.labelWorkerRole(worker.pane_id, role),
@@ -3613,7 +3613,7 @@ function startAutopick(runtime: Runtime): () => void {
       );
       if (!effectiveRoles && !leadSpec) return;
       try {
-        if (leadSpec) preflightLead(leadSpec, ctx);
+        if (leadSpec) preflightLead(leadSpec, ctx, { mode: card.mode });
         if (effectiveRoles) preflightRoles(effectiveRoles, ctx);
       } catch (error) {
         return error instanceof Error ? error.message : "卡片角色指定無效";

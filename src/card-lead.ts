@@ -1,5 +1,4 @@
-// ISSUE-225 第 1 階段：卡片 `lead` 的解析、格式化與撿卡前檢查（docs/remote-lead.md）。
-// 只做「看得懂與擋得下」：**不啟動任何遠端 Lead**——通過所有檢查的遠端 Lead 在這個階段仍以「尚未實作」拒絕。
+// ISSUE-225：卡片 `lead` 的解析、格式化與撿卡前檢查（docs/remote-lead.md）。
 //
 // 寫法：
 //   lead: agy                      只寫種類（舊寫法，本機，行為不變）
@@ -64,7 +63,7 @@ export function formatLead(spec: LeadSpec): string {
  * 所以斷線要先於「有沒有開放」判斷。拒絕訊息不帶 machine 名稱的分類由 `card-notify` 處理。
  * 本機（沒寫或 `local`）：只有種類時不擋（回傳 undefined）；指定 model／effort 時依 `agentProfiles`
  * 允許清單驗證並回傳對應的 profile（ISSUE-231），找不到或 CLI 不支援 level 一律 fail-closed。
- * 遠端：通過所有檢查後仍拒絕（尚未實作），**不啟動任何東西、不 fallback 本機**。
+ * 遠端：只允許 readonly，且目前不支援 model／effort；其他 mode fail-closed、不 fallback 本機。
  */
 export function preflightLead(spec: LeadSpec, context: RoleContext, options?: { mode?: string }): AgentProfile | undefined {
   const machine = spec.machine ?? "local";
@@ -100,8 +99,8 @@ export function preflightLead(spec: LeadSpec, context: RoleContext, options?: { 
   const remote = context.remoteMachines?.find((m) => m.id === machine);
   if (!remote || !remote.lead || !remote.kinds.includes(spec.agent)) roleError("lead", `machine 未開放遠端 Lead（${machine}）`);
   if (!remote.hook) roleError("lead", `machine 沒有設定 hookSocket，不能當 Lead（${machine}）`);
-  if (spec.model || spec.effort) roleError("lead", "model／effort 指定尚未支援（ISSUE-225 第 4 階段）");
   if (options?.mode !== "readonly") roleError("lead", "遠端 Lead 尚未實作（ISSUE-225 第 3 階段，目前僅支援 mode: readonly）");
+  if (spec.model || spec.effort) roleError("lead", "model／effort 指定尚未支援（ISSUE-225 第 4 階段）");
   return undefined;
 }
 

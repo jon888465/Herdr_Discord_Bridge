@@ -123,9 +123,8 @@ test("preflightLead：遠端依序檢查 Stage 1，readonly 無 model/effort 通
   assert.match(reason(spec(), context({ machine: { lead: undefined } })), /machine 未開放遠端 Lead/);
   assert.match(reason(spec({ agent: "codex" }), context()), /machine 未開放遠端 Lead/);
   assert.match(reason(spec(), context({ machine: { hook: false } })), /沒有設定 hookSocket/);
-  assert.match(reason(spec(), context()), /遠端 Lead 尚未實作/);
   assert.equal(preflightLead(spec(), context(), { mode: "readonly" }), undefined);
-  assert.match(reason(spec(), context()), /遠端 Lead 尚未實作/);
+  assert.match((() => { try { preflightLead(spec(), context()); return ""; } catch (e) { return String(e); } })(), /目前僅支援 mode: readonly/);
   assert.match((() => { try { preflightLead(spec({ model: "m" }), context(), { mode: "readonly" }); return ""; } catch (e) { return String(e); } })(), /model／effort 指定尚未支援/);
   assert.match((() => { try { preflightLead(spec(), context(), { mode: "coding" }); return ""; } catch (e) { return String(e); } })(), /目前僅支援 mode: readonly/);
 });
@@ -135,7 +134,7 @@ test("通知只放分類過的固定標籤，不帶 machine 名稱", () => {
     ["卡片角色指定無效：lead：machine 已斷線（m1），不會 fallback 到本機，連線後再重試", "卡片角色指定無效：lead：machine 已斷線"],
     ["卡片角色指定無效：lead：machine 未開放遠端 Lead（m1）", "卡片角色指定無效：lead：machine 未開放遠端 Lead"],
     ["卡片角色指定無效：lead：machine 沒有設定 hookSocket，不能當 Lead（m1）", "卡片角色指定無效：lead：machine 沒有設定 hookSocket"],
-    ["卡片角色指定無效：lead：遠端 Lead 尚未實作（ISSUE-225 第 2 階段）", "卡片角色指定無效：lead：遠端 Lead 尚未實作"],
+    ["卡片角色指定無效：lead：遠端 Lead 尚未實作（ISSUE-225 第 3 階段，目前僅支援 mode: readonly）", "卡片角色指定無效：lead：遠端 Lead 尚未實作"],
     ["卡片角色指定無效：lead：不存在 machine m1", "卡片角色指定無效：lead：不存在 machine"],
   ] as const) {
     const label = classifyRoleRejection(text);

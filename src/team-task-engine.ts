@@ -718,15 +718,18 @@ export class TeamTaskEngine {
           task.detail = event.detail;
           break;
         case "task_failed":
-          task.state = task.turns.length ? "blocked" : "failed";
+          task.turns = task.turns.filter((turn) => turn.state !== "dispatched");
+          task.state = "failed";
           task.detail = event.detail;
-          if (task.turns.length)
+          if (task.turns.length) {
+            task.state = "blocked";
             task.recovery = {
               status: "unknown",
               reason:
                 "Unsettled dispatch; inspect before cancelling. No automatic replay.",
               observations: [],
             };
+          }
           break;
       }
       if (

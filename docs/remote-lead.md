@@ -132,7 +132,7 @@ card commit → card pr → card review／card loop（不再要求作者 pane �
 | 階段 | 內容 | 驗收（每項要實機證據，且明寫樣本數與範圍） |
 | --- | --- | --- |
 | 0 | 本設計文件經使用者確認 A 到F | 使用者回覆決定 |
-| 1 | **（已實作，待實機驗收，2026-11-27）**解析與驗證：`lead` 四段格式、`cardReview.lead` 閘門、hook 要求、斷線拒絕、撿卡前檢查；**不啟動任何遠端 Lead** | 單元測試（已有）；撿卡前拒絕訊息實機一次 |
+| 1 | **（歷史階段行為，已實作，待實機驗收，2026-11-27）**當時只做解析與驗證：`lead` 四段格式、`cardReview.lead` 閘門、hook 要求、斷線拒絕、撿卡前檢查；該階段不啟動任何遠端 Lead。**第 2 階段現已允許 `mode: readonly` 啟動遠端 Lead**，尚待遠端沙盒驗收。 | 單元測試（已有）；撿卡前拒絕訊息實機一次 |
 | 2 | **已實作、待實機驗收（2026-12-02）：**readonly 卡啟動唯讀遠端 Lead；要求 `cardReview.lead`、kind 與 hook；Stage 1 預檢順序維持 machine、斷線、開放/kind、hook，再拒絕 model/effort（第 4 階段）與非 readonly（第 3 階段）。planning 優先使用 Stop hook；terminal fallback 依序嘗試嚴格 JSON、Codex unwrap、修復 JSON 字串、unwrap 後修復。每個 Lead 回合後驗證遠端 fingerprint 與本機 tree digest；完成、取消、失敗均清理，blocked／timeout 保留現場。斷線 fail-closed，不轉本機。 | 沙盒 readonly 卡，遠端 Lead 完成一個計畫與回報；斷線不 fallback；cleanup 乾淨 |
 | 3 | worktree 卡：快照、`afterTurn` 指紋、PR 階段 review／fix 不再依賴作者 pane（D） | 沙盒 L0 到 commit；L1 開 PR 並 `card review`；L2 loop 到停在 CI |
 | 4 | model 與 effort：agy `levelArgs`、`agy models` 驗證 | 沙盒卡指定 `neon`／`medium` 實際啟動並確認 session 的 model 與 effort |
@@ -155,5 +155,5 @@ card commit → card pr → card review／card loop（不再要求作者 pane �
 | D | **同意**：PR 階段 review／fix 不再依賴作者 pane |
 | A | **同意**：先用任務開始時的快照，接受它會過期 |
 | C／風險 6 | **遠端 Lead 的 machine 必須有 hook**（見 C 對 hook 的說明）；第 1 階段實作這個檢查 |
-| 順序 | **同意先做第 1 階段**（解析與撿卡前檢查，不啟動任何遠端 Lead） |
+| 順序 | **歷史決定：**2026-11-27 同意先做第 1 階段（解析與撿卡前檢查，當時不啟動任何遠端 Lead）；第 2 階段現已實作 readonly 遠端啟動，待實機驗收 |
 | E | **確認（照建議）**：PR 階段的作者改成 implement 的 writer（與之後 fixer），不再用 Lead |

@@ -17,6 +17,8 @@ import {
 import type { Card } from "../src/card.js";
 import { CardStore } from "../src/card-store.js";
 import { notificationReason } from "../src/card-notify.js";
+import { preflightLead } from "../src/card-lead.js";
+import type { RoleContext } from "../src/card-role-assignment.js";
 import {
   parsePolicy,
   type LoadedPolicy,
@@ -95,6 +97,31 @@ test("nothing is picked when no project is opted in", () => {
   );
   assert.ok(parsed.ok);
   assert.equal(pickNext(parsed.policy, [card("REQ-20261105-a")]), undefined);
+});
+
+test("roleGate preflight permits readonly remote Lead cards and rejects non-readonly cards", () => {
+  const policy = policyFor("L0", "agy");
+  const remote = card("REQ-remote-lead", {
+    lead: "agy",
+    leadSpec: { machine: "m1", agent: "agy" },
+    mode: "readonly",
+  });
+  const roleContext: RoleContext = {
+    machineIds: ["m1"],
+    profiles: [],
+    remoteMachines: [{ id: "m1", kinds: ["agy"], lead: true, hook: true }],
+  };
+  const roleGate = (current: Card, spec?: { machine?: string; agent: string }) => {
+    try {
+      if (spec) preflightLead(spec as { machine?: string; agent: "agy" }, roleContext, { mode: current.mode });
+      return undefined;
+    } catch (error) {
+      return error instanceof Error ? error.message : String(error);
+    }
+  };
+  assert.equal(pickNext(policy, [remote], new Set(), undefined, roleGate)?.card.id, remote.id);
+  const coding = { ...remote, id: "REQ-remote-coding", mode: undefined };
+  assert.equal(pickNext(policy, [coding], new Set(), undefined, roleGate), undefined);
 });
 
 function fakeSteps(over: Partial<AutopickSteps> = {}) {
