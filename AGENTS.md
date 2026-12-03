@@ -55,6 +55,7 @@
 本 repo 是公開的。推上 GitHub 的 commit、PR 標題與內文、review 留言，即使之後 squash、改寫或刪分支，仍會留在 PR 頁面與 `refs/pull/*`，無法自行清除。所以**每次 commit 之前**都要對要提交的內容做去識別化審核，不能先推再補修。
 
 - **審核範圍：**本次 commit 的新增行、commit 訊息、PR 標題與內文。Agent 產生的程式、測試、文件、卡片內容與實機紀錄都算。
+- **commit 的作者與 committer：**也在審核範圍內。git 沒有設定 `user.name`／`user.email` 時，會自動用「本機帳號@主機名」當作者，等於公開主機名。commit 前用 `git log -1 --format='%an <%ae> | %cn <%ce>'` 確認是 GitHub 的 noreply 信箱（`<id>+<帳號>@users.noreply.github.com`），不是 `.local` 或其他本機名稱；不是就先停下回報，不要推送。
 - **不得出現：**
   - IP 位址（含私有網段與 VPN 網段）、主機名稱、內部網域。
   - 個人帳號、email、家目錄的絕對路徑（例如 `/Users/<帳號>/…`、`/home/<帳號>/…`）。
