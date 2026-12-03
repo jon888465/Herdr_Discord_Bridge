@@ -53,6 +53,7 @@ type Opts = {
   start?: () => void;
   files?: string[];
   record?: boolean;
+  kind?: string;
 };
 
 function setup(o: Opts = {}) {
@@ -75,7 +76,7 @@ function setup(o: Opts = {}) {
     log.push(`start:${startInput.machineId}:${startInput.role}:${startInput.cwd}`);
     o.start?.();
     return {
-      agent: podAgent,
+      agent: { ...podAgent, agent: o.kind ?? podAgent.agent },
       continuity: "new-session",
       afterTurn: async () => {
         log.push("afterTurn");
@@ -113,6 +114,14 @@ test("沒有 profile、工作樹不乾淨：派工前就拒絕，沒有啟動遠
   const dirtyResult = await dirty.run();
   assert.ok(!dirtyResult.ok && dirtyResult.stage === "state" && /未提交的修改/.test(dirtyResult.error));
   assert.deepEqual(dirty.log, []);
+});
+
+test("Codex session 探測只接受精確 OK 回覆", async () => {
+  for (const text of ["其他內容", "OK\n額外內容"]) {
+    const h = setup({ kind: "codex", turn: () => ({ state: "done", text }) });
+    await assert.rejects(h.run(), /session 不明/);
+    assert.ok(!h.log.some((line) => line.startsWith("record:") || line.startsWith("turn:") && line.endsWith("true")));
+  }
 });
 
 test("遠端啟動失敗：ok:false、stage start，沒有任何取回", async () => {

@@ -87,7 +87,10 @@ export async function fixCardWorktree(
   const written = deps.taskWriter(taskId);
   // 遠端 fixer 要比對 writer 與先前 fixer 的 session：writer 不明就在建立任何東西之前拒絕。
   if (remote && !written?.ok) throw new Error(written ? written.reason : `找不到卡片 ${card.id} 的作者（implement writer 記錄），不派工給遠端 fixer`);
-  const sessions = [...(written?.ok ? written.sessions : []), ...deps.fixers.forTask(card.id, taskId).flatMap((f) => (f.session ? [f.session] : []))];
+  const priorFixers = deps.fixers.forTask(card.id, taskId);
+  if (remote && priorFixers.some((fixer) => !fixer.session))
+    throw new Error("先前 fixer 的 session 不明，無法確認遠端 fixer 獨立性，不派工");
+  const sessions = [...(written?.ok ? written.sessions : []), ...priorFixers.map((fixer) => fixer.session).filter((session): session is NonNullable<typeof session> => session !== undefined)];
   const input: Parameters<typeof runCardFix>[1] = {
     card: effectiveCard,
     round: options.round,

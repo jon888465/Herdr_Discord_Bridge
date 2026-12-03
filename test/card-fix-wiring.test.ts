@@ -112,6 +112,16 @@ test("a Lead on a remote machine is no longer refused by card fix, and its pane 
   assert.ok(h.log[0]!.startsWith("create:") && h.log.includes("start:codex:w20:p9"), "a local workspace");
 });
 
+test("remote fixer refuses dispatch when an earlier fixer session is unknown", async () => {
+  const h = setup({
+    taskRoleSnapshot: () => ({ roles: { fixer: { machine: "pod", agent: "agy" } }, candidates: { fixer: [{ id: "agy", kind: "agy", capabilities: ["implementation"] }] }, remoteMachines: [{ id: "pod", kinds: ["agy"], write: true }] } as never),
+    roleContext: { machineIds: ["pod"], profiles: [], remoteMachines: [{ id: "pod", write: true, kinds: ["agy"] }] } as never,
+    fixers: { record: () => {}, forTask: () => [{ cardId: card.id, taskId: "task-2", round: 1, kind: "agy", machine: "pod", headSha: A, recordedAt: "now" }] },
+    remote: { start: async () => assert.fail("unknown prior session must refuse before dispatch") },
+  });
+  await assert.rejects(run(h.deps), /先前 fixer 的 session 不明/);
+});
+
 test("remote Lead without roles.fixer or --agent: a new author of the Lead's kind starts in the local worktree workspace, not on the Lead's pane", async () => {
   const remotePane = "codex-pod:w3:p1";
   const h = setup({ ...lead({ agent: "codex", machine: "codex-pod", pane_id: remotePane }), remote: { start: async () => assert.fail("no remote fixer without roles.fixer") } }, { session: sess("fixer") });

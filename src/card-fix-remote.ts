@@ -52,7 +52,7 @@ async function independentFixerSession(
   let session: unknown = agent.agent_session;
   if (isCodexAgent(agent)) {
     const probe = await flow.runTurn(agent, "只回覆 OK，不要做其他事。", flow.timeoutMs ?? DEFAULT_TIMEOUT_MS);
-    session = probe.state === "done" ? probe.session : undefined;
+    session = probe.state === "done" && probe.text.trim() === "OK" ? probe.session : undefined;
   }
   if (!hasAgentSession(session))
     throw new Error("遠端 fixer 的 session 不明，無法確認與作者是不同 session，不派工");
