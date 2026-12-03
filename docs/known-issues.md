@@ -1,5 +1,21 @@
 # Known Issues
 
+## ISSUE-236：coding 任務的驗收閘門永久保留舊版本的「唯讀期間版本漂移」，之後的版本即使 review 與 verify 都通過也無法完成
+
+2026-12-03。狀態：**待調查**（根因的程式位置已讀碼確認，修正方向與第一次漂移的來源尚未確認）。
+
+**使用者可見症狀：**卡片 `REQ-20261203-remote-lead-s3a1`（本機 claude implement、本機 codex review／verify，手動 `card assign --coding` 在既有 worktree 重跑），task `task-d9f8ed0f-0eed-4031-a196-f205a5c2c560` 跑了 6 次 review／verify。最後一次 review-6 `pass`、verify-6 通過（typecheck、lint、`npm test`、diff 大小檢查全部 exit 0），兩者的開始與結束版本指紋都等於目前版本 `0f45a658`。但 task 在 2026-12-03 06:49 UTC 以 `Lead reached the planning round limit; task remains incomplete` 失敗，`coding.stage` 停在 `ready-to-integrate`，驗收原因只剩兩條：`read-only version drifted during review-1` 與 `read-only version drifted during verify-1`。因為 task 沒有完成，`card commit` 無法使用，最後改由人工 commit、開 PR #428，再以 `card attach-pr` 登記回卡片。
+
+**預期行為：**舊版本上的漂移只讓那一次 review／verify 不算數；之後在穩定版本上通過的 review 與 verify 應能讓 task 完成。
+
+**已確認根因（讀碼）：**`src/coding-workflow.ts` 的驗收檢查對 `state.artifacts` 裡**每一個** review／verify artifact，只要有 `driftReason` 就加一條原因，沒有比對那個 artifact 是否屬於目前版本。所以只要一次漂移發生過，之後不論哪個版本都無法通過驗收，Lead 只能一直重排直到規劃輪數用完。
+
+**未確認：**(1) 第一輪 review-1 與 verify-1 期間是什麼改動了工作樹（兩者開始指紋 `df5b374f`、結束 `13ac9171`；當時 implement 已回報完成，兩者平行執行）；(2) 修正方向：只計目前版本指紋的漂移，或改成漂移只讓該 artifact 不算通過、不另外擋驗收。
+
+**觀察（未處理）：**同一張卡後幾輪的 verify 自己在驗證指令裡執行了 `git add -N .`（量測含未追蹤檔的 diff 大小），讓新增的檔案進入暫存區；`card commit` 要求「暫存區原本是空的」，所以即使 task 完成，這個狀態也會讓 `card commit` 被拒。唯讀角色會改動 index 這點目前沒有守門。
+
+**未驗證項目與下一步：**尚無修正。下一步：先決定修正方向並補失敗測試（舊版本 artifact 有漂移、目前版本 review／verify 都通過時應可完成），再用沙盒卡驗收。
+
 ## ISSUE-235：遠端角色斷線後留下的現場（workspace、暫存目錄、trust 設定）不會在重新連線後自動清理，`card cleanup` 也清不到
 
 2026-12-03。狀態：**方向 (a) 已驗收（補修後實機 1 個樣本，範圍有限）；方向 (b)(c) 未做，問題未完全解決**（先前：第一版 #424 實機驗收失敗，補修 #425）（現象在 1 個樣本重現；根因由讀碼確認並與日誌一致，沒有用額外的探針重現驗證）。
