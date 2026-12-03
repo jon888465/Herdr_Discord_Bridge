@@ -2,7 +2,7 @@
 
 ## ISSUE-235：遠端角色斷線後留下的現場（workspace、暫存目錄、trust 設定）不會在重新連線後自動清理，`card cleanup` 也清不到
 
-2026-12-03。狀態：**待調查（根因已由讀碼確認，尚未修正）**（現象在 1 個樣本重現；根因與日誌一致，但沒有用額外的探針重現驗證）。
+2026-12-03。狀態：**修正中（方向 (a) 已實作並通過自動化檢查，待實機驗收；方向 (b)(c) 未做）**（現象在 1 個樣本重現；根因由讀碼確認並與日誌一致，沒有用額外的探針重現驗證）。
 
 **使用者可見症狀：**遠端 Lead 執行中手動斷線（見 ISSUE-225 的斷線驗收，卡 `REQ-20261203-remote-lead-disconnect`），卡片依預期 fail-closed 失敗，但遠端 `codex-pod` 上留下：Lead 的 Herdr workspace（`wS`，標籤 `task-605651898a-df5b33a2`，最後狀態 `done`）、`/root/herdr-card-review/…__605651898a` 暫存目錄，以及 `/root/.codex/config.toml` 中該目錄的 `[projects."…"]` trust 區塊。bridge 日誌只有一行 `remote role codex-pod: cleanup_pending workspace,trust,directory label task-605651898a-df5b33a2 dir`。重新連線（日誌 `machine codex-pod: connected`）約 1 分鐘內遠端現場沒有被清掉；在 bridge 主控台執行 `card cleanup REQ-20261203-remote-lead-disconnect` 回「❌ 卡片 … 沒有作用中的 worktree」（該指令只處理本機 worktree 卡）。
 
@@ -16,7 +16,13 @@
 
 **暫時處置（2026-12-03，手動）：**經 ssh 直連 `codex-pod`，先核對標籤與路徑對應該張卡，再 `herdr workspace close wS`、刪除該暫存目錄、從 `/root/.codex/config.toml` 移除該 trust 區塊（備份 `config.toml.bak-pre-leftover` 留在 pod 上）；之後遠端 workspace 只剩原有三個。**沒有修正程式。**
 
-**修正方向（尚未決定、尚未實作）：**(a) 把 Lead 清理回傳的 pending 字串寫成卡片流程紀錄的 `cleanup_pending` 事件並進通知，至少讓人看得到；(b) machine 在清理當下已斷線時，不要當成一般失敗，而是把待清理項目持久化，重新連線後重試；(c) `card cleanup` 對遠端現場回「遠端現場要另外處理」的提示，或提供遠端清理入口。**未驗證項目與下一步：**選定方向後，用斷線沙盒卡（`REQ-20261203-remote-lead-disconnect` 的情境）驗收「斷線後重連，遠端現場被清掉或被明確列出」，並補自動化測試涵蓋「清理時 machine 已斷線」。
+**修正方向：**(a) 把 Lead 清理回傳的 pending 字串寫成卡片流程紀錄的事件，至少讓人看得到；(b) machine 在清理當下已斷線時，把待清理項目持久化，重新連線後重試；(c) `card cleanup` 對遠端現場回「遠端現場要另外處理」的提示，或提供遠端清理入口。**使用者 2026-12-03 決定先做 (a)，持久化暫時不用；(b)(c) 未做。**
+
+**修正（方向 (a)，2026-12-03，未部署）：**`src/card-events.ts` 新增事件 `remote_cleanup_pending`（固定樣板「遠端清理待處理：<machine>：workspace、trust、directory 的子集」，只含機器名稱與固定標籤，不帶 workspace id 或目錄；`pending` 驗證為不重複的固定標籤子集，並匯出 `REMOTE_CLEANUP_ITEMS`）；`src/remote-snapshot.ts` 新增 `remoteCleanupPendingItems(note)`，從 `cleanup()` 回傳的「（cleanup_pending：…）」字串取出項目（固定順序，非字串或沒有項目回空陣列）；`src/autopick-wiring.ts` 的遠端 Lead `close` 與派工前失敗路徑不再丟掉清理回傳值，有沒清成的項目就呼叫新的 `recordRemoteCleanupPending`（記錄函式丟錯只留 console，不影響收尾，清理本身丟錯照舊向外拒絕）；`src/main.ts` 以 `CardStore.recordEvent` 寫入（eventId `rcp-<machine>-<毫秒>`，符合 64 字元上限）。`SPEC.md` 的遠端 Lead 段落同步。
+
+**測試（2026-12-03，本機 macOS，worktree，基準 `08a7a66`）：**`npm run typecheck`、`npm run lint`（302 檔）通過；`npm test` 2417 項：2416 pass、0 fail、1 skipped（基準 2411，新增 6 項：`test/card-events.test.ts` 3 項、`test/autopick-wiring.test.ts` 2 項、`test/remote-snapshot.test.ts` 1 項）。**反向驗證：**暫時把記錄條件改成永遠不成立後重建，`test/autopick-wiring.test.ts` 的兩項新測試轉紅（2 fail），還原後通過。**限制：**自動化測試涵蓋事件樣板、解析函式與 wiring，**沒有實機驗收**（需要再做一次斷線沙盒卡，確認流程紀錄出現 `remote_cleanup_pending`）；**重新連線後不會自動重試、也沒有持久化待清理項目、`card cleanup` 對遠端現場仍無作用**（(b)(c) 未做）；Worker 角色的遠端清理路徑沒有檢查是否有同樣的丟棄問題；通知內容沒有加入這個事件（只進流程紀錄）。
+
+**未驗證項目與下一步：**部署後用斷線沙盒卡（`REQ-20261203-remote-lead-disconnect` 的情境）實機驗收「斷線後流程紀錄出現 `remote_cleanup_pending`」；(b)(c) 之後再決定；補一個「清理當下 machine 已斷線」的整合層自動化測試（目前只有 wiring 與解析的單元測試）。
 
 ## ISSUE-234：遠端 machine 上 codex 啟動後 3 秒退出（app-server daemon 的 socket 連結殘留），遠端角色「準備失敗」
 

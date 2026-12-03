@@ -11,6 +11,7 @@ import fs from "node:fs";
 import { startAgentInPane, type AgentStartPort } from "./agent-start.js";
 import type { AutopickJob, AutopickSteps } from "./autopick.js";
 import type { RoleCleanupReason } from "./card-role-session.js";
+import { remoteCleanupPendingItems } from "./remote-snapshot.js";
 import type { AgentRecord } from "./types.js";
 
 export const AUTOPICK_USER = "autopick";
@@ -46,6 +47,8 @@ export interface AutopickWiringDeps {
   startRemoteLead?: (job: AutopickJob) => Promise<{ agent: AgentRecord; cleanup(reason?: RoleCleanupReason): Promise<unknown>; afterTurn(): Promise<void> }>;
   registerRemoteLead?: (cardId: string, lead: { agent: AgentRecord; afterTurn(): Promise<void> }) => void;
   clearRemoteLead?: (cardId: string) => void;
+  /** ISSUE-235：遠端 Lead 收尾後仍有項目沒清成（workspace／trust／directory）時，把固定標籤記到卡片；不提供就只留 console。 */
+  recordRemoteCleanupPending?: (cardId: string, machine: string, pending: string[]) => void;
   validateJob?: (job: AutopickJob) => void;
   /** 依有效 Lead 解析啟動參數（model／level）；未提供或空陣列時不加參數。 */
   leadArgs?: (job: AutopickJob) => string[] | undefined;
@@ -99,18 +102,30 @@ export function createAutopickSteps(deps: AutopickWiringDeps): AutopickSteps {
         if (job.card.mode !== "readonly") throw new Error("遠端 Lead 目前僅支援 mode: readonly");
         if (!deps.startRemoteLead) throw new Error("遠端 Lead 尚未實作，未 fallback 到本機");
         const remote = await deps.startRemoteLead(job);
+        // ISSUE-235：清理回傳的「（cleanup_pending：…）」原本被丟掉；有沒清成的項目就記到卡片，不影響後續流程。
+        const cleanup = async (reason: RoleCleanupReason) => {
+          const note = await remote.cleanup(reason);
+          const pending = remoteCleanupPendingItems(note);
+          const machine = typeof remote.agent.machine === "string" ? remote.agent.machine : undefined;
+          if (pending.length && machine)
+            try {
+              deps.recordRemoteCleanupPending?.(job.card.id, machine, pending);
+            } catch (error) {
+              console.error(`自動撿卡：遠端清理待處理記錄失敗（${job.card.id}）：${error instanceof Error ? error.message : String(error)}`);
+            }
+        };
         try {
           deps.registerRemoteLead?.(job.card.id, remote);
           await deps.command(`wk use ${remote.agent.workspace_id}`);
           await deps.command(`agent use ${remote.agent.pane_id}`);
         } catch (error) {
           deps.clearRemoteLead?.(job.card.id);
-          await remote.cleanup("before_dispatch_failure").catch(() => undefined);
+          await cleanup("before_dispatch_failure").catch(() => undefined);
           throw error;
         }
         return { cleanupOnExit: true, close: async (reason?: RoleCleanupReason) => {
           deps.clearRemoteLead?.(job.card.id);
-          await remote.cleanup(reason ?? "completed");
+          await cleanup(reason ?? "completed");
         } };
       }
       if (deps.allowedWorkspaceIds.length)

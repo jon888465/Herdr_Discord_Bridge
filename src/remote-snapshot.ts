@@ -7,6 +7,7 @@ import os from "node:os";
 import path from "node:path";
 import type { AgentProfile } from "./agent-pool.js";
 import { doneAsReady, waitUntilReady } from "./agent-ready.js";
+import { REMOTE_CLEANUP_ITEMS } from "./card-events.js";
 import { assertFreshProfile } from "./card-role-assignment.js";
 import { settleWorkingAgent } from "./lead-settle.js";
 import { assertReadyIdentity, type RoleCleanupReason } from "./card-role-session.js";
@@ -123,6 +124,18 @@ export type RemoteRoleDeps = Pick<RemoteReviewDeps, "machine" | "exec" | "origin
   fetch?(machine: MachineConfig): RemoteFetch;
   localGit?(cwd: string): LocalGit;
 };
+
+/**
+ * 從遠端角色 `cleanup()` 回傳的說明字串（`（cleanup_pending：workspace、trust、directory）`）取出沒清成的固定項目。
+ * 沒有 `cleanup_pending`、不是字串（例如沒有回傳）或沒有認得的項目時回傳空陣列；順序固定為 workspace、trust、directory（ISSUE-235）。
+ */
+export function remoteCleanupPendingItems(note: unknown): string[] {
+  if (typeof note !== "string") return [];
+  const marker = note.indexOf("cleanup_pending：");
+  if (marker < 0) return [];
+  const tail = note.slice(marker + "cleanup_pending：".length);
+  return REMOTE_CLEANUP_ITEMS.filter((item) => tail.includes(item));
+}
 
 /** 失敗不 fallback 本機。cleanup：blocked／timeout／uncertain 保留（與 card-role-session 對同一 RoleCleanupReason 一致）；workspace 沒關成不刪目錄，記 cleanup_pending。 */
 export async function startRemoteRole(

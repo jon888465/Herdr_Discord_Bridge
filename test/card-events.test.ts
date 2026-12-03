@@ -107,7 +107,24 @@ const templates: Array<[CardEvent, string]> = [
     { ...base, event: "cleanup_pending", reason: "dirty_worktree" },
     "清理待處理：dirty_worktree",
   ],
+  [
+    { ...base, event: "remote_cleanup_pending", machine: "codex-pod", pending: "workspace,trust,directory" },
+    "遠端清理待處理：codex-pod：workspace、trust、directory",
+  ],
+  [
+    { ...base, event: "remote_cleanup_pending", machine: "pod", pending: "directory" },
+    "遠端清理待處理：pod：directory",
+  ],
 ];
+
+test("ISSUE-235: remote_cleanup_pending only accepts a unique subset of the fixed labels", () => {
+  const entry = (pending: string) => ({ ...base, event: "remote_cleanup_pending", machine: "pod", pending });
+  for (const bad of ["", "foo", "workspace,workspace", "workspace,/root/x", "workspace,trust,directory,workspace", "Workspace", "workspace;trust"]) {
+    const result = buildLogEntry(entry(bad) as CardEvent);
+    assert.equal(result.ok, false, `rejects ${JSON.stringify(bad)}`);
+  }
+  assert.equal(buildLogEntry({ ...entry("workspace"), machine: "bad machine!" } as CardEvent).ok, false);
+});
 
 for (const [event, text] of templates) {
   test(`${event.event} is rendered from its fixed template`, () => {

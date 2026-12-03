@@ -3576,6 +3576,17 @@ function startAutopick(runtime: Runtime): () => void {
         autopickRemoteLeads.set(id, { ...remote, machine, cleanup: async () => {} });
       },
       clearRemoteLead: (id) => autopickRemoteLeads.delete(id),
+      // ISSUE-235：遠端 Lead 收尾後沒清成的項目（例如 machine 已斷線）記到卡片流程紀錄，現場保留給人處理。
+      recordRemoteCleanupPending: (id, machine, pending) => {
+        const logged = new CardStore(rootDir).recordEvent(id, {
+          event: "remote_cleanup_pending",
+          machine,
+          pending: pending.join(","),
+          time: new Date().toISOString().replace(/\.\d{3}Z$/, "Z"),
+          eventId: `rcp-${machine.replace(/[^A-Za-z0-9_-]/g, "-").slice(0, 32)}-${Date.now()}`,
+        });
+        if (!logged.ok) console.error(`自動撿卡：遠端清理待處理記錄失敗（${id}）：${logged.error}`);
+      },
       port: runtime.herdr,
       command,
       registerWorktreeSource: (id, source) => autopickSources.set(id, source),

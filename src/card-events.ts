@@ -52,6 +52,8 @@ const BLOCK_REASONS = [
   "dirty_worktree",
 ] as const;
 const CLEANUP_PENDING = ["dirty_worktree", "unreachable", "error"] as const;
+/** 遠端角色收尾時可能留下的項目（ISSUE-235）；`remote_cleanup_pending` 的 `pending` 只准這些標籤。 */
+export const REMOTE_CLEANUP_ITEMS = ["workspace", "trust", "directory"] as const;
 
 export type CardEvent = { time: string; eventId: string } & (
   | ({ event: "role_assigned" } & RoleIdentity)
@@ -121,6 +123,16 @@ export type CardEvent = { time: string; eventId: string } & (
       key: string;
     }
   | { event: "cleanup_pending"; reason: (typeof CLEANUP_PENDING)[number] }
+  | {
+      /**
+       * ISSUE-235：遠端角色（目前是遠端 Lead）收尾時，workspace、trust、directory 有項目沒清成（例如 machine 已斷線），
+       * 現場保留給人處理。`pending` 是以逗號分隔的固定標籤（`REMOTE_CLEANUP_ITEMS` 的子集、不重複）；
+       * 定位資訊（workspace id、完整目錄）只進 console，紀錄維持固定標籤。
+       */
+      event: "remote_cleanup_pending";
+      machine: string;
+      pending: string;
+    }
 );
 
 /** Only explicit identity facts; never session history, prompts or output. */
@@ -530,6 +542,20 @@ function render(fields: Fields): { text: string; suspicious: boolean } {
         text: `清理待處理：${oneOf(fields, "reason", CLEANUP_PENDING)}`,
         suspicious: false,
       };
+    case "remote_cleanup_pending": {
+      const machine = text(fields, "machine", MACHINE, "machine id");
+      const pending = text(fields, "pending", /^[a-z]{1,16}(,[a-z]{1,16}){0,2}$/, "comma-separated cleanup items");
+      const items = pending.split(",");
+      if (
+        new Set(items).size !== items.length ||
+        items.some((item) => !(REMOTE_CLEANUP_ITEMS as readonly string[]).includes(item))
+      )
+        throw new FieldError(`field "pending" must be a unique subset of ${REMOTE_CLEANUP_ITEMS.join("/")}`);
+      return {
+        text: `遠端清理待處理：${machine}：${items.join("、")}`,
+        suspicious: false,
+      };
+    }
     default:
       throw new FieldError(`unknown event "${String(fields.event)}"`);
   }

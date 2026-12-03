@@ -102,6 +102,73 @@ test("remote Lead starts and routes remotely; dispatch failure clears and cleans
   assert.equal(cleaned, "before_dispatch_failure");
 });
 
+test("ISSUE-235: a remote Lead cleanup that leaves items behind is recorded on the card with fixed labels", async () => {
+  const records: Array<[string, string, string[]]> = [];
+  const lead = (note: unknown, cleanup?: () => Promise<unknown>) => ({
+    agent: { pane_id: "pod:w3:p1", terminal_id: "pod:t", workspace_id: "pod:w3", tab_id: "", agent: "claude", agent_status: "idle", machine: "pod" } as AgentRecord,
+    afterTurn: async () => {},
+    cleanup: cleanup ?? (async () => note),
+  });
+  const start = async (remote: ReturnType<typeof lead>, recordFails = false) => {
+    const j = job({ leadSpec: { machine: "pod", agent: "claude" }, card: { id: "REQ-x", mode: "readonly" } as Card });
+    const h = harness({
+      startRemoteLead: async () => remote,
+      recordRemoteCleanupPending: (id, machine, pending) => {
+        if (recordFails) throw new Error("disk full");
+        records.push([id, machine, pending]);
+      },
+    });
+    return h.steps.startLead(j);
+  };
+
+  // 收尾時三項都沒清成（例如 machine 已斷線）：記到卡片，只有固定標籤，順序固定。
+  const failed = await start(lead("（cleanup_pending：directory、workspace、trust）"));
+  await failed.close("failed");
+  assert.deepEqual(records, [["REQ-x", "pod", ["workspace", "trust", "directory"]]]);
+
+  // 清乾淨、沒有回傳、不是字串：不記錄。
+  records.length = 0;
+  for (const note of ["", undefined, 42]) await (await start(lead(note))).close("completed");
+  assert.deepEqual(records, []);
+
+  // 記錄函式丟錯不影響收尾，也不丟出去。
+  const errors = console.error;
+  console.error = () => {};
+  try {
+    await (await start(lead("（cleanup_pending：workspace）"), true)).close("failed");
+  } finally {
+    console.error = errors;
+  }
+  assert.deepEqual(records, []);
+
+  // 清理本身丟錯：close 照舊拒絕，沒有記錄。
+  const broken = await start(lead(undefined, async () => { throw new Error("ssh"); }));
+  await assert.rejects(broken.close("failed"), /ssh/);
+  assert.deepEqual(records, []);
+});
+
+test("ISSUE-235: a dispatch failure that leaves remote items behind is recorded and the original error still surfaces", async () => {
+  const records: Array<[string, string, string[]]> = [];
+  const remote = {
+    agent: { pane_id: "pod:w3:p1", terminal_id: "pod:t", workspace_id: "pod:w3", tab_id: "", agent: "claude", agent_status: "idle", machine: "pod" } as AgentRecord,
+    afterTurn: async () => {},
+    cleanup: async () => "（cleanup_pending：workspace、directory）",
+  };
+  const h = harness({
+    startRemoteLead: async () => remote,
+    recordRemoteCleanupPending: (id, machine, pending) => records.push([id, machine, pending]),
+    command: async (s) => {
+      if (s.startsWith("agent use")) throw new Error("dispatch");
+      return "ok";
+    },
+  });
+  await assert.rejects(
+    h.steps.startLead(job({ leadSpec: { machine: "pod", agent: "claude" }, card: { id: "REQ-y", mode: "readonly" } as Card })),
+    /dispatch/,
+  );
+  assert.deepEqual(records, [["REQ-y", "pod", ["workspace", "directory"]]]);
+});
+
 test("a restricted workspace allowlist or a missing repo path is refused before anything is created", async () => {
   const restricted = harness({ allowedWorkspaceIds: ["w1"] });
   await assert.rejects(restricted.steps.startLead(job()), /白名單/);

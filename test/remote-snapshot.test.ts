@@ -6,7 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { validateProfiles } from "../src/agent-pool.js";
 import { REMOVE_SCRIPT, RemoteFailure, assertRemoteValue, remoteCheckoutDir, type RemoteExec } from "../src/remote-checkout.js";
-import { MAX_BUNDLE_BYTES as MAX, createLocalSnapshot, localGit, prepareRemoteSnapshot, startRemoteRole, type RemoteRoleDeps } from "../src/remote-snapshot.js";
+import { MAX_BUNDLE_BYTES as MAX, createLocalSnapshot, localGit, prepareRemoteSnapshot, remoteCleanupPendingItems, startRemoteRole, type RemoteRoleDeps } from "../src/remote-snapshot.js";
 
 const git = (cwd: string, ...a: string[]) => execFileSync("git", ["-C", cwd, "-c", "user.name=t", "-c", "user.email=t@t", ...a], { encoding: "utf8" });
 const failure = (label: string) => (e: unknown) => e instanceof RemoteFailure && e.label === label;
@@ -226,4 +226,16 @@ test("remote role: task snapshot dir differs from the PR-stage remote reviewer d
   eq(h.cwds.length, 1);
   ok(h.cwds[0] !== reviewerDir);
   equal(h.cwds[0], remoteCheckoutDir(ROOT, "acme", "repo", "task-snapshot:t/a"));
+});
+
+test("ISSUE-235: remoteCleanupPendingItems reads the fixed labels from the cleanup note in a fixed order", () => {
+  // 這些字串與上方 startRemoteRole 實際產生的說明格式一致（見失敗訊息的斷言）。
+  eq(remoteCleanupPendingItems("（cleanup_pending：workspace、directory）"), ["workspace", "directory"]);
+  eq(remoteCleanupPendingItems("（cleanup_pending：directory）"), ["directory"]);
+  eq(remoteCleanupPendingItems("（cleanup_pending：workspace、trust、directory）"), ["workspace", "trust", "directory"]);
+  eq(remoteCleanupPendingItems("（cleanup_pending：directory、trust、workspace）"), ["workspace", "trust", "directory"]);
+  // 沒有 pending、空字串、不是字串、沒有認得的項目：全部回空陣列。
+  for (const note of ["", "（已清理）", undefined, null, 7, {}, "（cleanup_pending：）", "（cleanup_pending：foo、bar）"]) eq(remoteCleanupPendingItems(note), []);
+  // 只認 cleanup_pending 之後的文字，前面的內容（例如失敗原因）提到的字不算。
+  eq(remoteCleanupPendingItems("workspace 準備失敗（cleanup_pending：directory）"), ["directory"]);
 });
