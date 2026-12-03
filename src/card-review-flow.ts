@@ -356,6 +356,19 @@ async function reviewInPane(
       reason: ready.reason,
       ...(ready.reason === BLOCKED_AT_START ? { keepPane: true as const } : {}),
     };
+  // Codex 的可信 session 只能由 nonce 從 rollout 找；先完成探測與獨立性核對，
+  // 再寫入任何 reviewer 指派紀錄，避免拒絕的 review 留下成功指派事件。
+  if (isCodexAgent(ready.agent)) {
+    const probe = await deps.runTurn(
+      ready.agent,
+      "只回覆 OK，不要做其他事。",
+      deps.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+    );
+    assertIndependentSessions(
+      input.author,
+      probe.state === "done" ? probe.session : undefined,
+    );
+  }
   if (input.card.roles) {
     const started = agent;
     const live = (await deps.panePort.listAgentsWithWorkspaceNames()).find(
@@ -406,12 +419,6 @@ async function reviewInPane(
     ...ready.agent,
     ...(input.launch?.model ? { model: input.launch.model } : {}),
   };
-
-  // codex 的可信 session 只能由 nonce 從 rollout 找：先送不含內容的探測回合核對獨立性，再送 review。
-  if (isCodexAgent(agent)) {
-    const probe = await deps.runTurn(agent, "只回覆 OK，不要做其他事。", deps.timeoutMs ?? DEFAULT_TIMEOUT_MS);
-    assertIndependentSessions(input.author, probe.state === "done" ? probe.session : undefined);
-  }
 
   let outcome: Outcome;
   let observed: { kind: string; value: string } | undefined;

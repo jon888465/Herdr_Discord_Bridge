@@ -560,8 +560,9 @@ for (const withRoles of [false, true]) {
   const codexSetup = (turnSession: { kind: string; value: string } | null, herdrSession: unknown = id("mis-bound-other-pane")) => {
     const herdr = reviewer({ agent: "codex", agent_session: herdrSession as never });
     const { deps, log, prompts } = setup({ start: () => herdr, listing: [[herdr]], turnSession });
-    Object.assign(deps, { recordRoleStrict: () => {} });
-    return { deps, log, reviews: () => prompts.filter((p) => p.includes("<<<REVIEW_DATA")).length };
+    let records = 0;
+    Object.assign(deps, { recordRoleStrict: () => { records += 1; } });
+    return { deps, log, reviews: () => prompts.filter((p) => p.includes("<<<REVIEW_DATA")).length, records: () => records };
   };
   const passes = async (turn: ReturnType<typeof id>, herdrSession?: unknown) => {
     const { deps, reviews } = codexSetup(turn, herdrSession);
@@ -578,10 +579,17 @@ for (const withRoles of [false, true]) {
   });
 
   test(`codex without a trusted observation: refused before the review prompt (${label})`, async () => {
-    const { deps, log, reviews } = codexSetup(null);
+    const { deps, log, reviews, records } = codexSetup(null);
     await assert.rejects(runCardReview(deps, make()), /reviewer.*session 不明/);
     assert.equal(reviews(), 0);
+    assert.equal(records(), 0);
     assert.ok(log.includes("pane.close"));
+  });
+
+  test(`codex with the writer session does not record reviewer assignment (${label})`, async () => {
+    const { deps, records } = codexSetup(id("writer-session"));
+    await assert.rejects(runCardReview(deps, make()), SAME);
+    assert.equal(records(), 0);
   });
 
   test(`the trusted observation, not Herdr's session, decides independence (${label})`, async () => {
