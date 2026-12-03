@@ -1,6 +1,6 @@
 # 遠端 Lead：卡片指定 Lead 跑在遠端 machine
 
-需求卡 `REQ-20261127-remote-lead`（plugin 狀態目錄，不在 repo）。ISSUE-225。2026-12-02 更新：**第 1 階段已實作待驗收；第 2 階段已部署，2026-12-03 實機通過（readonly、遠端 codex Lead 1 個樣本；斷線不 fallback 手動斷線各 1 個樣本；agy 當遠端 Lead 尚未實機驗收；見 ISSUE-225、ISSUE-234、ISSUE-235）；第 3、4 階段尚未開始。**本文所有「現況」來自讀碼，沒有實機驗證，標明「實測」的除外。
+需求卡 `REQ-20261127-remote-lead`（plugin 狀態目錄，不在 repo）。ISSUE-225。2026-12-02 更新：**第 1 階段已實作待驗收；第 2 階段已部署，2026-12-03 實機通過（readonly、遠端 codex Lead 與斷線不 fallback 手動斷線各 1 個樣本；agy 當遠端 Lead 尚未實機驗收；見 ISSUE-225、ISSUE-234、ISSUE-235）；第 3 階段一之一（s3a1）已實作、沙盒 `hdb-write-sandbox` 0 個樣本；s3a2、s3b、第 4 階段未開始。**本文所有「現況」來自讀碼，沒有實機驗證，標明「實測」的除外。
 
 ## 1. 目標與非目標
 
@@ -27,14 +27,14 @@ lead: agy-machine:agy:neon:medium
 | 遠端角色怎麼起 | `startRemoteRole`：本機做快照（bundle）→ 送到遠端 clone → 在遠端建 workspace、啟動 agent；唯讀角色在 `afterTurn` 比對遠端指紋；`cleanup` 保留或清理遠端 workspace、目錄與信任項目 | `src/remote-snapshot.ts` |
 | 遠端 Stop hook | `machines[].hookSocket` 設定後，bridge 以 `ssh -R` 把遠端 hook socket 轉回本機，遠端 agent 的 Stop 事件才送得回來；沒設定就只能靠終端畫面解析 | `src/machines.ts`（`hookSocket`） |
 | Lead 事件紀錄 | 流程紀錄已有 `lead：<種類>；machine=<id>` 的格式（目前 machine 恆為 local） | `src/card-role-assignment.ts`、卡片紀錄 |
-| PR 階段 review／fix 與「作者」 | 以「最後一個 task 的 Lead」當作者：決定 reviewer／新作者的種類，並在**作者的 pane 旁邊**開新 pane；作者在遠端時**直接拒絕**（「作者在遠端機器…目前 review／修正只支援本機（跨機器是後續階段）」） | `src/card-review-wiring.ts`、`src/card-fix-wiring.ts` |
+| PR 階段 review／fix 與「作者」 | `card review`（s3a1 起）以 implement 的 writer 記錄為作者、reviewer 在本機新開 workspace、不拒絕遠端作者；`card fix` 仍以 Lead 為作者、拒絕遠端（s3a2） | `src/card-author.ts`、`src/card-review-wiring.ts`、`src/card-fix-wiring.ts` |
 | effort | `levelArgs` 只有 claude（`--effort <level>`）與 codex（`-c model_reasoning_effort=<level>`）；agy、pi 沒有，`agent-launch-spec` 對不支援的種類拒絕 | `src/cli-adapter.ts`、`src/agent-launch-spec.ts` |
 | agy CLI（**實測，2026-11-27，本機與遠端 machine 各一次，`--help` 與 `agy models`，唯讀**） | 有 `--model` 與 `--effort`（`low\|medium\|high\|xhigh\|max`）；`agy models` 列出的 id 含 effort 後綴，例如 `gemini-4-neon-medium`、`gemini-4-neon-high`，另有不含後綴的 `gemini-pro-orchestrator-neon` | CLI 輸出 |
 | 多種 Lead 的已知缺口 | (3) `parseAssignmentPlan` 只有 codex 的終端 fallback 會做 JSON 硬換行 unwrap，非 codex 的長 JSON 可能失敗；(1)(2)(4) 見文件 | `docs/multi-lead-plan.md` |
 
 **兩個關鍵含意：**
 1. **Lead 回的是長 JSON（指派計畫），而遠端 agent 的回覆在沒有 hook 時走終端畫面。**ISSUE-212、ISSUE-224 證明遠端終端畫面會吃掉跳脫的雙引號並折行；目前只有 review／fix／verify 的解析器有補救，**計畫的解析器沒有**。遠端 Lead 在沒有 hook 時，風險直接落在計畫 JSON。
-2. **PR 階段的 review 與 fix 現在要求「作者在本機」**，所以遠端 Lead 的卡走到 PR 階段會被拒絕。這不是遠端 Lead 的附帶問題，而是設計必須先回答的問題（§3 D、E）。
+2. **PR 階段的 `card fix` 現在要求「作者在本機」**（`card review` 自 s3a1 起已不拒絕遠端 Lead），所以遠端 Lead 的卡走到 `card fix` 會被拒絕。這不是遠端 Lead 的附帶問題，而是設計必須先回答的問題（§3 D、E）。
 
 ## 3. 設計決定
 
@@ -90,7 +90,7 @@ card assign --worktree → 本機 worktree workspace 裡的 agent = Lead = 之�
 
 **先講現在的程式實際怎麼做（讀碼修正，2026-11-27；本文第一版寫成「作者是 writer」是不準確的）：**
 - **task 內的 review：**比對的是 reviewer 與 **implement 的 writer**（coding 的 artifact 記錄 `authorPaneId`／`authorSession`），這是真正的「作者不能審自己」。
-- **PR 階段的 `card review`：**`src/card-review-wiring.ts` 的 `author` 是「**最後一個 task 的 Lead**」的 pane（agent、paneId、session），reviewer 的種類偏好與獨立性比對都以它為準（`chooseReviewerKind({ authorKind: live.agent })`）。也就是說 PR 階段是把 **Lead 當成作者的代理**，並不是比對真正寫程式的 writer。
+- **PR 階段的 `card review`（s3a1 起）：**作者取自 implement 的 writer 記錄；`card fix` 仍以 Lead 當作者代理（s3a2）。
 
 **遠端 Lead 的問題：**agy 與 pi 沒有可讀的 transcript（codex 有，經 ssh 讀遠端 rollout，ISSUE-175），所以遠端 agy 或 pi 當 Lead 時，bridge 取不到它的 session，PR 階段「Lead 當作者」的比對會變成「不明」。
 

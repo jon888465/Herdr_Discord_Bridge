@@ -10,6 +10,8 @@ import {
 import type { ReviewFlowInput } from "../src/card-review-flow.js";
 import { DEFAULT_POLICY, type LoadedPolicy } from "../src/policy.js";
 import type { AgentRecord } from "../src/types.js";
+import type { CardAuthorResult } from "../src/card-author.js";
+import { formalWriterRecord } from "./card-author-fixtures.js";
 
 const HEAD = "0123456789abcdef0123456789abcdef01234567";
 const card: Card = {
@@ -53,6 +55,11 @@ const author: AgentRecord = {
   agent_status: "done",
 };
 
+const writer = (patch: Partial<Extract<CardAuthorResult, { ok: true }>["author"]> = {}): CardAuthorResult => {
+  const base = { kind: "agy", machine: "local", session: { kind: "id", value: "writer-session" }, assignmentId: "impl-1", ...patch };
+  return { ok: true, author: base, sessions: [base.session] };
+};
+
 const l1: LoadedPolicy = {
   status: "loaded",
   file: "/cfg/policy.yml",
@@ -61,18 +68,21 @@ const l1: LoadedPolicy = {
 
 interface Setup {
   deps: ReviewWiringDeps;
-  seen: { input?: ReviewFlowInput; fetched?: Array<[string, string, number]> };
+  seen: { input?: ReviewFlowInput; fetched?: Array<[string, string, number]>; workspaces: string[] };
 }
 
 function setup(overrides: Partial<ReviewWiringDeps> = {}): Setup {
-  const seen: Setup["seen"] = {};
+  const seen: Setup["seen"] = { workspaces: [] };
   const deps: ReviewWiringDeps = {
     worktrees: { active: () => worktree },
     prs: { forCard: () => [pr()] },
     assignments: { forCard: () => [{ taskId: "task-1" }, { taskId: "task-2" }] },
-    taskLead: (taskId) => (taskId === "task-2" ? author : undefined),
+    taskWriter: (taskId) => (taskId === "task-2" ? writer() : undefined),
+    workspace: {
+      create: async (cwd, label) => (seen.workspaces.push(`create:${cwd}:${label}`), { workspaceId: "w20", paneId: "w20:p1" }),
+      close: async (id) => void seen.workspaces.push(`close:${id}`),
+    },
     policy: () => l1,
-    listAgents: async () => [author],
     fetchMaterial: async (repo, number) => {
       (seen.fetched ??= []).push([repo.owner, repo.repo, number]);
       return { headSha: HEAD, files: ["src/a.ts"], diff: "diff --git a/src/a.ts b/src/a.ts\n+x\n" };
@@ -122,12 +132,42 @@ test("the latest open pull request is the one that gets reviewed", async () => {
   assert.deepEqual(seen.fetched, [["jon888465", "repo", 9]]);
 });
 
-test("the author must be known, local and still present, otherwise there is no pane to split from", async () => {
+test("without a writer record the review is refused with an explicit reason, before anything is opened", async () => {
   await refused({ assignments: { forCard: () => [] } }, /作者/);
-  await refused({ taskLead: () => undefined }, /作者/);
-  await refused({ taskLead: () => ({ ...author, machine: "agy-machine" }) }, /本機/);
-  await refused({ listAgents: async () => [] }, /pane 已不在|不在/);
-  await refused({ listAgents: async () => [{ ...author, terminal_id: "term_other" }] }, /pane 已不在|不在/);
+  await refused({ taskWriter: () => undefined }, /作者/);
+  await refused({ taskWriter: () => ({ ok: false, code: "no_writer", reason: "沒有 implement 的 writer 記錄" }) }, /沒有 implement 的 writer 記錄/);
+  await refused({ taskWriter: () => ({ ok: false, code: "session_unknown", reason: "作者的 session 不明" }) }, /session 不明/);
+  const { deps, seen } = setup({ taskWriter: () => ({ ok: false, code: "no_writer", reason: "x" }) });
+  await assert.rejects(reviewCardPullRequest(deps, card, { round: 1 }));
+  assert.deepEqual(seen.workspaces, []);
+  assert.equal(seen.fetched, undefined);
+});
+
+test("the author comes from the writer record; its pane need not be alive", async () => {
+  let paneId = "";
+  const { deps } = setup({
+    flow: { ...setup().deps.flow, panePort: { request: async (method, params) => { if (method === "pane.layout") paneId = String((params as { pane_id?: string }).pane_id); throw new Error("stop"); }, listAgentsWithWorkspaceNames: async () => [] } },
+    taskWriter: () => writer({ kind: "codex", session: { kind: "path", value: "/r/rollout.jsonl" } }),
+  });
+  const run = await reviewCardPullRequest(deps, card, { round: 1 });
+  assert.equal(!run.result.ok && run.result.stage, "open");
+  assert.equal(paneId, "w20:p1");
+});
+
+test("a card whose writer ran on a remote machine is no longer refused by card review", async () => {
+  const { deps, seen } = setup({ taskWriter: () => writer({ machine: "agy-machine" }) });
+  assert.equal((await reviewCardPullRequest(deps, card, { round: 1 })).pr.number, 42);
+  assert.equal(seen.workspaces[0]?.startsWith("create:"), true);
+});
+
+test("without roles.reviewer the reviewer gets a new local workspace in the worktree, closed afterwards", async () => {
+  const { deps, seen } = setup();
+  await reviewCardPullRequest(deps, card, { round: 1 });
+  assert.match(seen.workspaces[0], new RegExp(`^create:${worktree.path}:review-[0-9a-f]{6}-r1$`));
+  assert.equal(seen.workspaces[1], "close:w20");
+  const failing = setup({ fetchMaterial: async () => { throw new Error("PR 的 diff 太大"); } });
+  await assert.rejects(reviewCardPullRequest(failing.deps, card, { round: 1 }));
+  assert.deepEqual(failing.seen.workspaces, []);
 });
 
 test("a PR whose material cannot be fetched is refused with the reason, before a reviewer is started", async () => {
@@ -148,7 +188,7 @@ test("a PR whose material cannot be fetched is refused with the reason, before a
   assert.equal(started, false);
 });
 
-test("the flow gets the worktree, the author's pane, the requested kind, the round and the material read from GitHub", async () => {
+test("the flow gets the worktree, the new reviewer workspace's pane, the requested kind, the round and the material read from GitHub", async () => {
   const requests: string[] = [];
   const { deps } = setup({
     flow: {
@@ -170,5 +210,71 @@ test("the flow gets the worktree, the author's pane, the requested kind, the rou
   assert.equal(run.pr.headSha, HEAD, "the head comes from the material that was reviewed, not from the index");
   assert.equal(run.result.ok, false);
   assert.equal(!run.result.ok && run.result.stage, "open");
-  assert.match(requests[0], /^pane\.layout:\{"pane_id":"w7:p1"\}$/);
+  assert.match(requests[0], /^pane\.layout:\{"pane_id":"w20:p1"\}$/);
+});
+
+type Sess = { kind: string; value: string };
+const goodReply = JSON.stringify({ verdict: "pass", criteria: [{ index: 1, status: "met" }], findings: [] });
+const sess = (value: string): Sess => ({ kind: "id", value });
+
+function fullFlow(options: { reviewerSession?: Sess; observed?: Sess; status?: string }) {
+  const started: string[] = [], prompts: string[] = [], closed: string[] = [];
+  let reviewer: AgentRecord | undefined;
+  const flow: ReviewWiringDeps["flow"] = {
+    readyTimeoutMs: 40,
+    readyPollMs: 5,
+    panePort: {
+      request: async (method) => {
+        if (method === "pane.layout") return { layout: { panes: [{ pane_id: "w20:p1", rect: { width: 200, height: 40 } }] } };
+        if (method === "pane.split") return { pane: { pane_id: "w20:p2", workspace_id: "w20", terminal_id: "term_r" } };
+        if (method === "pane.get") return { pane: { pane_id: "w20:p2", terminal_id: "term_r" } };
+        if (method === "agent.read") return { read: { text: "trust this folder?" } };
+        if (method === "pane.close") closed.push("pane");
+        return {};
+      },
+      listAgentsWithWorkspaceNames: async () => (reviewer ? [reviewer] : []),
+    },
+    startAgent: async (start) => {
+      started.push(start.kind);
+      return (reviewer = { pane_id: "w20:p2", terminal_id: "term_r", workspace_id: "w20", tab_id: "w20:t1", agent: start.kind, agent_status: (options.status ?? "idle") as AgentRecord["agent_status"], agent_session: options.reviewerSession ?? sess("reviewer-session") });
+    },
+    runTurn: async (_agent, prompt) => (prompts.push(prompt), { state: "done", text: goodReply, ...(options.observed ? { session: options.observed } : {}) }),
+    fingerprint: async () => "clean",
+  };
+  return { flow, started, prompts, closed };
+}
+const kinds = (workspaces: string[]) => workspaces.map((w) => w.split(":")[0]);
+const codexWriter = () => formalWriterRecord("codex", sess("writer-session"));
+
+test("L1 wiring: remote writer, closed author pane: the other kind reviews and returns a verdict", async () => {
+  for (const [writerKind, expected] of [["codex", "claude"], ["claude", "codex"]] as const) {
+    const run = fullFlow({ reviewerSession: sess("herdr-claims-this"), observed: sess("trusted-reviewer-session") });
+    const { deps, seen } = setup({ flow: run.flow, taskWriter: () => formalWriterRecord(writerKind, sess("writer-session")) });
+    const result = await reviewCardPullRequest(deps, card, { round: 1 });
+    assert.equal(result.result.ok && result.result.reviewerKind, expected);
+    assert.deepEqual(run.started, [expected]);
+    const reviews = run.prompts.filter((p) => p.includes("可以下載"));
+    assert.equal(reviews.length, 1);
+    assert.equal(run.prompts.length, expected === "codex" ? 2 : 1);
+    assert.equal(result.result.ok && result.result.batch.verdict, "pass");
+    assert.deepEqual(kinds(seen.workspaces), ["create", "close"]);
+  }
+});
+
+test("L1 wiring: a codex reviewer observed as the writer's session is refused despite Herdr's other session", async () => {
+  const run = fullFlow({ reviewerSession: sess("other-pane-session"), observed: sess("writer-session") });
+  const { deps } = setup({ flow: run.flow, taskWriter: () => formalWriterRecord("claude", sess("writer-session")) });
+  await assert.rejects(reviewCardPullRequest(deps, card, { round: 1 }), /同一個 session/);
+});
+
+test("L1 wiring: a blocked reviewer keeps its workspace; every other outcome closes it", async () => {
+  const blocked = fullFlow({ status: "blocked" });
+  const a = setup({ flow: blocked.flow, taskWriter: codexWriter });
+  const kept = await reviewCardPullRequest(a.deps, card, { round: 1 });
+  assert.equal(kept.result.ok && kept.result.paneKept, true);
+  assert.deepEqual(kinds(a.seen.workspaces), ["create"]);
+  assert.equal(blocked.closed.length, 0);
+  const b = setup({ flow: fullFlow({ observed: sess("r") }).flow, taskWriter: codexWriter });
+  await reviewCardPullRequest(b.deps, card, { round: 1 });
+  assert.deepEqual(kinds(b.seen.workspaces), ["create", "close"]);
 });

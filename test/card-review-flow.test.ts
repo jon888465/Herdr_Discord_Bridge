@@ -45,7 +45,12 @@ const input = (patch: Partial<ReviewFlowInput> = {}): ReviewFlowInput => ({
     files: ["src/export.ts"],
     diff: "diff --git a/src/export.ts b/src/export.ts\n+export const x = 1;\n",
   },
-  author: { agent: "agy", paneId: "w5:p1", workspaceId: "w5" },
+  author: {
+    agent: "agy",
+    paneId: "w5:p1",
+    workspaceId: "w5",
+    session: { kind: "id", value: "writer-session" },
+  },
   worktreePath: WORKTREE,
   ...patch,
 });
@@ -66,6 +71,7 @@ const reviewer = (patch: Partial<AgentRecord> = {}): AgentRecord => ({
   tab_id: "w5:t1",
   agent: "claude",
   agent_status: "idle",
+  agent_session: { kind: "id", value: "reviewer-session" },
   ...patch,
 });
 
@@ -80,6 +86,8 @@ function setup(
     fingerprints?: Array<string | Error>;
     start?: () => AgentRecord | Error;
     turn?: () => { state: "done" | "blocked"; text: string } | Error;
+    /** runTurn 觀察到的 session；null＝觀察不到。 */
+    turnSession?: { kind: string; value: string } | null;
     split?: () => unknown;
     closeFails?: boolean;
     /** 啟動後輪詢用的 Agent 清單（每次呼叫回傳一次；用完後重複最後一筆）。 */
@@ -146,12 +154,18 @@ function setup(
       if (result instanceof Error) throw result;
       return result;
     },
-    runTurn: async (_agent, prompt) => {
+    runTurn: async (agent, prompt) => {
       log.push("runTurn");
       prompts.push(prompt);
       const result = options.turn?.() ?? { state: "done", text: goodReply };
       if (result instanceof Error) throw result;
-      return result;
+      const observed =
+        options.turnSession === undefined
+          ? agent.agent === "codex"
+            ? (agent.agent_session as { kind: string; value: string })
+            : undefined
+          : (options.turnSession ?? undefined);
+      return { ...result, ...(observed ? { session: observed } : {}) };
     },
     fingerprint: async (cwd) => {
       log.push(`fingerprint:${cwd}`);
@@ -453,7 +467,7 @@ test("review records the actual reviewer identity each round before work and tol
           model: "gpt-6.1-sol",
           machine: "local",
           profileId: "reviewer",
-          agent_session: "PRIVATE",
+          agent_session: { kind: "id", value: "PRIVATE" },
         }),
     });
     Object.assign(deps, {
@@ -503,3 +517,85 @@ test("an Agent that shows done instead of idle after start is treated as ready, 
   assert.ok(log.includes("runTurn"));
   assert.ok(log.includes("pane.close"));
 });
+
+const SAME = /同一個 session|同一 session/;
+const id = (value: string) => ({ kind: "id", value });
+const author = (patch: Partial<ReviewFlowInput["author"]> = {}) => ({ agent: "agy", paneId: "w5:p1", workspaceId: "w5", session: id("writer-session"), ...patch });
+
+test("a reviewer with the same session as the writer is refused, before the turn, and its pane is still closed", async () => {
+  const { deps, log } = setup({ start: () => reviewer({ agent_session: id("writer-session") }) });
+  await assert.rejects(runCardReview(deps, input()), SAME);
+  assert.ok(!log.includes("runTurn"));
+  assert.ok(log.includes("pane.close"));
+});
+
+test("one of the recorded writers' sessions equal to the reviewer's is refused", async () => {
+  const { deps, log } = setup({ start: () => reviewer({ agent_session: id("older-writer") }) });
+  await assert.rejects(runCardReview(deps, input({ author: author({ sessions: [id("older-writer"), id("writer-session")] }) })), SAME);
+  assert.ok(!log.includes("runTurn"));
+});
+
+test("an unknown reviewer session is refused, not treated as different", async () => {
+  for (const session of [undefined, "PRIVATE", id("")]) {
+    const { deps, log } = setup({ start: () => reviewer({ agent_session: session as never }) });
+    await assert.rejects(runCardReview(deps, input()), /reviewer.*session 不明/);
+    assert.ok(!log.includes("runTurn"));
+    assert.ok(log.includes("pane.close"));
+  }
+});
+
+test("an unknown writer session is refused even when the reviewer's session is known", async () => {
+  const { deps, log } = setup();
+  await assert.rejects(runCardReview(deps, input({ author: author({ session: undefined }) })), /作者.*session 不明/);
+  assert.ok(!log.includes("runTurn"));
+  assert.ok(log.includes("pane.close"));
+});
+
+const codexRoleCard: Card = { ...card, roles: { reviewer: { machine: "local", agent: "codex" } } };
+const codexLaunch = { id: "codex", kind: "codex" } as ReviewFlowInput["launch"];
+
+for (const withRoles of [false, true]) {
+  const label = withRoles ? "with roles" : "without roles";
+  const make = () => input({ author: author({ agent: "claude" }), requestedKind: "codex", ...(withRoles ? { card: codexRoleCard, launch: codexLaunch } : {}) });
+  const codexSetup = (turnSession: { kind: string; value: string } | null, herdrSession: unknown = id("mis-bound-other-pane")) => {
+    const herdr = reviewer({ agent: "codex", agent_session: herdrSession as never });
+    const { deps, log, prompts } = setup({ start: () => herdr, listing: [[herdr]], turnSession });
+    let records = 0;
+    Object.assign(deps, { recordRoleStrict: () => { records += 1; } });
+    return { deps, log, reviews: () => prompts.filter((p) => p.includes("<<<REVIEW_DATA")).length, records: () => records };
+  };
+  const passes = async (turn: ReturnType<typeof id>, herdrSession?: unknown) => {
+    const { deps, reviews } = codexSetup(turn, herdrSession);
+    const result = await runCardReview(deps, make());
+    assert.ok(result.ok, result.ok ? "" : result.error);
+    assert.equal(reviews(), 1);
+  };
+
+  test(`codex observed as the writer: refused before the review prompt (${label})`, async () => {
+    const { deps, log, reviews } = codexSetup(id("writer-session"));
+    await assert.rejects(runCardReview(deps, make()), SAME);
+    assert.equal(reviews(), 0);
+    assert.ok(log.includes("pane.close"));
+  });
+
+  test(`codex without a trusted observation: refused before the review prompt (${label})`, async () => {
+    const { deps, log, reviews, records } = codexSetup(null);
+    await assert.rejects(runCardReview(deps, make()), /reviewer.*session 不明/);
+    assert.equal(reviews(), 0);
+    assert.equal(records(), 0);
+    assert.ok(log.includes("pane.close"));
+  });
+
+  test(`codex with the writer session does not record reviewer assignment (${label})`, async () => {
+    const { deps, records } = codexSetup(id("writer-session"));
+    await assert.rejects(runCardReview(deps, make()), SAME);
+    assert.equal(records(), 0);
+  });
+
+  test(`the trusted observation, not Herdr's session, decides independence (${label})`, async () => {
+    await passes(id("real-reviewer-session"), undefined);
+    await passes(id("real-reviewer-session"), id("writer-session"));
+  });
+
+  test(`codex with a trusted different session passes (${label})`, () => passes(id("real-reviewer-session")));
+}

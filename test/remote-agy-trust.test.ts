@@ -135,7 +135,7 @@ const profiles = validateProfiles([
   { id: "agy", kind: "agy", model: "gemini", modelFlag: "--model", capabilities: ["review"] },
   { id: "opus", kind: "claude", model: "opus" },
 ]);
-const agent = (patch: Partial<AgentRecord> = {}): AgentRecord => ({ pane_id: "pod:w3:p2", terminal_id: "pod:t", workspace_id: "pod:w3", tab_id: "", agent: "agy", agent_status: "idle", machine: "pod", ...patch });
+const agent = (patch: Partial<AgentRecord> = {}): AgentRecord => ({ pane_id: "pod:w3:p2", terminal_id: "pod:t", workspace_id: "pod:w3", tab_id: "", agent: "agy", agent_status: "idle", machine: "pod", agent_session: { kind: "id", value: "pod-reviewer-session" }, ...patch });
 
 function harness(o: { listing?: AgentRecord[][]; turn?: () => Promise<{ state: "done"; text: string }>; writeCode?: (mode: string) => number; statusThrows?: number; kind?: "agy" | "claude"; settings?: string; fault?: (mode: string) => Fault | undefined } = {}) {
   const log: string[] = [];
@@ -181,7 +181,7 @@ function harness(o: { listing?: AgentRecord[][]; turn?: () => Promise<{ state: "
   const card = { id: "REQ-1", type: "requirement", status: "done", title: "t", version: 1, created: "", updated: "", body: "# x\n\n## 描述\nd\n\n## 驗收條件\n- ok\n", roles: { reviewer: { machine: "pod", agent: o.kind ?? "agy" } } } as never;
   const run = () => reviewOnRemote(remote, flow, "pod", {
     card, round: 1, scope: "whole", pr: { number: 7, headSha: "0".repeat(40) }, material: { files: ["x.ts"], diff: "diff --git a/x.ts b/x.ts\n+x\n" },
-    author: { agent: "claude", paneId: "w1:p1", workspaceId: "w1" }, worktreePath: "/l", launch: profiles[o.kind === "claude" ? 1 : 0]!, prRepo: "acme/repo", localWorktree: "/l",
+    author: { agent: "claude", paneId: "w1:p1", workspaceId: "w1", session: { kind: "id", value: "writer-session" } }, worktreePath: "/l", launch: profiles[o.kind === "claude" ? 1 : 0]!, prRepo: "acme/repo", localWorktree: "/l",
   });
   return { run, log, p, recorded, events };
 }

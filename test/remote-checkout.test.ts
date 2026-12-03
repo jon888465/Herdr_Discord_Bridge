@@ -231,7 +231,7 @@ function reviewHarness(o: { exec: rc.RemoteExec; closeFails?: boolean; createFai
   const run = (deps: rc.RemoteReviewDeps = remote) =>
     rc.reviewOnRemote(deps, {} as never, "pod", {
       card, round: 1, scope: "whole", pr: { number: 7, headSha: HEAD }, material: { files: ["x.ts"], diff: "diff --git a/x.ts b/x.ts\n+x\n" },
-      author: { agent: "claude", paneId: "w1:p1", workspaceId: "w1" }, worktreePath: "/l", prRepo: "acme/repo", localWorktree: "/l",
+      author: { agent: "claude", paneId: "w1:p1", workspaceId: "w1", session: { kind: "id", value: "writer-session" } }, worktreePath: "/l", prRepo: "acme/repo", localWorktree: "/l",
       launch: { id: "agy", kind: "agy", model: "gemini", modelFlag: "--model", capabilities: ["review"] },
     } as never);
   return { run, closed, created, sleeps, remote };
