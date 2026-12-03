@@ -141,7 +141,7 @@ export function remoteCleanupPendingItems(note: unknown): string[] {
 export async function startRemoteRole(
   deps: RemoteRoleDeps,
   input: { machineId: string; role: string; key: string; cwd: string; profile: AgentProfile; name: string; signal?: AbortSignal },
-): Promise<{ agent: AgentRecord; continuity: "new-session"; cleanup(reason?: RoleCleanupReason): Promise<void>; afterTurn(): Promise<void> }> {
+): Promise<{ agent: AgentRecord; continuity: "new-session"; cleanup(reason?: RoleCleanupReason): Promise<string | void>; afterTurn(): Promise<void> }> {
   const { machineId: id, profile } = input;
   const fail = (label: string, detail: unknown = label): Error => {
     console.error(`remote role ${id}: ${label}: ${(detail as Partial<RemoteFailure>)?.detail ?? String(detail)}`);
@@ -280,5 +280,6 @@ export async function startRemoteRole(
     }
     if (local !== digestAtSnapshot) throw fail("快照已作廢（本機工作樹已改變），結果不採用");
   };
-  return { agent, continuity: "new-session", cleanup: async (reason) => void (await cleanup(reason)), afterTurn };
+  // ISSUE-235：回傳清理說明（「（cleanup_pending：…）」或空字串），呼叫端才能把沒清成的項目記到卡片；原本 `void` 掉了。
+  return { agent, continuity: "new-session", cleanup: async (reason) => await cleanup(reason), afterTurn };
 }
