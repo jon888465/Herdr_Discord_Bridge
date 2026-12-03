@@ -6,9 +6,18 @@
 // 之後要調整清單，由使用者要求並經人工 merge。結尾是 `/` 的項目是目錄前綴，其餘是精確的檔案路徑
 // （`package.json` 只指 repo 根目錄那一個）。比對不分大小寫，因為檢出可能在不分大小寫的檔案系統上。
 
+// Agent 設定與指示檔（2026-12-03 使用者要求）：Agent 開工會自動讀取或執行（指示、hook、skills），
+// 被改動等於在本機植入指令。`.gitignore` 也列入，否則可以先刪掉忽略規則再把設定檔加進來。
 export const SENSITIVE_PATHS: readonly string[] = [
   ".github/",
+  ".gitignore",
+  ".claude/",
+  ".codex/",
+  ".gemini/",
+  ".agents/",
   "AGENTS.md",
+  "CLAUDE.md",
+  "GEMINI.md",
   "package.json",
   "scripts/",
   "src/policy.ts",
