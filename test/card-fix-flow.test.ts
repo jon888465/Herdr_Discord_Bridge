@@ -149,7 +149,7 @@ test("a clean fix opens a fresh pane with the author's own kind, runs one turn, 
   assert.equal(result.ok && result.closed, true);
   assert.deepEqual(
     names(log),
-    ["state", "pane.layout", "pane.split", "startAgent", "runTurn", "state", "changedFiles", "pane.get", "pane.close"],
+    ["state", "pane.layout", "pane.split", "startAgent", "runTurn", "state", "changedFiles", "listAgents", "pane.get", "pane.close"],
     log.join("\n"),
   );
   assert.match(prompts[0], /<<<FIX_DATA id=REQ-20261104-export/);

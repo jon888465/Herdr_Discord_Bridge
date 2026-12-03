@@ -200,6 +200,7 @@ test("F2: reviewCardPullRequest and fixCardWorktree enforce frozen taskRoleSnaps
       assignments: { forCard: () => [{ taskId: "task-frozen" }] },
       taskWriter: () => formalWriterRecord("codex", { kind: "id", value: "author-session" }),
       workspace: { create: async () => ({ workspaceId: "w1", paneId: "w1:p1" }), close: async () => {} },
+      fixers: { forTask: () => [] },
       policy: () => ({
         status: "loaded",
         file: "/policy.yml",
@@ -249,7 +250,10 @@ test("F2: reviewCardPullRequest and fixCardWorktree enforce frozen taskRoleSnaps
       },
       assignments: { forCard: () => [{ taskId: "task-frozen" }] },
       taskLead: () => author,
-      listAgents: async () => [author],
+      taskWriter: () => formalWriterRecord("codex", { kind: "id", value: "author-session" }),
+      workspace: { create: async () => ({ workspaceId: "w1", paneId: "w1:p1" }), close: async () => {} },
+      fixers: { record: () => {}, forTask: () => [] },
+      now: () => "2026-11-10T00:00:00Z",
       flow: {
         panePort,
         recordRoleStrict: (id) => {

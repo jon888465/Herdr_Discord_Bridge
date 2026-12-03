@@ -17,10 +17,15 @@ import {
   type FixFlowInput,
   type FixFlowResult,
   type FixOutcome,
+  type FixerIdentity,
 } from "./card-fix-flow.js";
 import type { RoleCleanupReason } from "./card-role-session.js";
 import type { startRemoteRole } from "./remote-snapshot.js";
 import { sensitivePathsIn } from "./sensitive-paths.js";
+import { isCodexAgent } from "./codex-session.js";
+import { machineOfActor } from "./card-role-assignment.js";
+import { hasAgentSession, sameAgentSession } from "./response-stream.js";
+import type { AgentRecord } from "./types.js";
 
 export type StartRemoteRole = (
   input: Parameters<typeof startRemoteRole>[1],
@@ -35,6 +40,26 @@ const failed = (
   reason: string,
   skipped: Array<{ id: string; reason: string }> = [],
 ): FixOutcome => ({ kind: "failed", reason, skipped });
+
+/** 派工前確認遠端 fixer 的 session 已知且與 writer、先前 fixer 都不同，否則丟錯誤、不送提示。codex 先送探測回合（nonce）取 session。 */
+async function independentFixerSession(
+  flow: FixFlowDeps,
+  agent: AgentRecord,
+  writers: FixFlowInput["author"]["sessions"],
+): Promise<{ kind: string; value: string }> {
+  if (!writers?.length || !writers.every((session) => hasAgentSession(session)))
+    throw new Error("作者（writer）的 session 不明，無法確認遠端 fixer 是不同 session，不派工");
+  let session: unknown = agent.agent_session;
+  if (isCodexAgent(agent)) {
+    const probe = await flow.runTurn(agent, "只回覆 OK，不要做其他事。", flow.timeoutMs ?? DEFAULT_TIMEOUT_MS);
+    session = probe.state === "done" ? probe.session : undefined;
+  }
+  if (!hasAgentSession(session))
+    throw new Error("遠端 fixer 的 session 不明，無法確認與作者是不同 session，不派工");
+  if (writers.some((writer) => sameAgentSession(writer, session as AgentRecord["agent_session"])))
+    throw new Error("遠端 fixer 與作者（writer 或先前 fixer）是同一個 session，不派工");
+  return { ...(session as { kind: string; value: string }) };
+}
 
 export async function runRemoteCardFix(
   deps: { flow: FixFlowDeps; start: StartRemoteRole },
@@ -90,7 +115,9 @@ export async function runRemoteCardFix(
   }
 
   let reason: RoleCleanupReason = "completed";
+  let fixerSession: { kind: string; value: string } | undefined;
   try {
+    fixerSession = await independentFixerSession(deps.flow, role.agent, input.author.sessions);
     const actual = { ...role.agent };
     const constraint = input.card.roles?.fixer;
     if (constraint) assertRoleMatches("fixer", constraint, actual);
@@ -165,7 +192,8 @@ export async function runRemoteCardFix(
           parsed.skipped,
         ),
       );
-    return done({
+    return done(
+      {
       kind: "fixed",
       fixed: parsed.fixed,
       skipped: parsed.skipped,
@@ -173,7 +201,9 @@ export async function runRemoteCardFix(
       headAfter: after.head,
       files,
       sensitivePaths: sensitivePathsIn(files),
-    });
+      },
+      { kind: launch.kind, machine: machineOfActor(role.agent), session: fixerSession },
+    );
   } catch (error) {
     // 派工前的例外（身分不符、紀錄失敗…）與本機流程一樣往外丟，但遠端資源要清掉。
     reason = "before_dispatch_failure";
@@ -184,10 +214,11 @@ export async function runRemoteCardFix(
     });
   }
 
-  function done(outcome: FixOutcome): FixFlowResult {
+  function done(outcome: FixOutcome, fixer?: FixerIdentity): FixFlowResult {
     return {
       ok: true,
       fixerKind: launch!.kind,
+      ...(fixer && outcome.kind === "fixed" ? { fixer } : {}),
       outcome,
       closed: reason === "completed",
       ...(reason === "blocked" || reason === "timeout"

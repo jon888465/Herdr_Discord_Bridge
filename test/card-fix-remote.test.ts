@@ -29,7 +29,7 @@ const input: FixFlowInput = {
   card,
   round: 1,
   findings,
-  author: { agent: "claude", paneId: "w5:p1", workspaceId: "w5" },
+  author: { agent: "claude", paneId: "w5:p1", workspaceId: "w5", sessions: [{ kind: "id", value: "writer-session" }] },
   worktreePath: "/local/worktree",
   launch: profile,
 };
@@ -42,6 +42,7 @@ const podAgent: AgentRecord = {
   agent_status: "idle",
   machine: "pod",
   profileId: "agy",
+  agent_session: { kind: "id", value: "pod-fixer" },
 };
 const reply = (patch: Record<string, unknown> = {}) => JSON.stringify({ fixed: ["F1", "F2"], skipped: [], ...patch });
 
