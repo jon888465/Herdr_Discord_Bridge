@@ -1,4 +1,5 @@
 import test from "node:test";
+import { formalWriterRecord } from "./card-author-fixtures.js";
 import { ok, deepEqual as eq, equal, throws, rejects, match } from "node:assert/strict";
 import type { Card } from "../src/card.js";
 import type { AgentStartPort } from "../src/agent-start.js";
@@ -98,7 +99,7 @@ test("Lead roster lists remote reviewers with machine; without remote config con
 });
 
 const card: Card = { id: "REQ-1", type: "requirement", status: "done", title: "SECRET", version: 1, created: "", updated: "", body: "# x\n\n## 描述\nSECRET\n\n## 驗收條件\n- ok\n", roles: reviewerRole };
-const agent = (patch: Partial<AgentRecord> = {}): AgentRecord => ({ pane_id: "pod:w3:p2", terminal_id: "pod:t", workspace_id: "pod:w3", tab_id: "", agent: "agy", agent_status: "idle", machine: "pod", ...patch });
+const agent = (patch: Partial<AgentRecord> = {}): AgentRecord => ({ pane_id: "pod:w3:p2", terminal_id: "pod:t", workspace_id: "pod:w3", tab_id: "", agent: "agy", agent_status: "idle", machine: "pod", agent_session: { kind: "id", value: "pod-reviewer-session" }, ...patch });
 const fixed = (label: string) => (e: unknown) => String(e).includes(`遠端 review 失敗：${label}`) && !/pod|secret|SECRET/.test(String(e));
 const tail = ["close:pod:w3", "exec:rm"];
 
@@ -164,7 +165,7 @@ function harness(o: { origin?: string; head?: string; throwOn?: string; listing?
   };
   const run = () => reviewOnRemote(remote, flow, "pod", {
     card, round: 1, scope: "whole", pr: { number: 7, headSha: HEAD }, material: { files: ["x.ts"], diff: "diff --git a/x.ts b/x.ts\n+x\n" },
-    author: { agent: "claude", paneId: "w1:p1", workspaceId: "w1" }, worktreePath: "/l", launch: profiles[1]!, prRepo: "acme/repo", localWorktree: "/l",
+    author: { agent: "claude", paneId: "w1:p1", workspaceId: "w1", session: { kind: "id", value: "writer-session" } }, worktreePath: "/l", launch: profiles[1]!, prRepo: "acme/repo", localWorktree: "/l",
   });
   return { run, log, local, recorded, remote, flow };
 }
@@ -235,10 +236,10 @@ test("wiring: frozen remote snapshot needs the running config to open the machin
     worktrees: { active: () => ({ cardId: card.id, workspaceId: "w7", sourceWorkspaceId: "w1", path: "/l", repoPath: "/l/repo", branch: "b", createdAt: "" }) },
     prs: { forCard: () => [{ cardId: card.id, repo: "acme/repo", number: 7, url: "", headSha: HEAD, openedAt: "", state: "OPEN" as const }] },
     assignments: { forCard: () => [{ taskId: "t" }] },
-    taskLead: () => author,
+    taskWriter: () => formalWriterRecord("claude", { kind: "id", value: "writer-session" }),
+    workspace: { create: async () => ({ workspaceId: "w20", paneId: "w20:p1" }), close: async () => {} },
     taskRoleSnapshot: () => preflightRoles(reviewerRole, context),
     policy: () => ({ status: "loaded" as const, file: "/p", policy: { default: "L1" as const, projects: {} } }),
-    listAgents: async () => [author],
     fetchMaterial: async () => (fetched++, { headSha: HEAD, files: ["x.ts"], diff: "diff --git a/x.ts b/x.ts\n+x\n" }),
     flow: h.flow,
     ...extra,

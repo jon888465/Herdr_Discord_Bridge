@@ -6,6 +6,8 @@ import {
   type RoleSnapshot,
 } from "./card-role-assignment.js";
 import { chooseReviewerKind } from "./review-pane.js";
+import type { CardAuthorResult } from "./card-author.js";
+import { reviewerAgentName } from "./card-review-flow.js";
 // `card review` 的前提檢查與組裝（追蹤清單 F5 階段 3d）：把卡片、worktree 索引、PR 索引、任務紀錄、政策、
 // GitHub 與 Herdr 接成一次 `runCardReview`。所有外部東西都由呼叫端注入，所以前提檢查可以單獨測試。
 // 前提不符合就丟出說明原因的錯誤（卡片不動、不開任何 pane）。
@@ -19,7 +21,6 @@ import type { ReviewMaterial } from "./card-review-fetch.js";
 import { runCardReview, type ReviewFlowDeps } from "./card-review-flow.js";
 import type { CardWorktree } from "./card-worktrees.js";
 import { levelFor, type LoadedPolicy } from "./policy.js";
-import type { AgentRecord } from "./types.js";
 import { reviewOnRemote, type RemoteReviewDeps } from "./remote-checkout.js";
 import { remoteRoleWork, trackRemoteWork } from "./machine-busy.js";
 
@@ -40,10 +41,10 @@ export interface ReviewWiringDeps {
   worktrees: { active(cardId: string): CardWorktree | undefined };
   prs: { forCard(cardId: string): CardPullRequest[] };
   assignments: { forCard(cardId: string): Array<{ taskId: string }> };
-  /** 任務紀錄裡的 Lead（作者）；找不到回傳 undefined。 */
-  taskLead(taskId: string): AgentRecord | undefined;
+  /** task 內 implement 的 writer（`resolveCardAuthor`）。 */
+  taskWriter(taskId: string): CardAuthorResult | undefined;
+  workspace: { create(cwd: string, label: string): Promise<{ workspaceId: string; paneId: string }>; close(workspaceId: string): Promise<void> };
   policy(): LoadedPolicy;
-  listAgents(): Promise<AgentRecord[]>;
   fetchMaterial(
     repo: { owner: string; repo: string },
     number: number,
@@ -99,25 +100,11 @@ export async function reviewCardPullRequest(
     );
 
   const taskId = deps.assignments.forCard(card.id).at(-1)?.taskId;
-  const lead = taskId ? deps.taskLead(taskId) : undefined;
-  if (!lead)
-    throw new Error(
-      `找不到卡片 ${card.id} 的作者（最後一個任務的 Lead），無法決定 reviewer 的種類與要在哪個 pane 旁邊開新 pane`,
-    );
-  if (typeof lead.machine === "string" && lead.machine !== "local")
-    throw new Error(
-      `作者在遠端機器 ${lead.machine}；目前 review 只支援本機（跨機器是後續階段）`,
-    );
-  const live = (await deps.listAgents()).find(
-    (agent) =>
-      agent.pane_id === lead.pane_id &&
-      agent.terminal_id === lead.terminal_id &&
-      agent.workspace_id === lead.workspace_id,
-  );
-  if (!live)
-    throw new Error(
-      `作者的 pane（${lead.pane_id}）已不在，無法在它旁邊開 reviewer 的 pane`,
-    );
+  const written = taskId ? deps.taskWriter(taskId) : undefined;
+  if (!written)
+    throw new Error(`找不到卡片 ${card.id} 的作者（最後一個任務的 implement writer 記錄）`);
+  if (!written.ok) throw new Error(written.reason);
+  const { author: writer } = written;
 
   const [owner, repo] = pr.repo.split("/");
   // 卡片 reviewer 在 remote：執行中的 config 也必須仍開放這台機器（REQ-20261111-remote-agy-role）。
@@ -135,10 +122,11 @@ export async function reviewCardPullRequest(
     pr: { number: pr.number, headSha: material.headSha },
     material: { files: material.files, diff: material.diff },
     author: {
-      agent: live.agent,
-      paneId: live.pane_id,
-      workspaceId: live.workspace_id,
-      session: live.agent_session,
+      agent: writer.kind,
+      paneId: "", // 新 workspace 建好後補上
+      workspaceId: "",
+      session: writer.session,
+      sessions: written.sessions,
     },
     worktreePath: entry.path,
     ...(snapshot?.roles.reviewer
@@ -146,9 +134,9 @@ export async function reviewCardPullRequest(
           launch: resolveFlowRole(
             snapshot,
             "reviewer",
-            chooseReviewerKind({ authorKind: live.agent }).ok
+            chooseReviewerKind({ authorKind: writer.kind }).ok
               ? (
-                  chooseReviewerKind({ authorKind: live.agent }) as {
+                  chooseReviewerKind({ authorKind: writer.kind }) as {
                     kind: string;
                   }
                 ).kind
@@ -168,9 +156,24 @@ export async function reviewCardPullRequest(
         assertRemoteNotDisconnected(deps.roleContext, remote);
         return reviewOnRemote(deps.remote!, deps.flow, remote, { ...flowInput, prRepo: pr.repo, localWorktree: entry.path });
       })
-    : await runCardReview(deps.flow, flowInput);
+    : await runInNewWorkspace(deps, flowInput, entry.path, card.id, options.round);
   return {
     pr: { number: pr.number, url: pr.url, headSha: material.headSha },
     result,
   };
+}
+
+async function runInNewWorkspace(deps: ReviewWiringDeps, flowInput: Parameters<typeof runCardReview>[1], worktreePath: string, cardId: string, round: number): ReturnType<typeof runCardReview> {
+  const created = await deps.workspace.create(worktreePath, reviewerAgentName(cardId, round));
+  let keep = false;
+  try {
+    const result = await runCardReview(deps.flow, { ...flowInput, author: { ...flowInput.author, paneId: created.paneId, workspaceId: created.workspaceId } });
+    keep = result.ok && result.paneKept === true;
+    return result;
+  } finally {
+    if (!keep)
+      await deps.workspace.close(created.workspaceId).catch((error) => {
+        console.error(`card review: 關閉 workspace ${created.workspaceId} 失敗：${error instanceof Error ? error.message : String(error)}`);
+      });
+  }
 }

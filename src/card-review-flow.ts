@@ -5,6 +5,7 @@ import {
   assertRoleMatches,
   roleMetadata,
 } from "./card-role-assignment.js";
+import { isCodexAgent } from "./codex-session.js";
 import { assertReadyIdentity } from "./card-role-session.js";
 import {
   roleIdentity,
@@ -64,7 +65,11 @@ export interface ReviewFlowDeps {
     agent: AgentRecord,
     prompt: string,
     timeoutMs: number,
-  ): Promise<{ state: "done" | "blocked"; text: string }>;
+  ): Promise<{
+    state: "done" | "blocked";
+    text: string;
+    session?: { kind: string; value: string };
+  }>;
   /** 工作樹指紋（HEAD 加 `git status --porcelain`）；review 前後各取一次，不同就判 inconclusive。 */
   fingerprint(cwd: string): Promise<string>;
   /** 等 reviewer 回覆的上限，預設 10 分鐘。 */
@@ -88,6 +93,7 @@ export interface ReviewFlowInput {
     paneId: string;
     workspaceId: string;
     session?: AgentRecord["agent_session"];
+    sessions?: Array<AgentRecord["agent_session"]>;
   };
   /** 卡片的 worktree；reviewer 在這裡啟動。 */
   worktreePath: string;
@@ -123,6 +129,20 @@ export type ReviewFlowResult =
       /** 啟動時自動跳過了已知的更新提示（卡片流程紀錄要記）。 */
       updateSkip?: UpdateSkip;
     };
+
+function assertWritersKnown(author: ReviewFlowInput["author"]): void {
+  const writers = author.sessions ?? [author.session];
+  if (!writers.length || !writers.every((session) => hasAgentSession(session)))
+    throw new Error("作者的 session 不明，無法確認與 reviewer 是不同 session，不採用這次 review");
+}
+
+function assertIndependentSessions(author: ReviewFlowInput["author"], reviewer: AgentRecord["agent_session"]): void {
+  if (!hasAgentSession(reviewer))
+    throw new Error("reviewer 的 session 不明，無法確認與作者是不同 session，不採用這次 review");
+  assertWritersKnown(author);
+  if ((author.sessions ?? [author.session]).some((session) => sameAgentSession(session, reviewer)))
+    throw new Error("reviewer 與作者是同一個 session，不是獨立的 review");
+}
 
 const DEFAULT_TIMEOUT_MS = 10 * 60 * 1000;
 const REPLY_LINES = 200;
@@ -343,11 +363,8 @@ async function reviewInPane(
     );
     if (!live) throw new Error("卡片角色就緒後 pane 已不存在");
     ready.agent = live;
-    if (
-      hasAgentSession(input.author.session) &&
-      sameAgentSession(input.author.session, live.agent_session)
-    )
-      throw new Error("卡片角色不可使用作者同一 session");
+    if (isCodexAgent(live)) assertWritersKnown(input.author);
+    else assertIndependentSessions(input.author, live.agent_session);
     assertReadyIdentity(
       started,
       ready.agent,
@@ -381,18 +398,30 @@ async function reviewInPane(
       ),
     });
   }
+  if (!input.card.roles) {
+    if (isCodexAgent(ready.agent)) assertWritersKnown(input.author);
+    else assertIndependentSessions(input.author, ready.agent.agent_session);
+  }
   agent = {
     ...ready.agent,
     ...(input.launch?.model ? { model: input.launch.model } : {}),
   };
 
+  // codex 的可信 session 只能由 nonce 從 rollout 找：先送不含內容的探測回合核對獨立性，再送 review。
+  if (isCodexAgent(agent)) {
+    const probe = await deps.runTurn(agent, "只回覆 OK，不要做其他事。", deps.timeoutMs ?? DEFAULT_TIMEOUT_MS);
+    assertIndependentSessions(input.author, probe.state === "done" ? probe.session : undefined);
+  }
+
   let outcome: Outcome;
+  let observed: { kind: string; value: string } | undefined;
   try {
     const turn = await deps.runTurn(
       agent,
       run.prompt,
       deps.timeoutMs ?? DEFAULT_TIMEOUT_MS,
     );
+    observed = turn.session;
     if (turn.state === "blocked")
       outcome = {
         kind: "inconclusive",
@@ -414,6 +443,8 @@ async function reviewInPane(
       reason: `reviewer 沒有回覆：${message(error)}`,
     };
   }
+
+  if (isCodexAgent(agent)) assertIndependentSessions(input.author, observed);
 
   // 工作樹指紋：reviewer 應該唯讀；被改動就整份不採用。
   try {
