@@ -278,7 +278,7 @@ interface Actor {
   alias: string;
   agent: AgentRecord;
   launchedModel?: string;
-  cleanup?: (reason?: RoleCleanupReason) => Promise<void>;
+  cleanup?: (reason?: RoleCleanupReason) => Promise<unknown>;
   retain?: RoleCleanupReason;
   unavailable?: boolean;
   needsStop?: boolean;

@@ -111,7 +111,7 @@ const ROOT = "/home/pod/r";
 const [SHA, TREE] = ["1".repeat(40), "2".repeat(40)];
 const profile = validateProfiles([{ id: "claude", kind: "claude", model: "opus" }])[0]!;
 const podAgent = { pane_id: "pod:w3:p1", terminal_id: "pod:t", workspace_id: "pod:w3", tab_id: "", agent: "claude", agent_status: "idle" };
-type Opts = { failOn?: string; cutOn?: string; status?: string[]; digests?: string[]; toolchain?: boolean; lead?: boolean; hook?: boolean; abortOn?: string; wsFails?: boolean; found?: number[]; workerReads?: (typeof podAgent)[] };
+type Opts = { failOn?: string; cutOn?: string; status?: string[]; digests?: string[]; toolchain?: boolean; lead?: boolean; hook?: boolean; abortOn?: string; wsFails?: boolean; closeFails?: boolean; found?: number[]; workerReads?: (typeof podAgent)[] };
 
 /** fake pod：failOn 回 exit 1，cutOn 斷線（uncertain），abortOn 觸發取消。 */
 function harness(o: Opts = {}) {
@@ -141,7 +141,10 @@ function harness(o: Opts = {}) {
       if (o.wsFails) throw new Error("SECRET");
       return { workspaceId: "pod:w3", paneId: "pod:w3:p1" };
     },
-    closeWorkspace: async (_m, id) => void log.push(`close:${id}`),
+    closeWorkspace: async (_m, id) => {
+      log.push(`close:${id}`);
+      if (o.closeFails) throw new Error("SECRET"); // machine 已斷線時關 workspace 會失敗（ISSUE-235）
+    },
     closeWorkspaceLabeled: async () => (log.push("closeLabeled"), found.shift() ?? 0),
     sleep: async () => {},
     panePort: () => ({ request: async () => ({}), listAgentsWithWorkspaceNames: async () => [workerReads.shift() ?? podAgent] }),
@@ -238,4 +241,29 @@ test("ISSUE-235: remoteCleanupPendingItems reads the fixed labels from the clean
   for (const note of ["", "（已清理）", undefined, null, 7, {}, "（cleanup_pending：）", "（cleanup_pending：foo、bar）"]) eq(remoteCleanupPendingItems(note), []);
   // 只認 cleanup_pending 之後的文字，前面的內容（例如失敗原因）提到的字不算。
   eq(remoteCleanupPendingItems("workspace 準備失敗（cleanup_pending：directory）"), ["directory"]);
+});
+
+test("ISSUE-235: the cleanup() of a started remote role returns the cleanup_pending note (it used to be voided), parsable by remoteCleanupPendingItems", async () => {
+  const errors = console.error;
+  console.error = () => {};
+  try {
+    // 清乾淨：回空字串，沒有待處理項目。
+    const clean = await harness().start();
+    await clean.afterTurn();
+    equal(await clean.cleanup("completed"), "");
+    eq(remoteCleanupPendingItems(await clean.cleanup("completed")), []);
+
+    // workspace 關不掉（例如 machine 已斷線）：保留目錄，回傳說明且能被解析成固定項目。
+    const broken = await harness({ closeFails: true }).start();
+    const note = await broken.cleanup("failed");
+    equal(note, "（cleanup_pending：workspace、directory）");
+    eq(remoteCleanupPendingItems(note), ["workspace", "directory"]);
+    equal(await broken.cleanup("failed"), note); // 第二次呼叫回傳同一個結果
+
+    // blocked／timeout／uncertain 本來就保留現場：同樣回傳說明，不論 workspace 關不關得掉。
+    for (const reason of ["blocked", "timeout", "uncertain"] as const)
+      equal(await (await harness().start()).cleanup(reason), "（cleanup_pending：workspace、directory）");
+  } finally {
+    console.error = errors;
+  }
 });

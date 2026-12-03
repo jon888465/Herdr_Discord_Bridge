@@ -178,7 +178,8 @@ export interface TeamTaskInput {
   ) => Promise<{
     agent: AgentRecord;
     continuity: string;
-    cleanup?: (reason?: RoleCleanupReason) => Promise<void>;
+    /** 回傳值（遠端角色是清理說明字串）呼叫端不使用，所以不限定型別（ISSUE-235）。 */
+    cleanup?: (reason?: RoleCleanupReason) => Promise<unknown>;
     /** 入帳前檢查；丟錯 = assignment 失敗。 */
     afterTurn?: () => Promise<void>;
   }>;
@@ -635,7 +636,7 @@ async function runAssignment(
   // 只有真正進入 Worker 回合（runTeamTurn）之後的逾時才算「回合逾時」；
   // 派工前取得 Worker 的 RPC（例如 agent.list）逾時不是，原樣回報，不套用回合上限與 worktree 提示。
   let inTurn = false;
-  let cleanup: ((reason?: RoleCleanupReason) => Promise<void>) | undefined;
+  let cleanup: ((reason?: RoleCleanupReason) => Promise<unknown>) | undefined;
   let cleanupReason: RoleCleanupReason = "before_dispatch_failure";
   try {
     input.signal?.throwIfAborted();
