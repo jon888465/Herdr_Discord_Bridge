@@ -34,6 +34,8 @@ export interface AutopickJob {
   leadSpec?: LeadSpec;
   /** 本卡是否有有效的角色預設（卡片 roles 或 config.json cardDefaults.roles）。 */
   hasEffectiveRoles?: boolean;
+  /** 明示的 reviewer 種類（`card loop --agent`）；沒指定由 `card review` 依 writer 決定。 */
+  reviewerAgent?: string;
 }
 
 export interface AutopickDefaults {
@@ -220,11 +222,6 @@ export function loopStopReason(text: string, maxChars = 194): string {
 export const NOT_STARTED =
   "Lead 尚未就緒，任務沒有啟動，卡片仍是 ready（請到新 workspace 的 pane 處理後重試）";
 
-/** reviewer 偏好：codex Lead 用 claude，其餘用 codex；真正的作者／reviewer session 獨立性仍由 gate 核對。 */
-function reviewerFor(lead: AutopickLead): string {
-  return lead === "codex" ? "claude" : "codex";
-}
-
 export async function runAutopick(
   job: AutopickJob,
   steps: AutopickSteps,
@@ -325,10 +322,7 @@ export async function runAutopick(
     }
 
     step = "loop";
-    const loop = await steps.loop(
-      id,
-      job.card.roles || job.hasEffectiveRoles ? "" : reviewerFor(job.lead),
-    );
+    const loop = await steps.loop(id, job.reviewerAgent ?? "");
     log.push("loop");
     if (!loop.merged)
       {

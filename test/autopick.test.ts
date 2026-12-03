@@ -172,7 +172,7 @@ test("L2 runs the whole chain in order and closes its Lead workspace at the end"
     "card assign REQ-20261105-x --worktree --coding",
     "card commit REQ-20261105-x",
     "card pr REQ-20261105-x",
-    "loop REQ-20261105-x codex",
+    "loop REQ-20261105-x ",
   ]);
   assert.equal(report.outcome, "reached");
   assert.equal(report.lastStep, "loop");
@@ -207,10 +207,19 @@ test("a readonly card whose task does not complete stops at task and keeps the L
   assert.equal(closed(), 0);
 });
 
-test("the reviewer is the other kind when the Lead is codex", async () => {
-  const { steps, calls } = fakeSteps();
-  await runAutopick(job("L2", "codex"), steps);
-  assert.ok(calls.includes("loop REQ-20261105-x claude"));
+test("the Lead's kind does not choose the reviewer: no --agent is passed (s3a1)", async () => {
+  for (const lead of ["codex", "claude"] as const) {
+    const { steps, calls } = fakeSteps();
+    await runAutopick(job("L2", lead), steps);
+    assert.ok(calls.includes("loop REQ-20261105-x "), lead);
+    assert.equal(calls.some((c) => /^loop \S+ \S/.test(c)), false, lead);
+  }
+});
+
+test("an explicit reviewer on the job reaches card loop (s3a1)", async () => {
+  const explicit = fakeSteps();
+  await runAutopick({ ...job("L2", "claude"), reviewerAgent: "codex" }, explicit.steps);
+  assert.ok(explicit.calls.includes("loop REQ-20261105-x codex"));
 });
 
 test("L1 stops after the pull request, and L0 stops after the commit; neither merges", async () => {
@@ -477,15 +486,11 @@ test("a failed picked notification never prevents autopick execution", async () 
 });
 
 for (const kind of ["claude", "codex", "agy", "pi"] as const) {
-  test(`${kind} Lead keeps the explicit reviewer preference and closes on L2 success`, async () => {
+  test(`${kind} Lead leaves the reviewer kind to the writer and closes on L2 success`, async () => {
     const h = fakeSteps();
     const report = await runAutopick(job("L2", kind), h.steps);
     assert.equal(report.outcome, "reached");
-    assert.ok(
-      h.calls.includes(
-        `loop REQ-20261105-x ${kind === "codex" ? "claude" : "codex"}`,
-      ),
-    );
+    assert.ok(h.calls.includes("loop REQ-20261105-x "));
     assert.equal(h.closed(), 1);
   });
 }

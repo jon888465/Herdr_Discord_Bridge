@@ -274,6 +274,10 @@ test("loop only counts as merged when the reply says the PR was merged", async (
   assert.deepEqual(sent.commands, [
     "card loop REQ-20261105-x --agent codex --merge",
   ]);
+
+  const unspecified = harness();
+  await unspecified.steps.loop("REQ-20261105-x", "");
+  assert.deepEqual(unspecified.commands, ["card loop REQ-20261105-x --merge"]);
 });
 
 // ISSUE-101：`card loop` 一路印出進度（review 完成、已 merge…），最後才是「loop 結束」；

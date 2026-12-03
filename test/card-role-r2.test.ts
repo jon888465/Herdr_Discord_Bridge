@@ -1,4 +1,5 @@
 import test from "node:test";
+import { formalWriterRecord } from "./card-author-fixtures.js";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
@@ -197,13 +198,13 @@ test("F2: reviewCardPullRequest and fixCardWorktree enforce frozen taskRoleSnaps
         ],
       },
       assignments: { forCard: () => [{ taskId: "task-frozen" }] },
-      taskLead: () => author,
+      taskWriter: () => formalWriterRecord("codex", { kind: "id", value: "author-session" }),
+      workspace: { create: async () => ({ workspaceId: "w1", paneId: "w1:p1" }), close: async () => {} },
       policy: () => ({
         status: "loaded",
         file: "/policy.yml",
         policy: { default: "L0", projects: { "local:repo": "L1" } },
       }),
-      listAgents: async () => [author],
       fetchMaterial: async () => ({
         headSha: HEAD,
         files: ["src/a.ts"],
@@ -479,7 +480,7 @@ test("F4: runAutopick omits CLI reviewer override when card has roles without re
   });
   await picker.tick();
   await picker.tick();
-  assert.deepEqual(loopReviewers, ["", "codex"]);
+  assert.deepEqual(loopReviewers, ["", ""]);
   assert.equal(reports.length, 2);
 });
 

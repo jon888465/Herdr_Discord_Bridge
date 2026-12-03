@@ -123,6 +123,7 @@ import { openCardPullRequest } from "./card-pr-flow.js";
 import { attachCardPullRequest } from "./card-attach-pr.js";
 import { DeliveryPrecheckError, measureDelivery } from "./card-delivery-precheck.js";
 import { fetchReviewMaterial } from "./card-review-fetch.js";
+import { resolveCardAuthor } from "./card-author.js";
 import { reviewCardPullRequest } from "./card-review-wiring.js";
 import { RemoteFailure, remoteReviewDeps, type RemoteReviewDeps } from "./remote-checkout.js";
 import { sshRemoteFetch } from "./remote-write-result.js";
@@ -1086,12 +1087,22 @@ export async function handleCommand(
               worktrees: lazyCardWorktrees(),
               prs: lazyCardPullRequests(),
               assignments: lazyCardAssignments(),
-              taskLead: (taskId) => {
+              taskWriter: (taskId) => {
                 try {
-                  return runtime.tasks?.store.get(taskId).lead;
+                  const task = runtime.tasks?.store.get(taskId);
+                  return task ? resolveCardAuthor(task) : undefined;
                 } catch {
                   return undefined;
                 }
+              },
+              workspace: {
+                create: async (cwd, label) => {
+                  const r = (await runtime.herdr.request("workspace.create", { cwd, label, focus: false })) as { workspace?: { workspace_id?: unknown }; root_pane?: { pane_id?: unknown } };
+                  const workspaceId = r.workspace?.workspace_id, paneId = r.root_pane?.pane_id;
+                  if (typeof workspaceId !== "string" || typeof paneId !== "string") throw new Error("workspace.create 回應缺 id");
+                  return { workspaceId, paneId };
+                },
+                close: async (workspaceId) => void (await runtime.herdr.request("workspace.close", { workspace_id: workspaceId })),
               },
               taskRoleSnapshot: (taskId) => {
                 try {
@@ -1101,7 +1112,6 @@ export async function handleCommand(
                 }
               },
               policy: () => loadPolicy(join(configDirectory(), "policy.yml")),
-              listAgents: () => runtime.herdr.listAgentsWithWorkspaceNames(),
               fetchMaterial: (repo, number) =>
                 fetchReviewMaterial(defaultExec, repo, number),
               roleContext: cardRoleContext(runtime),
@@ -1132,6 +1142,7 @@ export async function handleCommand(
                         runtime.config.hookTransport,
                         hookEvents,
                       ),
+                      observeSession: true,
                       ...(hasRoleGuard()
                         ? {
                             beforePromptAttempt: async () => {
@@ -1158,7 +1169,7 @@ export async function handleCommand(
                         : {}),
                     },
                   );
-                  return { state: turn.state, text: turn.text };
+                  return { state: turn.state, text: turn.text, ...(turn.session ? { session: turn.session } : {}) };
                 },
                 fingerprint: (cwd) => worktreeFingerprint(defaultExec, cwd),
               },
