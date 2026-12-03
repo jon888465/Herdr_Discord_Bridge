@@ -115,7 +115,7 @@ test("preflightLead：本機只有種類不擋；本機指定 model／effort 依
   assert.match(reason({ agent: "agy", model: "gemini-4-neon-medium", effort: "high" }, withProfiles), /不合法 level high/);
 });
 
-test("preflightLead：遠端依序檢查 存在、斷線（含被排除出清單的實際形狀）、開放與種類、hook，全通過仍回尚未實作（不啟動、不 fallback）", () => {
+test("preflightLead：遠端依序檢查 Stage 1，readonly 無 model/effort 通過，其他 mode 與 model/effort 拒絕", () => {
   assert.match(reason(spec(), context({ machineIds: [] })), /不存在 machine/);
   const real = context({ isDisconnected: (id) => id === "m1", remoteMachines: [] });
   assert.match(reason(spec(), real), /machine 已斷線（m1），不會 fallback 到本機/);
@@ -123,7 +123,10 @@ test("preflightLead：遠端依序檢查 存在、斷線（含被排除出清單
   assert.match(reason(spec(), context({ machine: { lead: undefined } })), /machine 未開放遠端 Lead/);
   assert.match(reason(spec({ agent: "codex" }), context()), /machine 未開放遠端 Lead/);
   assert.match(reason(spec(), context({ machine: { hook: false } })), /沒有設定 hookSocket/);
-  assert.match(reason(spec(), context()), /遠端 Lead 尚未實作/);
+  assert.equal(preflightLead(spec(), context(), { mode: "readonly" }), undefined);
+  assert.match((() => { try { preflightLead(spec(), context()); return ""; } catch (e) { return String(e); } })(), /目前僅支援 mode: readonly/);
+  assert.match((() => { try { preflightLead(spec({ model: "m" }), context(), { mode: "readonly" }); return ""; } catch (e) { return String(e); } })(), /model／effort 指定尚未支援/);
+  assert.match((() => { try { preflightLead(spec(), context(), { mode: "coding" }); return ""; } catch (e) { return String(e); } })(), /目前僅支援 mode: readonly/);
 });
 
 test("通知只放分類過的固定標籤，不帶 machine 名稱", () => {
@@ -131,7 +134,9 @@ test("通知只放分類過的固定標籤，不帶 machine 名稱", () => {
     ["卡片角色指定無效：lead：machine 已斷線（m1），不會 fallback 到本機，連線後再重試", "卡片角色指定無效：lead：machine 已斷線"],
     ["卡片角色指定無效：lead：machine 未開放遠端 Lead（m1）", "卡片角色指定無效：lead：machine 未開放遠端 Lead"],
     ["卡片角色指定無效：lead：machine 沒有設定 hookSocket，不能當 Lead（m1）", "卡片角色指定無效：lead：machine 沒有設定 hookSocket"],
-    ["卡片角色指定無效：lead：遠端 Lead 尚未實作（ISSUE-225 第 2 階段）", "卡片角色指定無效：lead：遠端 Lead 尚未實作"],
+    ["卡片角色指定無效：lead：遠端 Lead 目前僅支援 mode: readonly（ISSUE-225 第 3 階段）", "卡片角色指定無效：lead：遠端 Lead 目前僅支援 mode: readonly"],
+    ["卡片角色指定無效：lead：遠端 Lead 尚未實作（ISSUE-225 第 3 階段）", "卡片角色指定無效：lead：遠端 Lead 尚未實作"],
+    ["卡片角色指定無效：lead：model／effort 指定尚未支援（ISSUE-225 第 4 階段）", "卡片角色指定無效：lead：model／effort 指定尚未支援"],
     ["卡片角色指定無效：lead：不存在 machine m1", "卡片角色指定無效：lead：不存在 machine"],
   ] as const) {
     const label = classifyRoleRejection(text);

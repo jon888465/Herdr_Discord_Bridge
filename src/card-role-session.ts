@@ -38,8 +38,9 @@ export function assertReadyIdentity(
       `卡片角色派工前身分已改變（machine／agent／pane／terminal／session）：${changed.join("；")}`,
     );
 }
+// cancelled/failed clean up remote Lead/role resources; blocked/timeout/uncertain retain them with cleanup_pending.
 export type RoleCleanupReason =
-  "before_dispatch_failure" | "completed" | "blocked" | "timeout" | "uncertain";
+  "before_dispatch_failure" | "completed" | "blocked" | "timeout" | "uncertain" | "cancelled" | "failed";
 /** A fresh launch per assignment: no persistent binding, no reused model/session. */
 const launchQueues = new WeakMap<object, Promise<void>>();
 export async function startFreshProfileSession(

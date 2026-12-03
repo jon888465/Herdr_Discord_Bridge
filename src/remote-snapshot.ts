@@ -142,6 +142,8 @@ export async function startRemoteRole(
   const machine = deps.machine(id);
   const open = machine?.cardReview;
   if (!machine || !open?.kinds.includes(profile.kind)) throw fail("machine 未開放這個 agent 種類");
+  if (input.role === "lead" && !open.lead) throw fail("machine 未開放遠端 Lead");
+  if (input.role === "lead" && !machine.hookSocket) throw fail("machine 沒有設定 hookSocket，不能當 Lead");
   if (input.role === "verify" && !open.toolchain) throw fail("verify 不可用（machine 沒有工具鏈）");
   // implement／fixer 是寫入角色（ISSUE-171）：machine 要明確開放、要有取回通道；改動由 bridge 取回後在本機 commit。
   const write = input.role === "implement" || input.role === "fixer";
@@ -219,8 +221,9 @@ export async function startRemoteRole(
     const args = [...(profile.args ?? []), ...(profile.model ? [profile.modelFlag!, profile.model] : [])];
     const started = await deps.startAgent({ paneId: ws.paneId, kind: profile.kind, name: input.name, ...(args.length ? { args } : {}) });
     const port = deps.panePort(id);
-    const ready = await waitUntilReady({ panePort: doneAsReady(port), role: "Worker", expectedKind: profile.kind }, { paneId: started.pane_id, terminalId: started.terminal_id }, started.agent_status === "done" ? { ...started, agent_status: "idle" } : started);
-    if (!ready.ok) throw new RemoteFailure("Worker 沒有就緒", ready.reason);
+    const readyRole = input.role === "lead" ? "Lead" : "Worker";
+    const ready = await waitUntilReady({ panePort: doneAsReady(port), role: readyRole, expectedKind: profile.kind }, { paneId: started.pane_id, terminalId: started.terminal_id }, started.agent_status === "done" ? { ...started, agent_status: "idle" } : started);
+    if (!ready.ok) throw new RemoteFailure(`${readyRole} 沒有就緒`, ready.reason);
     const readWorker = async () =>
       (await port.listAgentsWithWorkspaceNames()).find((a) => a.pane_id === started.pane_id);
     const live = await readWorker();

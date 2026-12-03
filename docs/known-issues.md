@@ -36,7 +36,7 @@
 - `src/cli-adapter.ts`：`antigravityAdapter`（`agy`）補上 `levelArgs: (level) => ["--effort", level]`；`pi` 維持拒絕。
 - `src/card-defaults.ts`（新）：`validateCardDefaults`、`effectiveCardRoles`（卡片覆寫 `cardDefaults.roles`，省略 `model`／`level` 時套用已開放給該角色的 `agentProfiles[].default`）、`effectiveCardLead`（優先序：`card.lead` > `cardDefaults.lead` > `policy.yml` `autopick_lead`；本機省略 `model`／`effort` 時套用 `default: true` profile）、`sameCardRoles`（鍵順序無關比對）。
 - `src/config.ts`：`Config.cardDefaults` 載入並透過 `validateCardDefaults` 驗證。
-- `src/card-lead.ts`：`preflightLead` 支援本機 Lead 依 `agentProfiles` 允許清單驗證 `model`／`effort`（同 `model` 多個不同 `level` 且無 `default: true` 時 fail-closed 拒絕），並新增 `leadLaunchArgs`。遠端 Lead 維持 ISSUE-225 第 1 階段檢查（尚未實作啟動）。
+- `src/card-lead.ts`：`preflightLead` 支援本機 Lead 依 `agentProfiles` 允許清單驗證 `model`／`effort`（同 `model` 多個不同 `level` 且無 `default: true` 時 fail-closed 拒絕），並新增 `leadLaunchArgs`。遠端 Lead 的解析與預檢見 ISSUE-225 第 1 階段歷史；readonly 遠端啟動已於第 2 階段實作，待實機驗收。
 - `src/autopick.ts`、`src/autopick-wiring.ts`、`src/card-worktree-flow.ts`、`src/card-command.ts`、`src/main.ts`：串接 `cardDefaults` 與 `leadArgs`（含 worktree、readonly 與手動 `card assign --worktree`）；無 `card.roles` 的 coding 卡在建 worktree 前即執行 `validateRoleCard` 預檢；`readonly` 卡不套用 `cardDefaults.roles`；有有效角色時 `card loop` 不傳 `--agent` 覆寫預設 `reviewer`；`validateJob` 與 `startTask` 使用順序無關比對並檢查 `leadSpec` 變更。
 
 **Claude 唯讀 Code Review（2026-11-30，Sonnet）與修正：**審查指出 `card-command.ts` 無 `card.roles` 時略過預檢、`card-lead.ts` 同 model 多 level 時取第一筆可能誤選高 level、`validateJob` 無 roles 時提早 return 漏檢查 `leadSpec`、`startTeamTask` 未排除 `readonly` 卡、未開放給角色的 `default: true` profile 可能誤觸錯誤，以及手動 `card assign --worktree` 未套用 `default` profile。以上項目均已於同輪修正並補上回歸測試。
@@ -50,7 +50,7 @@
 - **遠端 `review`（`cardDefaults.roles.review: "wubuntu:codex:gpt-6.2-astra:medium"`）：通過。**`role_assigned` 記 `review-1`/`review-2`/`review-3：codex（gpt-6.2-astra）；machine=wubuntu；v=2,cr=r,s=C,ss=CCC,me=L`，hook Stop 正常回傳。
 - **備註：**該沙盒卡最後因驗收條件寫成「`git status --short` 顯示該新增檔案」，但遠端 `implement` 已由 bridge 自動 commit 導致工作樹乾淨，使 `review` 標記 `unhandled findings` 停在 task 階段（非 `ISSUE-231` 缺陷）；沙盒 worktree、分支與暫存卡已清理。
 
-**未驗證／限制（範圍）：**僅 1 個 L0 樣本；`diagnose`（`local:claude`）、PR 階段 `reviewer`／`fixer`（L1／L2 `card loop`）、卡片部分覆寫單一角色、錯誤 `level` 撿卡前拒絕、以及手動 `card assign --worktree` 套用 `default: true` 皆尚無實機樣本（僅單元測試覆蓋）；遠端 Lead 啟動仍待 ISSUE-225 後續階段；`pi` 仍不支援 `level`。
+**未驗證／限制（範圍）：**僅 1 個 L0 樣本；`diagnose`（`local:claude`）、PR 階段 `reviewer`／`fixer`（L1／L2 `card loop`）、卡片部分覆寫單一角色、錯誤 `level` 撿卡前拒絕、以及手動 `card assign --worktree` 套用 `default: true` 皆尚無實機樣本（僅單元測試覆蓋）；readonly 遠端 Lead 已在 ISSUE-225 第 2 階段實作、待遠端沙盒驗收；worktree／PR 遠端 Lead 與遠端 model／effort 仍分別待第 3／4 階段；`pi` 仍不支援 `level`。
 
 ## ISSUE-230：卡片 `roles` 的鍵順序與 bridge 寫回的標準順序不同時，撿卡被誤判為「角色宣告改變」
 
@@ -121,19 +121,22 @@
 - **codex 驗收（2026-11-27，使用者在遠端 codex 的 `/hooks` 信任新項目之後）：**(1) 確認遠端 `config.toml` 多了 `hooks.state."<hooks.json>:stop:1:0"` 的 `trusted_hash`（使用者操作產生，我沒有改）；(2) 在遠端跑 `codex exec`：兩個 `Stop` hook 都執行（`hook: Stop` 出現兩次），本機 bridge console 收到 `hook Stop session=<codex session> pane=? chars=17`（17 字元＝回覆 `HOOKCHECK-trusted`；`codex exec` 不在 Herdr pane 裡所以沒有 pane id）；(3) **真實 Herdr pane：**沙盒卡 `REQ-20261127-hook-verify2`（遠端 pi 寫入、**遠端 codex 做 task 內 review**、本機 codex verify，L0）：task `completed` 後，本機 bridge console 出現 `hook Stop session=<codex session> pane=<id>:wD:p1`——來自遠端 review 角色的 pane，帶 machine 前綴，與 pi 的事件（`pane=<id>:wB:p1`、`<id>:wC:p1`）並列。task 完成並 `committed`（head `d2efd0e`，只新增 `docs/s22.txt`）。
 - **範圍與限制（更新）：**pi 與 codex 各 1 個真實事件；hook 事件是否被 bridge 實際用來取最終回覆（而不是只被收到並記錄）沒有另外驗證，這次只確認事件抵達；遠端 claude 沒有登記；沙盒卡與分支已清理。
 
-## ISSUE-225：卡片不能指定 Lead 跑在遠端 machine（功能需求，設計中）
+## ISSUE-225：卡片不能指定 Lead 跑在遠端 machine（readonly 第 2 階段已實作待驗收）
 
-2026-11-27。狀態：**第 1 階段已實作、待驗收；設計 A 到 E 都已確認**（第 1 階段：解析與撿卡前檢查，不啟動任何遠端 Lead；第 2 階段起尚未開始）。使用者要求（2026-11-26）：卡片 `lead` 可以寫成 `agy-machine:agy:neon:medium`（遠端 machine 的 agy，model neon、effort medium）。需求卡 `REQ-20261127-remote-lead`（plugin 狀態目錄，不在 repo）。
+更新日期：2026-12-02。狀態：**第 2 階段已實作、待遠端沙盒驗收；第 1 階段亦待實機驗收；第 3、4 階段尚未開始。**設計 A 到 E 已確認。使用者要求卡片 `lead` 可以寫成 `agy-machine:agy:neon:medium`（遠端 machine 的 agy，model neon、effort medium）。需求卡 `REQ-20261127-remote-lead`（plugin 狀態目錄，不在 repo）。
 
-**現況：**`lead` 欄位只接受種類（`claude`／`codex`／`agy`／`pi`），Lead 一律在本機啟動；`roles` 沒有 lead。**設計文件：**[docs/remote-lead.md](remote-lead.md)（讀碼加兩個唯讀 CLI 查詢，沒有實機啟動過遠端 Lead）。
+**設計初稿時的現況（2026-11-27，非目前狀態）：**`lead` 欄位只接受種類（`claude`／`codex`／`agy`／`pi`），Lead 一律在本機啟動；`roles` 沒有 lead。第 1 階段加入解析與拒絕檢查，第 2 階段實作狀態見下文。**設計文件：**[docs/remote-lead.md](remote-lead.md)（仍待實機驗收）。
 
 **設計文件的主要發現（都是讀碼或唯讀查詢，沒有實機驗證）：**(1) 遠端角色已有可重用的機制（快照、遠端 workspace、指紋、cleanup、hook 轉發）；(2) **PR 階段的 `card review`／`card fix` 目前要求「作者在本機」，遠端 Lead 會被直接拒絕**，必須先決定作者與 Lead 的切分；(3) Lead 回的是長 JSON 計畫，遠端沒有 hook 時走終端畫面，而 `parseAssignmentPlan` 沒有 ISSUE-212／224 的補救，**這是開放遠端 Lead 的前置條件**；(4) agy CLI 有 `--model` 與 `--effort`，`agy models` 的 id 帶 effort 後綴（例如 `gemini-4-neon-medium`），但 `cli-adapter` 的 `levelArgs` 目前沒有 agy；(5) `roles` 的 model 欄位可含冒號，使用者寫在 `roles` 的 `GPT-6.2-Astra:medium` 目前整段是 model 名稱，不是 model 加 effort。
 
 **使用者決定（2026-11-27，見文件 §7）：**`lead` 用四段、第四段是 effort（`roles` 的 effort 寫法另案）；PR 階段 review／fix 不再依賴作者 pane；先用任務開始時的快照；遠端 Lead 的 machine 必須有 hook（bridge 的 CLI hook 通道，`machines[].hookSocket`）；先做第 1 階段。**E 也已確認（2026-11-27）：**PR 階段的作者改成 implement 的 writer（與之後 fixer），不再用 Lead（文件已更正第一版對現況的描述——PR 階段目前是把 Lead 當作者代理）；實作在第 3 階段。
 
-**第 1 階段實作（2026-11-27）：**`src/card-lead.ts`（新）的 `parseLead`／`formatLead`／`preflightLead`；`src/card.ts` 解析 `lead`（`card.lead` 仍是種類、新增 `card.leadSpec`）、`src/card-serialize.ts` 原樣寫回；`src/machines.ts` 的 `machines[].cardReview.lead`（布林，預設關閉）；`src/main.ts` 的 `cardRoleContext` 帶出 `lead` 與 `hook`（有 `hookSocket`）旗標、自動撿卡的 `roleGate` 先跑 `preflightLead`；`src/card-notify.ts` 的拒絕分類加入 `lead` 與新標籤。**檢查順序：**本機只有種類不擋、本機指定 model／effort 拒絕；遠端依序 machine 存在、**已斷線（先於是否開放，因為實際的 context 會把斷線的 machine 排除出 `remoteMachines`，這是 ISSUE-223 的教訓，測試用實際形狀）**、`cardReview.lead` 與 `kinds`、`hookSocket`，全通過後仍回「遠端 Lead 尚未實作」。
+**第 1 階段歷史實作（2026-11-27）：**當時加入 `parseLead`／`formatLead`／`preflightLead`、卡片序列化、`machines[].cardReview.lead`（預設關閉）、role context、autopick `roleGate` 與拒絕分類。**第 1 階段當時的檢查順序：**本機只有種類不擋、本機指定 model／effort 拒絕；遠端依序 machine 存在、**已斷線（先於是否開放，因為實際的 context 會把斷線的 machine 排除出 `remoteMachines`，這是 ISSUE-223 的教訓，測試用實際形狀）**、`cardReview.lead` 與 `kinds`、`hookSocket`，該階段通過後仍回「遠端 Lead 尚未實作」。這是歷史行為；目前第 2 階段在符合條件且 `mode: readonly` 時會啟動遠端 Lead。
 **測試（2026-11-27，本機，`npm run build`、`npm run lint` 通過）：**完整測試 2352 項，2351 通過、0 失敗、1 跳過；新增 `test/card-lead.test.ts`（解析、不合法寫法、互逆、卡片解析與序列化、`preflightLead` 各步驟含斷線被排除出清單的實際形狀、通知標籤不帶 machine 名稱）與 `cardReview.lead` 設定驗證；一個既有測試的錯誤訊息預期改為含 `lead`。
 **第 1 階段未驗證／限制：**實機（部署後建一張 `lead` 指向遠端 machine 的沙盒卡，確認各種拒絕訊息與「尚未實作」；斷線、沒開 `lead`、沒有 hook 各一次）；hook 是否對每種 agent 都能送出完整最終回覆沒有逐一驗證；`roles` 的 effort 寫法另案（使用者在 `roles` 寫的 `GPT-6.2-Astra:medium` 意圖是 effort，但現在整段是 model 名稱）；目前設定中不是每台遠端 machine 都有 `hookSocket`，所以那幾台即使開了 `lead` 也會被拒。
+
+**第 2 階段修正（2026-12-02）：**readonly 卡可啟動遠端 Lead：沿用唯讀快照，要求 machine 開放 `cardReview.lead` 與 `hookSocket`；Stage 1 預檢次序不變，非 readonly 與 model／effort 依序拒絕（固定通知標籤分別為「遠端 Lead 目前僅支援 mode: readonly」與「model／effort 指定尚未支援」，後者屬第 4 階段）。Lead Stop hook 以 session 優先、machine 前綴 pane fallback；terminal 計畫解析僅在明確 terminal fallback 時嘗試 Codex unwrap 與 `repairJsonStrings`。遠端 Lead 登記 busy 狀態，plan/synthesis 每回合後執行唯讀 fingerprint/treeDigest；readonly 完成、取消、失敗都清理，blocked／timeout 依遠端角色規則保留 cleanup_pending。啟動或路由失敗清除登記並 cleanup，不轉本機。
+**自動化驗證（2026-12-02，前次實作版本）：**`npm run build` 通過；`npm run lint` 通過（302 TypeScript files）；相關測試通過 152/152。全套 `npm test` 失敗：2409 tests、2369 pass、40 fail、0 cancelled；多個 run.sh/Core 子程序矩陣及 runtime integration tests 在本執行環境失敗，另見 Grok terminal flake、card-review startup wait flake 與 `startTeamTask` 原始碼 regex 測試受實作變形影響（修正後相關接線測試通過）。**本次 review 修正（2026-12-02）：**autopick roleGate 將卡片 mode 傳入 preflight；Team task 引擎保留獨立 Lead after-turn callback，planning／synthesis 失敗時 fail task；Stage 1「當時不啟動」改標歷史，並統一 Phase 3 拒絕標籤與順序。本次 review 修正驗證（2026-12-02）：`npm run lint` 通過（302 TypeScript files）；安裝專案依賴後 `npm run build` 通過；`node --test dist/test/card-lead.test.js dist/test/autopick.test.js dist/test/team-orchestration.test.js` 通過 63/63；`git diff --check` 通過。**待驗收：**實際遠端沙盒 readonly 卡完成 planning/synthesis 與回報、斷線不 fallback、清理乾淨；bridge 未重啟／部署，無法補送既有訊息。可重跑情境：在有 `hookSocket` 且 `cardReview.lead: true` 的 sandbox machine 建 `mode: readonly` 卡，填 `lead: <machine>:<agent>`，啟動 autopick，確認遠端 lead 的 plan/reply 與 cleanup；另於啟動前斷開該 machine，確認卡被拒且沒有本機 workspace／agent。
 
 ## ISSUE-224：遠端 codex 的 review／fix 回覆，自由文字含雙引號時 JSON 解析失敗
 

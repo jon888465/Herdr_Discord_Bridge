@@ -11,8 +11,8 @@ export function createTurnHookFinal(
     if (hookModeFor(transport, agent.agent) !== "auto") return;
     const session = agent.agent_session as
       { kind?: string; value?: string } | undefined;
-    const event = session
-      ? events.stopSince(session.value, since)
+    const event = session?.value
+      ? events.stopSince(session.value, since) ?? events.stopForPane(agent.pane_id, since)
       : events.stopForPane(agent.pane_id, since);
     return event?.message;
   };

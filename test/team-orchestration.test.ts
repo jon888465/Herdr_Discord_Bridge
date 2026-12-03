@@ -7,6 +7,8 @@ import type { AgentRecord } from "../src/types.js";
 import { HerdrError } from "../src/herdr.js";
 import { roleEvent } from "../src/card-events.js";
 import { repairJsonStrings } from "../src/team-orchestration.js";
+import { TeamTaskStore } from "../src/team-task-store.js";
+import { TeamTaskEngine } from "../src/team-task-engine.js";
 import {
   runTeamTask,
   parseAssignmentPlan,
@@ -193,6 +195,53 @@ test("ISSUE-014 waits for every Worker before starting synthesis", async () => {
   assert.ok((waits.get(workerB.pane_id) || 0) >= 3);
 });
 
+test("TeamTaskEngine invokes afterLeadTurn for planning and synthesis only, and fails on callback error", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "lead-after-turn-"));
+  try {
+    const store = new TeamTaskStore(join(dir, "tasks"));
+    const prompts: Array<[string, string]> = [];
+    const port: OrchestrationPort & { listAgentsWithWorkspaceNames(): Promise<AgentRecord[]>; cancelAgent(target: string): Promise<void> } = {
+      async promptAgent(target, prompt) { prompts.push([target, prompt]); },
+      async waitAgent(target) { return { ...(target === lead.pane_id ? lead : workerA), agent_status: "done" }; },
+      async readAgent(target) {
+        const prompt = latestPrompt(prompts, target);
+        const body = target === lead.pane_id
+          ? prompt.includes("Synthesize the Worker reports") ? "Synthesis complete" : '{"assignments":[{"id":"work","workerPaneId":"w2:p6","instruction":"Inspect"}]}'
+          : "Worker complete";
+        return framed(prompt, body);
+      },
+      async listAgentsWithWorkspaceNames() { return [lead, workerA]; },
+      async cancelAgent() {},
+    };
+    const calls: string[] = [];
+    const engine = new TeamTaskEngine(store, port, new Set());
+    const result = await engine.run({
+      taskId: "after-lead-turn",
+      prompt: "Inspect",
+      lead,
+      workers: [workerA],
+      afterLeadTurn: async () => { calls.push("lead"); },
+    });
+    assert.equal(result.state, "completed");
+    assert.deepEqual(calls, ["lead", "lead"]);
+
+    const failingEngine = new TeamTaskEngine(new TeamTaskStore(join(dir, "failed")), port, new Set());
+    let count = 0;
+    const failed = await failingEngine.run({
+      taskId: "after-lead-turn-fails",
+      prompt: "Inspect",
+      lead,
+      workers: [workerA],
+      afterLeadTurn: async () => { if (++count === 1) throw new Error("fingerprint mismatch"); },
+    });
+    assert.equal(failed.state, "failed");
+    assert.match(failed.detail ?? "", /fingerprint mismatch/);
+    assert.equal(count, 1);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("ISSUE-014 recovers a prompt-stalled Worker without resending", async () => {
   const prompts: Array<[string, string]> = [];
   const port: OrchestrationPort = {
@@ -271,6 +320,8 @@ test("terminal repair preserves JSON escapes and existing whitespace", () => {
     () => parseAssignmentPlan('{"assignments":[', true),
     /JSON Assignment plan/,
   );
+  const damaged = '{"assignments":[{"id":"fix","workerPaneId":"w2:p6","instruction":"say "quoted" words"}]}';
+  assert.equal(parseAssignmentPlan(damaged, true).assignments[0].instruction, 'say "quoted" words');
 });
 
 test("planning consumes the matching structured final rather than terminal JSON", async () => {

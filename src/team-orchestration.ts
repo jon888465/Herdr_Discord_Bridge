@@ -143,6 +143,8 @@ export interface TeamTaskInput {
   taskId: string;
   signal?: AbortSignal;
   beforeTurnComplete?: () => Promise<void>;
+  /** Lead 回合後的角色檢查（例如遠端唯讀 fingerprint），與 reply flush 分離。 */
+  afterLeadTurn?: () => Promise<void>;
   /** 見 `TeamTurnContext.hookFinal`（ISSUE-086）。 */
   hookFinal?: (agent: AgentRecord, since: number) => string | undefined;
   /** 見 `TeamTurnContext.findCodexSession`（ISSUE-175）：依 worker 所在機器決定去哪裡找 codex 的 rollout。 */
@@ -278,6 +280,8 @@ export async function runTeamTask(
       );
     });
     check();
+    await input.afterLeadTurn?.();
+    check();
     emit({
       type: "turn_settled",
       taskId: input.taskId,
@@ -379,7 +383,7 @@ export async function runTeamTask(
       try {
         plan = parseAssignmentPlan(
           planned.text,
-          planned.terminal && input.lead.agent?.toLowerCase().includes("codex"),
+          Boolean(planned.terminal && (input.lead.agent?.toLowerCase().includes("codex") || Boolean(input.lead.machine))),
           input.coding === true,
         );
         validateAssignmentPlan(
@@ -836,13 +840,15 @@ async function runAssignment(
 
 export function parseAssignmentPlan(
   output: string,
-  codexTerminal = false,
+  terminalFallback = false,
   codingMode = false,
 ): AssignmentPlan {
   const text = stripAnsi(output);
-  const object =
-    extractJsonObject(text) ??
-    (codexTerminal ? extractJsonObject(unwrapCodexJson(text)) : undefined);
+  const object = extractJsonObject(text) ?? (terminalFallback
+    ? extractJsonObject(unwrapCodexJson(text)) ??
+      extractJsonObject(repairJsonStrings(text)) ??
+      extractJsonObject(repairJsonStrings(unwrapCodexJson(text)))
+    : undefined);
   if (!object || typeof object !== "object")
     throw new Error("Lead did not return a JSON Assignment plan");
   const assignments = (object as { assignments?: unknown }).assignments;

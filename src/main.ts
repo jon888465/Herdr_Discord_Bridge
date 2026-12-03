@@ -128,6 +128,7 @@ import { RemoteFailure, remoteReviewDeps, type RemoteReviewDeps } from "./remote
 import { sshRemoteFetch } from "./remote-write-result.js";
 import type { RemoteRoleDeps } from "./remote-snapshot.js";
 import { startRemoteRole } from "./remote-snapshot.js";
+import type { RoleCleanupReason } from "./card-role-session.js";
 import { fixCardWorktree } from "./card-fix-wiring.js";
 import {
   changedFilesBetween,
@@ -2435,10 +2436,11 @@ async function startTeamTask(
       : runtime.routing.workspaceActiveTarget(workspaceId);
   if (!leadTarget?.paneId)
     throw new Error("select the workspace Team's active Agent before team ask");
-  const lead = agents.find((agent) => agent.pane_id === leadTarget.paneId);
+  const remoteLead = cardId ? autopickRemoteLeads.get(cardId) : undefined;
+  const lead = remoteLead?.agent ?? agents.find((agent) => agent.pane_id === leadTarget.paneId);
   if (!lead)
     throw new Error(`Lead pane ${leadTarget.paneId} is stale or unavailable`);
-  validateAgentTarget(lead, leadTarget, runtime.config.allowedWorkspaceIds);
+  if (!remoteLead) validateAgentTarget(lead, leadTarget, runtime.config.allowedWorkspaceIds);
   // ISSUE-189：名單中已失效的 Worker 只略過並回報，不讓整個任務失敗；身分不符或未授權仍擋下。
   const staleWorkers: string[] = [];
   const workers = targets
@@ -2489,6 +2491,7 @@ async function startTeamTask(
         lead,
       )
     : lead;
+  if (remoteLead) readyLead.machine = remoteLead.machine;
   assertAgentAvailable(readyLead, runtime);
 
   const taskId = `task-${randomUUID()}`;
@@ -2505,6 +2508,7 @@ async function startTeamTask(
       },
       prompt,
       lead: readyLead,
+      ...(remoteLead ? { afterLeadTurn: remoteLead.afterTurn } : {}),
       workers,
       replan: true,
       labelWorker: (worker, role) => runtime.herdr.labelWorkerRole(worker.pane_id, role),
@@ -3461,6 +3465,7 @@ const AUTOPICK_INTERVAL_MS = 60 * 1000;
  * 以另一個使用者 id（`autopick`）的本機 console 身分執行 `card …` 指令，不動到使用者自己的 console 路由。
  */
 const autopickSources = new Map<string, WorktreeSource>();
+const autopickRemoteLeads = new Map<string, { agent: AgentRecord; machine: string; afterTurn(): Promise<void>; cleanup(reason?: RoleCleanupReason): Promise<unknown> }>();
 const autopickSelections = new Map<
   string,
   { agent: string; leadSelection: "card" | "policy"; roles?: CardRoles }
@@ -3492,6 +3497,7 @@ function startAutopick(runtime: Runtime): () => void {
     console.log(summary);
     autopickSelections.delete(result.cardId);
     autopickSources.delete(result.cardId);
+    autopickRemoteLeads.delete(result.cardId);
     if (result.outcome === "reached") return;
     const logged = new CardStore(rootDir).recordEvent(result.cardId, {
       event: "failed",
@@ -3545,10 +3551,31 @@ function startAutopick(runtime: Runtime): () => void {
           JSON.stringify(current.leadSpec) !== JSON.stringify(job.card.leadSpec)
         )
           throw new Error("卡片角色宣告在 preflight 後改變，未啟動 Lead");
-        if (job.leadSpec) preflightLead(job.leadSpec, ctx);
+        if (job.leadSpec) preflightLead(job.leadSpec, ctx, { mode: job.card.mode });
         if (currentEffective) preflightRoles(currentEffective, ctx);
       },
-      leadArgs: (job) => leadLaunchArgs(job.leadSpec, cardRoleContext(runtime)),
+      leadArgs: (job) => leadLaunchArgs(job.leadSpec, cardRoleContext(runtime), { mode: job.card.mode }),
+      startRemoteLead: async (job) => {
+        const machine = job.leadSpec?.machine;
+        if (!machine || machine === "local" || !(runtime.herdr instanceof HerdrHub))
+          throw new Error("遠端 Lead machine 不可用，未 fallback 到本機");
+        if (runtime.herdr.isDisconnected(machine))
+          throw new Error(`machine 已斷線（${machine}），不會 fallback 到本機，連線後再重試`);
+        const config = runtime.config.machines?.find((m) => m.id === machine);
+        if (!config) throw new Error(`不存在 machine ${machine}`);
+        const profile = runtime.config.agentProfiles?.find((p) => p.kind === job.lead) ??
+          { id: `remote-lead-${machine}-${job.lead}`.slice(0, 32), kind: job.lead } as AgentProfile;
+        return trackRemoteRole(remoteRoleWork, `lead/${job.card.id}`, machine, () => startRemoteRole(remoteWriteDeps(runtime.herdr as HerdrHub), {
+          machineId: machine, role: "lead", key: `lead/${job.card.id}`, cwd: job.repoPath,
+          profile, name: `hdb-lead-${randomUUID().slice(0, 8)}`,
+        }));
+      },
+      registerRemoteLead: (id, remote) => {
+        const machine = typeof remote.agent.machine === "string" ? remote.agent.machine : undefined;
+        if (!machine) throw new Error("遠端 Lead 缺少 machine 身分");
+        autopickRemoteLeads.set(id, { ...remote, machine, cleanup: async () => {} });
+      },
+      clearRemoteLead: (id) => autopickRemoteLeads.delete(id),
       port: runtime.herdr,
       command,
       registerWorktreeSource: (id, source) => autopickSources.set(id, source),
@@ -3586,7 +3613,7 @@ function startAutopick(runtime: Runtime): () => void {
       );
       if (!effectiveRoles && !leadSpec) return;
       try {
-        if (leadSpec) preflightLead(leadSpec, ctx);
+        if (leadSpec) preflightLead(leadSpec, ctx, { mode: card.mode });
         if (effectiveRoles) preflightRoles(effectiveRoles, ctx);
       } catch (error) {
         return error instanceof Error ? error.message : "卡片角色指定無效";
