@@ -6,6 +6,7 @@
 
 - 閱讀本文件、`SPEC.md`、`CONTEXT.md`、`docs/known-issues.md`，以及本次任務相關的設計、計畫與待辦文件。
 - 檢查工作樹，保留使用者及其他 Agent 的既有修改。
+- 從 GitHub 拉下新的 commit 後、啟動 Agent 或執行 `npm test`、`scripts/run.sh` 之前，先看會影響本機執行的檔案有沒有變：`git diff ORIG_HEAD -- AGENTS.md CLAUDE.md GEMINI.md .gitignore .claude/ .codex/ .gemini/ .agents/ package.json scripts/ .github/`。有變動要先讀過並確認是預期的修改；看不懂或來源不明就停下來問使用者。
 - 區分目前實作與未來提案；不可把規劃中的能力描述為已可使用。
 
 ## 必須同步文件
