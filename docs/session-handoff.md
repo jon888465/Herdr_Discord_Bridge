@@ -51,7 +51,7 @@ Claude Code 名為 <session-name> 的 session，workspace 是 <絕對路徑>。
 
 沒有 checkpoint 也可提供來源 harness、session ID／名稱及 workspace，由接手方讀可存取歷史、核對狀態並補紀錄。同名 session 必須消除歧義。來源已達 quota 不需再回答；既沒有歷史也沒有任務證據時，需補充目標／匯出內容，不能宣稱完整復原。
 
-預設產物為任務 workspace 下 `handoffs/<UTC-timestamp>-<task-slug>/HANDOFF.md`，亦可指定本機位置。本次未擷取真實 session 或產生真實交接封包，交付只有 skill 與空白範本。私人對話封包與原始匯出不應直接提交。
+預設產物為任務 workspace 下 `handoffs/<UTC-timestamp>-<task-slug>/HANDOFF.md`，亦可指定本機位置。本次未擷取真實 session 或產生真實交接封包，交付只有 skill 與空白範本。私人對話封包與原始匯出不應直接提交；`.gitignore` 已忽略 `handoffs/`（2026-12-03），新產生的封包預設不會被 `git add`，已追蹤的舊封包不受影響，確定要提交某一份時用 `git add -f` 並先清掉個人機器資訊。
 
 ## 手動安裝與相容性
 
