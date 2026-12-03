@@ -238,6 +238,7 @@ test("wiring: frozen remote snapshot needs the running config to open the machin
     assignments: { forCard: () => [{ taskId: "t" }] },
     taskWriter: () => formalWriterRecord("claude", { kind: "id", value: "writer-session" }),
     workspace: { create: async () => ({ workspaceId: "w20", paneId: "w20:p1" }), close: async () => {} },
+    fixers: { forTask: () => [] },
     taskRoleSnapshot: () => preflightRoles(reviewerRole, context),
     policy: () => ({ status: "loaded" as const, file: "/p", policy: { default: "L1" as const, projects: {} } }),
     fetchMaterial: async () => (fetched++, { headSha: HEAD, files: ["x.ts"], diff: "diff --git a/x.ts b/x.ts\n+x\n" }),

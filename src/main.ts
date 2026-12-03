@@ -124,6 +124,8 @@ import { attachCardPullRequest } from "./card-attach-pr.js";
 import { DeliveryPrecheckError, measureDelivery } from "./card-delivery-precheck.js";
 import { fetchReviewMaterial } from "./card-review-fetch.js";
 import { resolveCardAuthor } from "./card-author.js";
+import { CardFixerStore } from "./card-fixers.js";
+import { localWorkspacePort } from "./card-workspace.js";
 import { reviewCardPullRequest } from "./card-review-wiring.js";
 import { RemoteFailure, remoteReviewDeps, type RemoteReviewDeps } from "./remote-checkout.js";
 import { sshRemoteFetch } from "./remote-write-result.js";
@@ -998,7 +1000,17 @@ export async function handleCommand(
                   return undefined;
                 }
               },
-              listAgents: () => runtime.herdr.listAgentsWithWorkspaceNames(),
+              taskWriter: (taskId) => {
+                try {
+                  const task = runtime.tasks?.store.get(taskId);
+                  return task ? resolveCardAuthor(task) : undefined;
+                } catch {
+                  return undefined;
+                }
+              },
+              workspace: localWorkspacePort((method, params) => runtime.herdr.request(method, params)),
+              fixers: lazyCardFixers(),
+              now: () => new Date().toISOString().replace(/\.\d{3}Z$/, "Z"),
               roleContext: cardRoleContext(runtime),
               // 遠端 fixer（ISSUE-171）：只有 hub 才有遠端機器。
               ...(runtime.herdr instanceof HerdrHub
@@ -1030,6 +1042,7 @@ export async function handleCommand(
                         runtime.config.hookTransport,
                         hookEvents,
                       ),
+                      observeSession: true,
                       ...(hasRoleGuard()
                         ? {
                             beforePromptAttempt: async () => {
@@ -1058,7 +1071,7 @@ export async function handleCommand(
                         : {}),
                     },
                   );
-                  return { state: turn.state, text: turn.text };
+                  return { state: turn.state, text: turn.text, ...(turn.session ? { session: turn.session } : {}) };
                 },
                 state: (cwd) => worktreeState(defaultExec, cwd),
                 changedFiles: (cwd, from, to) =>
@@ -1095,15 +1108,8 @@ export async function handleCommand(
                   return undefined;
                 }
               },
-              workspace: {
-                create: async (cwd, label) => {
-                  const r = (await runtime.herdr.request("workspace.create", { cwd, label, focus: false })) as { workspace?: { workspace_id?: unknown }; root_pane?: { pane_id?: unknown } };
-                  const workspaceId = r.workspace?.workspace_id, paneId = r.root_pane?.pane_id;
-                  if (typeof workspaceId !== "string" || typeof paneId !== "string") throw new Error("workspace.create 回應缺 id");
-                  return { workspaceId, paneId };
-                },
-                close: async (workspaceId) => void (await runtime.herdr.request("workspace.close", { workspace_id: workspaceId })),
-              },
+              workspace: localWorkspacePort((method, params) => runtime.herdr.request(method, params)),
+              fixers: lazyCardFixers(),
               taskRoleSnapshot: (taskId) => {
                 try {
                   return runtime.tasks?.store.get(taskId).roleSnapshot;
@@ -3444,6 +3450,11 @@ async function activeLeadFor(
     throw new Error(`Lead pane ${leadTarget.paneId} is stale or unavailable`);
   validateAgentTarget(lead, leadTarget, runtime.config.allowedWorkspaceIds);
   return { workspaceId, lead, agents };
+}
+
+function lazyCardFixers() {
+  const open = () => new CardFixerStore(join(stateDirectory(), "card-fixers.json"));
+  return { record: (entry: Parameters<CardFixerStore["record"]>[0]) => open().record(entry), forTask: (cardId: string, taskId: string) => open().forTask(cardId, taskId) };
 }
 
 /**

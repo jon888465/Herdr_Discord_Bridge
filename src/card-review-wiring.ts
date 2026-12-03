@@ -7,6 +7,8 @@ import {
 } from "./card-role-assignment.js";
 import { chooseReviewerKind } from "./review-pane.js";
 import type { CardAuthorResult } from "./card-author.js";
+import type { CardFixer } from "./card-fixers.js";
+import { withWorkspace, type LocalWorkspacePort } from "./card-workspace.js";
 import { reviewerAgentName } from "./card-review-flow.js";
 // `card review` 的前提檢查與組裝（追蹤清單 F5 階段 3d）：把卡片、worktree 索引、PR 索引、任務紀錄、政策、
 // GitHub 與 Herdr 接成一次 `runCardReview`。所有外部東西都由呼叫端注入，所以前提檢查可以單獨測試。
@@ -43,7 +45,9 @@ export interface ReviewWiringDeps {
   assignments: { forCard(cardId: string): Array<{ taskId: string }> };
   /** task 內 implement 的 writer（`resolveCardAuthor`）。 */
   taskWriter(taskId: string): CardAuthorResult | undefined;
-  workspace: { create(cwd: string, label: string): Promise<{ workspaceId: string; paneId: string }>; close(workspaceId: string): Promise<void> };
+  /** 每輪 `card fix` 成功後記下的 fixer；有的話下一輪 review 的作者改用最後一個 fixer。 */
+  fixers: { forTask(cardId: string, taskId: string): CardFixer[] };
+  workspace: LocalWorkspacePort;
   policy(): LoadedPolicy;
   fetchMaterial(
     repo: { owner: string; repo: string },
@@ -104,7 +108,13 @@ export async function reviewCardPullRequest(
   if (!written)
     throw new Error(`找不到卡片 ${card.id} 的作者（最後一個任務的 implement writer 記錄）`);
   if (!written.ok) throw new Error(written.reason);
-  const { author: writer } = written;
+  // 修正之後的作者是最後一個 fixer（同一個 task 內）；reviewer 要與 writer 和所有 fixer 都不同 session。
+  const fixers = deps.fixers.forTask(card.id, taskId!);
+  const unknown = fixers.find((fixer) => !fixer.session);
+  if (unknown) throw new Error(`fixer（第 ${unknown.round} 輪）的 session 不明，無法確認 reviewer 與作者是不同 session，不放行`);
+  const lastFixer = fixers.at(-1);
+  const writer = lastFixer ? { kind: lastFixer.kind, session: lastFixer.session! } : written.author;
+  const authorSessions = [...written.sessions, ...fixers.map((fixer) => fixer.session!)];
 
   const [owner, repo] = pr.repo.split("/");
   // 卡片 reviewer 在 remote：執行中的 config 也必須仍開放這台機器（REQ-20261111-remote-agy-role）。
@@ -126,7 +136,7 @@ export async function reviewCardPullRequest(
       paneId: "", // 新 workspace 建好後補上
       workspaceId: "",
       session: writer.session,
-      sessions: written.sessions,
+      sessions: authorSessions,
     },
     worktreePath: entry.path,
     ...(snapshot?.roles.reviewer
@@ -163,17 +173,12 @@ export async function reviewCardPullRequest(
   };
 }
 
-async function runInNewWorkspace(deps: ReviewWiringDeps, flowInput: Parameters<typeof runCardReview>[1], worktreePath: string, cardId: string, round: number): ReturnType<typeof runCardReview> {
-  const created = await deps.workspace.create(worktreePath, reviewerAgentName(cardId, round));
-  let keep = false;
-  try {
-    const result = await runCardReview(deps.flow, { ...flowInput, author: { ...flowInput.author, paneId: created.paneId, workspaceId: created.workspaceId } });
-    keep = result.ok && result.paneKept === true;
-    return result;
-  } finally {
-    if (!keep)
-      await deps.workspace.close(created.workspaceId).catch((error) => {
-        console.error(`card review: 關閉 workspace ${created.workspaceId} 失敗：${error instanceof Error ? error.message : String(error)}`);
-      });
-  }
+function runInNewWorkspace(deps: ReviewWiringDeps, flowInput: Parameters<typeof runCardReview>[1], worktreePath: string, cardId: string, round: number): ReturnType<typeof runCardReview> {
+  return withWorkspace(
+    deps.workspace,
+    worktreePath,
+    reviewerAgentName(cardId, round),
+    (created) => runCardReview(deps.flow, { ...flowInput, author: { ...flowInput.author, paneId: created.paneId, workspaceId: created.workspaceId } }),
+    (result) => result.ok && result.paneKept === true,
+  );
 }

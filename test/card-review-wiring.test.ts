@@ -12,6 +12,9 @@ import { DEFAULT_POLICY, type LoadedPolicy } from "../src/policy.js";
 import type { AgentRecord } from "../src/types.js";
 import type { CardAuthorResult } from "../src/card-author.js";
 import { formalWriterRecord } from "./card-author-fixtures.js";
+import type { CardFixer } from "../src/card-fixers.js";
+import { validateProfiles } from "../src/agent-pool.js";
+import { preflightRoles } from "../src/card-role-assignment.js";
 
 const HEAD = "0123456789abcdef0123456789abcdef01234567";
 const card: Card = {
@@ -68,16 +71,17 @@ const l1: LoadedPolicy = {
 
 interface Setup {
   deps: ReviewWiringDeps;
-  seen: { input?: ReviewFlowInput; fetched?: Array<[string, string, number]>; workspaces: string[] };
+  seen: { input?: ReviewFlowInput; fetched?: Array<[string, string, number]>; workspaces: string[]; fixers: CardFixer[]; fixerQueries: string[] };
 }
 
 function setup(overrides: Partial<ReviewWiringDeps> = {}): Setup {
-  const seen: Setup["seen"] = { workspaces: [] };
+  const seen: Setup["seen"] = { workspaces: [], fixers: [], fixerQueries: [] };
   const deps: ReviewWiringDeps = {
     worktrees: { active: () => worktree },
     prs: { forCard: () => [pr()] },
     assignments: { forCard: () => [{ taskId: "task-1" }, { taskId: "task-2" }] },
     taskWriter: (taskId) => (taskId === "task-2" ? writer() : undefined),
+    fixers: { forTask: (cardId, taskId) => (seen.fixerQueries.push(`${cardId}:${taskId}`), seen.fixers) },
     workspace: {
       create: async (cwd, label) => (seen.workspaces.push(`create:${cwd}:${label}`), { workspaceId: "w20", paneId: "w20:p1" }),
       close: async (id) => void seen.workspaces.push(`close:${id}`),
@@ -277,4 +281,70 @@ test("L1 wiring: a blocked reviewer keeps its workspace; every other outcome clo
   const b = setup({ flow: fullFlow({ observed: sess("r") }).flow, taskWriter: codexWriter });
   await reviewCardPullRequest(b.deps, card, { round: 1 });
   assert.deepEqual(kinds(b.seen.workspaces), ["create", "close"]);
+});
+
+const fixer = (patch: Partial<CardFixer> = {}): CardFixer => ({ cardId: card.id, taskId: "task-2", round: 1, kind: "claude", machine: "local", session: sess("fixer-session"), headSha: "a".repeat(40), recordedAt: "2026-12-03T00:00:00Z", ...patch });
+
+test("after a fix the next review's author is the task's last recorded fixer: kind preference and sessions follow it", async () => {
+  const run = fullFlow({ observed: sess("reviewer-session") });
+  const { deps, seen } = setup({ flow: run.flow, taskWriter: () => formalWriterRecord("claude", sess("writer-session")) });
+  seen.fixers.push(fixer({ kind: "codex" }));
+  const result = await reviewCardPullRequest(deps, card, { round: 2 });
+  assert.deepEqual(seen.fixerQueries, [`${card.id}:task-2`]);
+  assert.equal(result.result.ok && result.result.reviewerKind, "claude", "the fixer is codex, so claude reviews although the writer was claude");
+  assert.deepEqual(run.started, ["claude"]);
+});
+
+test("a reviewer observed as the fixer's session is refused, even when it differs from the writer's", async () => {
+  const run = fullFlow({ reviewerSession: sess("herdr-guess"), observed: sess("fixer-session") });
+  const { deps, seen } = setup({ flow: run.flow, taskWriter: () => formalWriterRecord("claude", sess("writer-session")) });
+  seen.fixers.push(fixer());
+  await assert.rejects(reviewCardPullRequest(deps, card, { round: 2 }), /同一個 session/);
+});
+
+test("a fixer with an unknown session is refused before a workspace is created; without fixers the writer stays the author", async () => {
+  const { session: _unused, ...unknown } = fixer();
+  const a = setup();
+  a.seen.fixers.push(unknown);
+  await assert.rejects(reviewCardPullRequest(a.deps, card, { round: 2 }), /fixer.*session 不明/);
+  assert.deepEqual(a.seen.workspaces, []);
+  const b = setup();
+  await reviewCardPullRequest(b.deps, card, { round: 1 });
+  assert.equal(b.seen.workspaces.length, 2);
+});
+
+const ROOT = "/srv/reviews";
+function remoteSetup(open: Record<string, unknown> = {}, writerKind = "agy") {
+  const profiles = validateProfiles([{ id: "agy", kind: "agy", capabilities: ["review"] }]);
+  const context = { machineIds: ["pod"], profiles, remoteMachines: [{ id: "pod", kinds: ["agy"], ...open }] };
+  const roles = { reviewer: { machine: "pod", agent: "agy" } };
+  const remoteCalls: string[] = [];
+  const exec = async (argv: string[]) => ({ code: argv[0] === "test" ? 1 : 0, stdout: argv.includes("get-url") ? "git@github.com:owner/repo.git\n" : argv.includes("rev-parse") ? `${HEAD}\n` : argv[0] === "realpath" ? `${argv[2]}\n` : "" });
+  const h = setup({
+    roleContext: context,
+    taskRoleSnapshot: () => preflightRoles(roles, context),
+    prs: { forCard: () => [pr({ repo: "owner/repo" })] },
+    taskWriter: (taskId) => (taskId === "task-2" ? writer({ kind: writerKind }) : undefined),
+    remote: {
+      machine: (id) => (remoteCalls.push(`machine:${id}`), { id, ssh: id, socket: "/s", cardReview: { root: ROOT, kinds: ["agy"] } }),
+      exec: () => exec,
+      originUrl: async () => "git@github.com:owner/repo.git",
+      createWorkspace: async (machine, cwd, label) => (remoteCalls.push(`create:${machine}:${cwd}:${label}`), { workspaceId: `${machine}:w1`, paneId: `${machine}:w1:p1` }),
+      closeWorkspace: async (machine, id) => void remoteCalls.push(`close:${machine}:${id}`),
+      closeWorkspaceLabeled: async () => 1,
+      panePort: () => ({ request: async (method, params) => (method === "pane.layout" ? { layout: { panes: [{ pane_id: (params as { pane_id: string }).pane_id, rect: { width: 200, height: 40 } }] } } : method === "pane.split" ? { pane: { pane_id: "pod:w1:p2", workspace_id: "pod:w1", terminal_id: "t" } } : {}), listAgentsWithWorkspaceNames: async () => [{ ...author, pane_id: "pod:w1:p2", workspace_id: "pod:w1" }] }),
+      startAgent: async () => ({ ...author, pane_id: "pod:w1:p2", workspace_id: "pod:w1" }),
+    },
+  });
+  return { ...h, remoteCalls, review: () => reviewCardPullRequest(h.deps, { ...card, roles }, { round: 1 }) };
+}
+
+test("with writes open, the remote reviewer's workspace and cwd are remote, not local", async () => {
+  const { seen, remoteCalls, review } = remoteSetup({ write: true }, "claude");
+  const result = await review();
+  assert.ok(result.result.ok);
+  const creates = remoteCalls.filter((c) => c.startsWith("create:"));
+  assert.equal(creates.length, 1);
+  assert.match(creates[0]!, /^create:pod:\/srv\/reviews\/owner__repo__[0-9a-f]{10}:review-[0-9a-f]{10}-[0-9a-f]{8}$/);
+  assert.deepEqual(seen.workspaces, []);
 });

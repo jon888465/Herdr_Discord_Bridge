@@ -1007,6 +1007,7 @@ async function fixStep(
         warnings.push(`紀錄 update_prompt_skipped：${skipLogged.error}`);
     }
     const outcome = result.outcome;
+    const notices = result.warning ? [`⚠️ ${result.warning}`] : [];
     if (outcome.kind === "failed")
       return {
         kind: "failed",
@@ -1044,6 +1045,7 @@ async function fixStep(
       text: [
         text,
         ...warnings.map((warning) => `⚠️ 卡片更新失敗：${warning}`),
+        ...notices,
       ].join("\n"),
       sensitivePaths: outcome.sensitivePaths,
     };

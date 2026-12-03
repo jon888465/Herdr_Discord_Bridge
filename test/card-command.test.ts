@@ -1717,6 +1717,19 @@ test("a partial fix marks only the fixed findings and leaves the skipped ones op
   assert.deepEqual(log.ok && log.entries.map((e) => e.text), ["修正 第 1 圈：1 筆標為 fixed、1 筆略過，head bbbbbbbbbbbb"]);
 });
 
+test("a fixer-record warning from the wiring is shown to the user next to the fix reply", async () => {
+  const { run } = fixSetup({
+    fixCard: async () => ({
+      ok: true as const,
+      fixerKind: "claude",
+      closed: true,
+      warning: "fixer 身分記錄失敗（disk full）；下一輪 card review 會因作者不明而拒絕",
+      outcome: { kind: "fixed" as const, fixed: ["F1"], skipped: [], headBefore: FIX_A, headAfter: FIX_B, files: ["src/export.ts"], sensitivePaths: [] },
+    }),
+  });
+  assert.match(await run("fix", "REQ-20261102-work"), /⚠️ fixer 身分記錄失敗（disk full）/);
+});
+
 test("a failed round changes nothing on the card and says why", async () => {
   const { store, run } = fixSetup({
     fixCard: async () => ({
