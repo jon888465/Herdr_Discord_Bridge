@@ -1,5 +1,21 @@
 # Known Issues
 
+## ISSUE-235：遠端角色斷線後留下的現場（workspace、暫存目錄、trust 設定）不會在重新連線後自動清理，`card cleanup` 也清不到
+
+2026-12-03。狀態：**待調查**（現象在 1 個樣本重現；是否有自動重試機制、為什麼沒有觸發，尚未確認）。
+
+**使用者可見症狀：**遠端 Lead 執行中手動斷線（見 ISSUE-225 的斷線驗收，卡 `REQ-20261203-remote-lead-disconnect`），卡片依預期 fail-closed 失敗，但遠端 `codex-pod` 上留下：Lead 的 Herdr workspace（`wS`，標籤 `task-605651898a-df5b33a2`，最後狀態 `done`）、`/root/herdr-card-review/…__605651898a` 暫存目錄，以及 `/root/.codex/config.toml` 中該目錄的 `[projects."…"]` trust 區塊。bridge 日誌只有一行 `remote role codex-pod: cleanup_pending workspace,trust,directory label task-605651898a-df5b33a2 dir`。重新連線（日誌 `machine codex-pod: connected`）約 1 分鐘內遠端現場沒有被清掉；在 bridge 主控台執行 `card cleanup REQ-20261203-remote-lead-disconnect` 回「❌ 卡片 … 沒有作用中的 worktree」（該指令只處理本機 worktree 卡）。
+
+**預期行為：**重新連線後 bridge 要重試遠端的待清理項目，或提供可執行的指令與明確的提示，不能只在日誌留一行 `cleanup_pending` 就沒有後續。
+
+**已確認事實：**(1) 日誌顯示三項（workspace、trust、directory）都處於 `cleanup_pending`；(2) 重連後約 1 分鐘內無自動清理；(3) `card cleanup` 對這張非 worktree 卡無作用；(4) 手動清理後（見下）遠端回到原狀。
+
+**未確認：**bridge 是否有設計中的「重連後重試 cleanup_pending」（讀碼沒查）；等待時間是否只是不夠久（只觀察約 1 分鐘）；同樣現象是否也發生在 `blocked`／逾時（設計上保留現場）以外的路徑。
+
+**暫時處置（2026-12-03，手動）：**經 ssh 直連 `codex-pod`，先核對標籤與路徑對應該張卡，再 `herdr workspace close wS`、刪除該暫存目錄、從 `/root/.codex/config.toml` 移除該 trust 區塊（備份 `config.toml.bak-pre-leftover` 留在 pod 上）；之後遠端 workspace 只剩原有三個。**沒有修正程式。**
+
+**未驗證項目與下一步：**(1) 讀碼確認 `cleanup_pending` 的重試時機；(2) 若沒有，加上重連後重試或把待清理項目列在看板／`card show`，並以斷線沙盒卡驗收；(3) `card cleanup` 對遠端現場的行為（拒絕時帶出「遠端現場要另外處理」的提示）。
+
 ## ISSUE-234：遠端 machine 上 codex 啟動後 3 秒退出（app-server daemon 的 socket 連結殘留），遠端角色「準備失敗」
 
 2026-12-03。狀態：**已修正（防護），待驗收；根因待調查**（現象已重現；手動刪除壞連結後能啟動；啟動腳本防護已於 2026-12-03 加入並在 pod 重建後驗證；**為什麼先前能啟動、之後才失敗的根因尚未確認**）。
@@ -157,7 +173,7 @@
 
 ## ISSUE-225：卡片不能指定 Lead 跑在遠端 machine（readonly 第 2 階段已實作待驗收）
 
-更新日期：2026-12-03。狀態：**第 2 階段已部署，實機通過 1 個樣本（部分驗收）：readonly 卡、遠端 codex Lead、不指定 model／effort；「斷線不 fallback 本機」與 agy 當遠端 Lead 尚未實機驗收；第 1 階段亦待實機驗收；第 3、4 階段尚未開始。**先前：已實作、待遠端沙盒驗收（2026-12-02）。設計 A 到 E 已確認。使用者要求卡片 `lead` 可以寫成 `agy-machine:agy:neon:medium`（遠端 machine 的 agy，model neon、effort medium）。需求卡 `REQ-20261127-remote-lead`（plugin 狀態目錄，不在 repo）。
+更新日期：2026-12-03。狀態：**第 2 階段已部署，實機通過（部分驗收）：readonly 卡、遠端 codex Lead、不指定 model／effort（1 個樣本）；「斷線不 fallback 本機」手動斷線各 1 個樣本（Lead 執行中、撿卡前）；agy 當遠端 Lead 尚未實機驗收，遠端斷線後的現場清理有缺口（ISSUE-235）；第 1 階段亦待實機驗收；第 3、4 階段尚未開始。**先前：已實作、待遠端沙盒驗收（2026-12-02）。設計 A 到 E 已確認。使用者要求卡片 `lead` 可以寫成 `agy-machine:agy:neon:medium`（遠端 machine 的 agy，model neon、effort medium）。需求卡 `REQ-20261127-remote-lead`（plugin 狀態目錄，不在 repo）。
 
 **設計初稿時的現況（2026-11-27，非目前狀態）：**`lead` 欄位只接受種類（`claude`／`codex`／`agy`／`pi`），Lead 一律在本機啟動；`roles` 沒有 lead。第 1 階段加入解析與拒絕檢查，第 2 階段實作狀態見下文。**設計文件：**[docs/remote-lead.md](remote-lead.md)（仍待實機驗收）。
 
@@ -192,6 +208,8 @@
 
 **症狀：**machine 只是斷線（連線後就可用），訊息卻像是設定沒開放，容易誤以為是 config 問題；也沒有說「不會 fallback 到本機」。
 **第 2 階段第一次實機（2026-12-03，本機 macOS、bridge main `83caa20`、遠端 machine `codex-pod`）：部分通過。**前置：2026-12-03 01:2x UTC 以 `scripts/run.sh -r` 重啟 bridge（重啟前 `active-streams` 為空），並在設定把 `codex-pod` 的 `cardReview.lead` 設為 `true` 後再重啟一次（設定備份在同目錄 `config.json.bak-pre-lead`）。(1) 第一次 `REQ-20261203-remote-lead-readonly`（`mode: readonly`、`lead: codex-pod:codex`）01:27:21 撿起、01:28:27 失敗：「lead：遠端角色失敗：準備失敗」，bridge 日誌為 `started Agent not visible in codex-pod:wR:p1`。這不是遠端 Lead 的邏輯錯誤：遠端 herdr 日誌顯示 codex 在 01:27:51 啟動、3 秒後退出（根因見 ISSUE-234）。(2) 清除 codex-pod 上殘留的壞連結後，用複製卡 `REQ-20261203-remote-lead-readonly2` 重跑：01:32:24 撿起，01:33:02 `role_assigned` 為「lead：codex；machine=codex-pod；profile=helper」，01:33:55 task 完成（約 53 秒）。task 完成後 codex-pod 沒有留下該卡的 Lead workspace（只剩原有的三個），沙盒 repo 工作樹乾淨且沒有新分支。**未驗證：**Lead 回報全文是否含 README 第一行原文（只看到流程紀錄「完成」，沒讀到回報全文）；斷線時不 fallback 本機（只有自動化測試，沒有實機斷線）；agy 當遠端 Lead；model／effort（第 4 階段，現被拒絕）；非 readonly 卡（第 3 階段）。**樣本數：**成功 1 個、因 codex 啟動問題失敗 1 個；Lead 使用 `agentProfiles` 中第一個 `kind: codex` 的 profile（`helper`，無 model），不是卡片指定的。
+
+**斷線不 fallback 的實機驗收（2026-12-03，本機 macOS、bridge main `94d990e`、遠端 machine `codex-pod`）：通過（手動斷線，樣本各 1 個；現場清理有缺口，見 ISSUE-235）。**沙盒卡 `REQ-20261203-remote-lead-disconnect`（`mode: readonly`、`lead: codex-pod:codex`，要求 Lead 先 `sleep 150` 再回報）。02:11:22 UTC 撿起，02:12:01 `role_assigned` 為「lead：codex；machine=codex-pod」，02:12:44 記錄本機基準（該卡的本機 worktree 0、本機 Herdr workspace 0）。**斷線方式：**用 bridge 的 machine 控制通道（與看板 `x` 同一條路徑）對 `codex-pod` 手動斷線；第一次被回覆「有進行中的工作：21 個進行中的回合，再按一次強制斷線」（`needsForce`），改以強制斷線，02:13:03 回 `disconnected`。**結果：**卡片在同一秒失敗（`autopick_stopped`／`task_failed`），原因為 `herdr agent.prompt socket closed before response`；沒有等到 60 分鐘逾時；整份流程紀錄**沒有任何 `machine=local` 的角色指派**，本機沒有為這張卡建立 worktree、workspace 或 agent。**撿卡前的斷線拒絕（同一時段的附帶樣本）：**斷線期間 bridge 的定時掃描對另一張 `ready` 的卡（`REQ-20261203-remote-lead-readonly`）回「卡片角色指定無效：lead：machine 已斷線（codex-pod），不會 fallback 到本機，連線後再重試」。**重新連線：**2026-12-03 02:15:17 UTC 以控制通道 `connect`，bridge 日誌 `machine codex-pod: connected`。**未驗證／限制：**樣本只有 1 次、只涵蓋「控制通道手動斷線」，沒有測真正的網路中斷（直接殺 ssh tunnel）、斷線後在 Lead 還在跑時重新連線是否續接、以及斷線時 Lead 在遠端是否繼續執行（遠端 workspace 最後狀態為 `done`，不確定 `sleep` 是否跑完）；agy 當遠端 Lead 仍未驗；兩次斷線／連線都是手動操作。**副作用（一併記錄）：**(1) 遠端現場沒有被清掉，見 ISSUE-235；(2) 先前失敗、檔案狀態仍是 `ready` 的卡 `REQ-20261203-remote-lead-readonly` 在斷線期間被重新評估並再送了一則 Discord「failed」通知（雜訊，該卡先前已失敗過）。
 
 **重跑卡結果（2026-12-02，卡 `REQ-20261202-remote-lead-b`，複製自原卡）：失敗，狀態維持未驗收。**原卡 `REQ-20261127-remote-lead` 在 06:04 至 07:19 UTC 的那次也失敗（遠端 verify `npm test` exit 127、`review-stage2` 等待逾時 60 分鐘）。重跑卡 09:23 UTC 由本機 `agy` 當 Lead 開始，implement／fix／verify／review 全派 `codex-pod`，跑了 5 輪（`p2` 到 `p2-r5`）、卡片分支留下 4 個 implement commit（`d2d5688`、`e7d7385`、`78003c0`、`35e2f4b`），12:16 UTC 因 `review-remote-lead-p2-r5` 等待逾時失敗；該 review 實際已在約 1 分鐘內完成並回報 `changes_requested`（唯一 finding f5：本文件 ISSUE-225 對非 readonly 卡仍寫舊標籤「遠端 Lead 尚未實作」，應改為「遠端 Lead 目前僅支援 mode: readonly」），但結果沒被 bridge 記錄（見 ISSUE-212 的重新開啟）。**遠端 review 期間 build 與測試從未在遠端執行**（見 ISSUE-233），所以不能視為第 2 階段已驗收。**後續（2026-12-03）：**本機接手該分支，`npm ci` 後 typecheck、lint、`npm test` 通過（2411 項：2410 pass、0 fail、1 skipped，本機 macOS），f5 已在 `0abce32` 修正；分支已由 PR #419 合併進 main（`83caa20`，CI 兩個 job 通過）。**2026-12-03 已部署（bridge 重啟載入 `83caa20`）並實機驗收 1 個樣本，見上一段「第 2 階段第一次實機」。**
 
