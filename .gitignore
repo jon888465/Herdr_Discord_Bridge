@@ -11,3 +11,6 @@ state/
 coverage/
 .herdr-discord-bridge/
 .claude/
+# session 交接封包可能含私人對話、內網位址或路徑，預設不進版控（docs/session-handoff.md）。
+# 已追蹤的舊封包不受影響；確定要提交某一份時用 git add -f，並先清掉個人機器資訊。
+handoffs/
