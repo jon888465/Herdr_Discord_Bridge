@@ -1,5 +1,19 @@
 # Known Issues
 
+## ISSUE-237：卡片 worktree 的 workspace 已被關閉時，`card cleanup` 直接失敗
+
+2026-12-03。狀態：**待調查**（現象 1 次，修正方向未定）。
+
+**使用者可見症狀：**沙盒卡 `REQ-20261203-s3a1-review-live` 驗收時，手動關閉卡片 worktree workspace 裡最後一個 pane，Herdr 隨之關閉整個 workspace。之後在 bridge console 執行 `card cleanup REQ-20261203-s3a1-review-live`，回 `herdr worktree.remove: workspace_not_found workspace w6B not found`，什麼都沒有清：worktree 目錄、bridge 的 worktree 索引（仍記為作用中）與卡片的 worktree 狀態都沒變。
+
+**預期行為：**workspace 已不存在時，`card cleanup` 仍應照「永不強制」的規則處理 worktree 本身：工作樹乾淨就用 git 移除 worktree、分支保留，並記 `cleanup_done`；有未提交修改就保留並記 `cleanup_pending`。
+
+**已確認事實：**cleanup 走 Herdr 的 `worktree.remove`，以 workspace 為入口；workspace 消失後這條路徑沒有替代方式。這次以 `git worktree remove`（不強制）手動移除乾淨的 worktree，分支保留，卡片記在 `## 決議`。
+
+**未確認：**是否改成 workspace 不存在時退回 git 層的移除，以及 agy／codex trust 的撤銷在這條路徑是否也要補做。
+
+**未驗證項目與下一步：**尚無修正。下一步：決定方向後補失敗測試（workspace 不存在、工作樹乾淨／不乾淨兩種），再用沙盒卡實機驗收。
+
 ## ISSUE-236：coding 任務的驗收閘門永久保留舊版本的「唯讀期間版本漂移」，之後的版本即使 review 與 verify 都通過也無法完成
 
 2026-12-03。狀態：**待調查**（根因的程式位置已讀碼確認，修正方向與第一次漂移的來源尚未確認）。
@@ -203,7 +217,7 @@
 
 ## ISSUE-225：卡片不能指定 Lead 跑在遠端 machine（readonly 第 2 階段已實作待驗收）
 
-更新日期：2026-12-03。狀態：**第 2 階段已部署，實機通過（部分驗收）：readonly 卡、遠端 codex Lead、不指定 model／effort（1 個樣本）；「斷線不 fallback 本機」手動斷線各 1 個樣本（Lead 執行中、撿卡前）；agy 當遠端 Lead 尚未實機驗收，遠端斷線後的現場清理有缺口（ISSUE-235）；第 1 階段亦待實機驗收；第 3 階段一之一（s3a1）已實作、待驗收，沙盒 0 個樣本；s3a2、s3b、第 4 階段尚未開始。**設計 A 到 E 已確認。使用者要求卡片 `lead` 可以寫成 `agy-machine:agy:neon:medium`（遠端 machine 的 agy，model neon、effort medium）。需求卡 `REQ-20261127-remote-lead`（plugin 狀態目錄，不在 repo）。
+更新日期：2026-12-03。狀態：**第 2 階段已部署，實機通過（部分驗收）：readonly 卡、遠端 codex Lead、不指定 model／effort（1 個樣本）；「斷線不 fallback 本機」手動斷線各 1 個樣本（Lead 執行中、撿卡前）；agy 當遠端 Lead 尚未實機驗收，遠端斷線後的現場清理有缺口（ISSUE-235）；第 1 階段亦待實機驗收；第 3 階段一之一（s3a1）已部署，沙盒實機 1 個樣本通過「作者 pane 關閉後 `card review` 仍可執行」；s3a2、s3b、第 4 階段尚未開始。**設計 A 到 E 已確認。使用者要求卡片 `lead` 可以寫成 `agy-machine:agy:neon:medium`（遠端 machine 的 agy，model neon、effort medium）。需求卡 `REQ-20261127-remote-lead`（plugin 狀態目錄，不在 repo）。
 
 **設計初稿時的現況（2026-11-27，非目前狀態）：**`lead` 欄位只接受種類（`claude`／`codex`／`agy`／`pi`），Lead 一律在本機啟動；`roles` 沒有 lead。第 1 階段加入解析與拒絕檢查，第 2 階段實作狀態見下文。**設計文件：**[docs/remote-lead.md](remote-lead.md)（仍待實機驗收）。
 
@@ -216,7 +230,7 @@
 **第 1 階段未驗證／限制：**實機（部署後建一張 `lead` 指向遠端 machine 的沙盒卡，確認各種拒絕訊息與「尚未實作」；斷線、沒開 `lead`、沒有 hook 各一次）；hook 是否對每種 agent 都能送出完整最終回覆沒有逐一驗證；`roles` 的 effort 寫法另案（使用者在 `roles` 寫的 `GPT-6.2-Astra:medium` 意圖是 effort，但現在整段是 model 名稱）；目前設定中不是每台遠端 machine 都有 `hookSocket`，所以那幾台即使開了 `lead` 也會被拒。
 
 **第 2 階段修正（2026-12-02）：**readonly 卡可啟動遠端 Lead：沿用唯讀快照，要求 machine 開放 `cardReview.lead` 與 `hookSocket`；Stage 1 預檢次序不變，非 readonly 與 model／effort 依序拒絕（固定通知標籤分別為「遠端 Lead 目前僅支援 mode: readonly」與「model／effort 指定尚未支援」，後者屬第 4 階段）。Lead Stop hook 以 session 優先、machine 前綴 pane fallback；terminal 計畫解析僅在明確 terminal fallback 時嘗試 Codex unwrap 與 `repairJsonStrings`。遠端 Lead 登記 busy 狀態，plan/synthesis 每回合後執行唯讀 fingerprint/treeDigest；readonly 完成、取消、失敗都清理，blocked／timeout 依遠端角色規則保留 cleanup_pending。啟動或路由失敗清除登記並 cleanup，不轉本機。
-**第 3 階段一之一（2026-12-03，卡 `REQ-20261203-remote-lead-s3a1`，已修正、待驗收）：**`card review` 作者改取 implement 的 writer 記錄、遠端 Lead 不再被拒絕、reviewer 本機新開 workspace、須與 writer 是不同 session（見 `SPEC.md`）；codex reviewer 先送不含內容的探測回合取得 rollout 的可信 session，核對後才送 review prompt。**未做：**`card fix`、fixer 身分、遠端 reviewer 放置（s3a2）、s3b、第 4 階段。**未驗證：**實機沙盒 `hdb-write-sandbox`（關作者 pane 後跑 L1 `card review`）**0 個樣本**；未部署或重啟。2026-12-03 本機：typecheck、lint、`npm test` 2444 項 2443 pass／1 skip。
+**第 3 階段一之一（2026-12-03，卡 `REQ-20261203-remote-lead-s3a1`，已部署，沙盒實機 1 個樣本通過）：**`card review` 作者改取 implement 的 writer 記錄、遠端 Lead 不再被拒絕、reviewer 本機新開 workspace、須與 writer 是不同 session（見 `SPEC.md`）；codex reviewer 先送不含內容的探測回合取得 rollout 的可信 session，核對後才送 review prompt。**未做：**`card fix`、fixer 身分、遠端 reviewer 放置（s3a2）、s3b、第 4 階段。**實機驗收（2026-12-03 07:42–07:45 UTC，bridge 以 `scripts/run.sh -r` 重啟、含 #428 `b8db8b0`，沙盒卡 `REQ-20261203-s3a1-review-live`，`local:hdb-write-sandbox` 暫設 L1、驗完改回 L0）：通過（1 個樣本）。**L1 autopick 由本機 claude 實作、本機 codex review／verify，約 2 分鐘完成到沙盒 PR #10。writer pane 在 task 後已關閉，再手動關閉 Lead pane（workspace 隨之消失）後執行 `card review`：沒有被拒絕，reviewer 在新的本機 workspace 啟動 codex，先送探測回合核對 session，再送含檔案清單與 diff 的 review prompt，記下 `review_verdict` 並關閉 reviewer pane。判定是 inconclusive：reviewer（gpt-6-luna low）以「工作目錄看不到 diff」把條件 1 標 unknown，但 prompt 已含完整 diff，屬 reviewer 判斷，不是本流程的問題。收尾時 `card cleanup` 因 workspace 已不存在而失敗，見 ISSUE-237。**未驗證：**遠端 Lead 卡的 `card review`、reviewer 與 writer 同 session 的拒絕路徑（只有單元測試）。2026-12-03 本機：typecheck、lint、`npm test` 2444 項 2443 pass／1 skip。
 **自動化驗證（2026-12-02，前次實作版本）：**`npm run build` 通過；`npm run lint` 通過（302 TypeScript files）；相關測試通過 152/152。全套 `npm test` 失敗：2409 tests、2369 pass、40 fail、0 cancelled；多個 run.sh/Core 子程序矩陣及 runtime integration tests 在本執行環境失敗，另見 Grok terminal flake、card-review startup wait flake 與 `startTeamTask` 原始碼 regex 測試受實作變形影響（修正後相關接線測試通過）。**本次 review 修正（2026-12-02）：**autopick roleGate 將卡片 mode 傳入 preflight；Team task 引擎保留獨立 Lead after-turn callback，planning／synthesis 失敗時 fail task；Stage 1「當時不啟動」改標歷史，並統一 Phase 3 拒絕標籤與順序。本次 review 修正驗證（2026-12-02）：`npm run lint` 通過（302 TypeScript files）；安裝專案依賴後 `npm run build` 通過；`node --test dist/test/card-lead.test.js dist/test/autopick.test.js dist/test/team-orchestration.test.js` 通過 63/63；`git diff --check` 通過。**待驗收：**實際遠端沙盒 readonly 卡完成 planning/synthesis 與回報、斷線不 fallback、清理乾淨；bridge 未重啟／部署，無法補送既有訊息。可重跑情境：在有 `hookSocket` 且 `cardReview.lead: true` 的 sandbox machine 建 `mode: readonly` 卡，填 `lead: <machine>:<agent>`，啟動 autopick，確認遠端 lead 的 plan/reply 與 cleanup；另於啟動前斷開該 machine，確認卡被拒且沒有本機 workspace／agent。
 
 ## ISSUE-224：遠端 codex 的 review／fix 回覆，自由文字含雙引號時 JSON 解析失敗
