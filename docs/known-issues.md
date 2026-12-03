@@ -1,5 +1,39 @@
 # Known Issues
 
+## ISSUE-234：遠端 machine 上 codex 啟動後 3 秒退出（app-server daemon 的 socket 連結殘留），遠端角色「準備失敗」
+
+2026-12-03。狀態：**已修正（防護），待驗收；根因待調查**（現象已重現；手動刪除壞連結後能啟動；啟動腳本防護已於 2026-12-03 加入並在 pod 重建後驗證；**為什麼先前能啟動、之後才失敗的根因尚未確認**）。
+
+**使用者可見症狀：**遠端 machine `codex-pod` 上，bridge 啟動 codex 角色（這次是遠端 Lead，卡 `REQ-20261203-remote-lead-readonly`）時，卡片 01:28:27 UTC 失敗：「lead：遠端角色失敗：準備失敗」，bridge 日誌 `remote role codex-pod: 準備失敗: Error: started Agent not visible in codex-pod:wR:p1; inspect the pane before retrying`。
+
+**預期行為：**codex 能正常啟動；若 codex 啟動後立刻退出，錯誤訊息應帶出 codex 自己的錯誤，而不是只說「Agent not visible」。
+
+**重現（2026-12-03，`codex-pod`，agent 為非 root 使用者 uid 10001，codex 0.172.0）：**在遠端用 herdr 建立 workspace，`herdr agent start <name> --kind codex --pane <id> -- --dangerously-bypass-approvals-and-sandbox`，回 `timed out waiting for agent startup`；讀 pane 畫面為：`Error: app server did not become ready on /root/.codex/app-server-control/app-server-control.sock`，並附 daemon stderr 為 `Error: File exists (os error 17): failed to connect to …app-server-control.sock: No such file or directory`，建議以 `--no-daemon` 繞過。遠端 herdr 日誌時序：01:27:51 `agent changed … agent=Codex`，01:27:54 `agent=None`。
+
+**已確認事實：**(1) `/root/.codex/app-server-control/app-server-control.sock` 是符號連結，指向 `/tmp/codex-daemon-0/<hash>`，建立時間 2026-11-27 15:52（agent 還是 root 的時期；路徑中的 `0` 為 uid）；`/tmp/codex-daemon-0` 不存在，連結是壞的。(2) 目前 agent 為 uid 10001，codex 使用 `/tmp/codex-daemon-10001`。(3) 只刪掉這個壞連結後，同樣的啟動指令立即成功，新連結指向 `/tmp/codex-daemon-10001/…`；之後遠端 Lead 卡 `REQ-20261203-remote-lead-readonly2` 完成。
+
+**未確認（不要當成根因）：**是否與 2026-12-02 把 agent 改為非 root 有關。支持有關：連結目標中的 uid 是 root 時代的，現在的 uid 不同。不支持「壞連結本身就會失敗」：非 root 轉換之後，codex-pod 上的 implement、verify、npm 沙盒卡與 `REQ-20261202-remote-lead-b` 的 5 輪都成功啟動 codex（至少到 2026-12-02 10:13 UTC），期間這個壞連結一直存在（日期未變）。可能是 daemon 在某個時間點結束後，下次啟動才遇到殘留連結，但**沒有證據**；daemon 的錯誤日誌已被重現覆寫，沒有保留先前內容。
+
+**暫時處置（2026-12-03）：**手動刪除上述壞連結（只刪符號連結，沒有動 daemon 狀態或其他檔案）。
+
+**修正（2026-12-03，`codex.yaml` 啟動腳本）：**在啟動 herdr server 之前，只刪除 `/root/.codex/app-server-control/*.sock` 與 `/root/.codex/app-server-daemon/*.sock` 中「符號連結且目標不存在」者，並把刪除的路徑印到容器日誌。理由：`/tmp` 在 pod 重建時清空，持久化磁碟上的連結因此變壞。**驗證（2026-12-03，`codex-pod` 重建後，本機 macOS bridge main `83caa20`）：**(1) 重建時容器日誌印出兩行 `removing dangling symlink`（`app-server-control.sock`、`daemon-updater.sock`），**證實 pod 重建後這兩個連結確實會變壞**；(2) 用 herdr 直接啟動 codex，狀態 `idle`、畫面正常；(3) 遠端 Lead 沙盒卡 `REQ-20261203-remote-lead-readonly3` 在重建後的 pod 完成（約 82 秒，`lead：codex；machine=codex-pod`）。**限制：**只驗證了「防護生效、之後能啟動」，**沒有驗證「沒有防護時重建後一定失敗」**（無法在不損壞環境下重現）；樣本只有 1 次 pod 重建。
+
+**未驗證項目與下一步：**(1) 防護只驗過 1 次 pod 重建；下次 pod 重建後再確認日誌與啟動（尚待累積樣本）。(2) 查出 daemon 先前為何結束（下次重現時先保存 `daemon.stderr.log` 與遠端 herdr 日誌，再處理）。(3) bridge 端：遠端 agent 啟動後立刻退出時，把 pane 畫面最後幾行放進錯誤訊息，避免只看到「Agent not visible」。(4) `agy-pod` 不用 codex，沒有這個現象，但沒有檢查過它的 agy 是否有類似的持久化連結。
+
+## ISSUE-233：遠端 review／verify 的 checkout 沒有安裝相依套件，build 與測試無法在遠端驗證
+
+2026-12-02。狀態：**待調查**（現象已重現 2 次，原因與修正方向尚未確認）。
+
+**使用者可見症狀：**需要 `npm ci` 才能 build 與測試的 repo，其遠端 review／verify 只能做讀碼與 `lint`。實機（2026-12-02，卡 `REQ-20261127-remote-lead` 與重跑卡 `REQ-20261202-remote-lead-b`，遠端 machine `codex-pod`）：(1) 遠端 verify 在 review checkout 執行 `npm test` 得到 exit 127（找不到指令，`~/.npm/_logs` 顯示 cwd 為 `herdr-card-review/…` checkout，且該目錄沒有 `node_modules`）；(2) 遠端 reviewer 回報「`npm run build` could not run because `tsc` is unavailable, so tests were not run in this checkout」，結論只靠原始碼檢查與 `npm run lint`。重跑卡跑了 5 輪 review／verify，build 與測試從未在遠端執行。
+
+**預期行為：**遠端 verify 要能真正跑 build 與測試，或 bridge 明確標示「遠端沒有執行 build／測試」，不能讓 verify 看起來通過卻沒有驗證到。
+
+**已確認事實：**(1) 遠端 checkout 由 bridge 建立快照，目前沒有任何步驟在其中安裝相依套件；(2) 同一時間遠端 machine 的出站受網域白名單限制，`registry.npmjs.org` 原先不在白名單內，2026-12-02 已放行並實測 `npm view` 可用（Squid 之後 23 筆連線成功、0 筆被拒）。**放行 registry 只讓手動 npm 可用，不會讓 bridge 的 review／verify 自動安裝套件**，所以這個缺口與網路放行是兩件事。
+
+**未確認：**是否應由 bridge 在遠端 checkout 執行 `npm ci`（以及 lockfile 是否可信、`--ignore-scripts`、安裝時間、重複執行時的快取與磁碟空間），或由卡片／toolchain 設定指定遠端 setup 指令，或只在文件中要求這類卡的 verify 派本機；尚未選擇。
+
+**未驗證項目與下一步：**尚無修正。下一步：決定方向後，用沙盒卡（遠端 verify 需要依賴的 L0 repo）驗收「遠端 `npm ci` 後 build 與測試實際執行」，並確認 verify artifact 記得到命令與退出碼。
+
 ## ISSUE-232：`pi` 支援 `level`（`--thinking`）與預設 `modelFlag`（`--model`）
 
 2026-11-30。狀態：**已驗收（範圍有限，見下方實機驗收）**（`wubuntu:pi:gpt-6-sol:low` 使用 `pi-acc-codex-ee1` 已實機完成 L0 沙盒卡 `impl-1`／`review-1`／`verify-1` 至 `committed`；`pi-inkling-local`、`off`、本機 `pi` Lead／`agent start` 與 L1／L2 PR 角色尚未實機驗收）。需求卡：`REQ-20261130-pi-level-support`。
@@ -123,7 +157,7 @@
 
 ## ISSUE-225：卡片不能指定 Lead 跑在遠端 machine（readonly 第 2 階段已實作待驗收）
 
-更新日期：2026-12-02。狀態：**第 2 階段已實作、待遠端沙盒驗收；第 1 階段亦待實機驗收；第 3、4 階段尚未開始。**設計 A 到 E 已確認。使用者要求卡片 `lead` 可以寫成 `agy-machine:agy:neon:medium`（遠端 machine 的 agy，model neon、effort medium）。需求卡 `REQ-20261127-remote-lead`（plugin 狀態目錄，不在 repo）。
+更新日期：2026-12-03。狀態：**第 2 階段已部署，實機通過 1 個樣本（部分驗收）：readonly 卡、遠端 codex Lead、不指定 model／effort；「斷線不 fallback 本機」與 agy 當遠端 Lead 尚未實機驗收；第 1 階段亦待實機驗收；第 3、4 階段尚未開始。**先前：已實作、待遠端沙盒驗收（2026-12-02）。設計 A 到 E 已確認。使用者要求卡片 `lead` 可以寫成 `agy-machine:agy:neon:medium`（遠端 machine 的 agy，model neon、effort medium）。需求卡 `REQ-20261127-remote-lead`（plugin 狀態目錄，不在 repo）。
 
 **設計初稿時的現況（2026-11-27，非目前狀態）：**`lead` 欄位只接受種類（`claude`／`codex`／`agy`／`pi`），Lead 一律在本機啟動；`roles` 沒有 lead。第 1 階段加入解析與拒絕檢查，第 2 階段實作狀態見下文。**設計文件：**[docs/remote-lead.md](remote-lead.md)（仍待實機驗收）。
 
@@ -157,6 +191,10 @@
 2026-11-26。狀態：**已驗收（範圍有限，見最後一則）**（第一版實機失敗；第二版 #401 已部署，2026-11-26 實機通過卡片角色指定那一段，1 個樣本）。來源：2026-11-26 驗 ISSUE-143 的失敗路徑時，把 agy-machine 在 bridge 端斷線後跑 `card review`，回 `遠端 review 失敗：machine 未開放卡片 review`。
 
 **症狀：**machine 只是斷線（連線後就可用），訊息卻像是設定沒開放，容易誤以為是 config 問題；也沒有說「不會 fallback 到本機」。
+**第 2 階段第一次實機（2026-12-03，本機 macOS、bridge main `83caa20`、遠端 machine `codex-pod`）：部分通過。**前置：2026-12-03 01:2x UTC 以 `scripts/run.sh -r` 重啟 bridge（重啟前 `active-streams` 為空），並在設定把 `codex-pod` 的 `cardReview.lead` 設為 `true` 後再重啟一次（設定備份在同目錄 `config.json.bak-pre-lead`）。(1) 第一次 `REQ-20261203-remote-lead-readonly`（`mode: readonly`、`lead: codex-pod:codex`）01:27:21 撿起、01:28:27 失敗：「lead：遠端角色失敗：準備失敗」，bridge 日誌為 `started Agent not visible in codex-pod:wR:p1`。這不是遠端 Lead 的邏輯錯誤：遠端 herdr 日誌顯示 codex 在 01:27:51 啟動、3 秒後退出（根因見 ISSUE-234）。(2) 清除 codex-pod 上殘留的壞連結後，用複製卡 `REQ-20261203-remote-lead-readonly2` 重跑：01:32:24 撿起，01:33:02 `role_assigned` 為「lead：codex；machine=codex-pod；profile=helper」，01:33:55 task 完成（約 53 秒）。task 完成後 codex-pod 沒有留下該卡的 Lead workspace（只剩原有的三個），沙盒 repo 工作樹乾淨且沒有新分支。**未驗證：**Lead 回報全文是否含 README 第一行原文（只看到流程紀錄「完成」，沒讀到回報全文）；斷線時不 fallback 本機（只有自動化測試，沒有實機斷線）；agy 當遠端 Lead；model／effort（第 4 階段，現被拒絕）；非 readonly 卡（第 3 階段）。**樣本數：**成功 1 個、因 codex 啟動問題失敗 1 個；Lead 使用 `agentProfiles` 中第一個 `kind: codex` 的 profile（`helper`，無 model），不是卡片指定的。
+
+**重跑卡結果（2026-12-02，卡 `REQ-20261202-remote-lead-b`，複製自原卡）：失敗，狀態維持未驗收。**原卡 `REQ-20261127-remote-lead` 在 06:04 至 07:19 UTC 的那次也失敗（遠端 verify `npm test` exit 127、`review-stage2` 等待逾時 60 分鐘）。重跑卡 09:23 UTC 由本機 `agy` 當 Lead 開始，implement／fix／verify／review 全派 `codex-pod`，跑了 5 輪（`p2` 到 `p2-r5`）、卡片分支留下 4 個 implement commit（`d2d5688`、`e7d7385`、`78003c0`、`35e2f4b`），12:16 UTC 因 `review-remote-lead-p2-r5` 等待逾時失敗；該 review 實際已在約 1 分鐘內完成並回報 `changes_requested`（唯一 finding f5：本文件 ISSUE-225 對非 readonly 卡仍寫舊標籤「遠端 Lead 尚未實作」，應改為「遠端 Lead 目前僅支援 mode: readonly」），但結果沒被 bridge 記錄（見 ISSUE-212 的重新開啟）。**遠端 review 期間 build 與測試從未在遠端執行**（見 ISSUE-233），所以不能視為第 2 階段已驗收。**後續（2026-12-03）：**本機接手該分支，`npm ci` 後 typecheck、lint、`npm test` 通過（2411 項：2410 pass、0 fail、1 skipped，本機 macOS），f5 已在 `0abce32` 修正；分支已由 PR #419 合併進 main（`83caa20`，CI 兩個 job 通過）。**2026-12-03 已部署（bridge 重啟載入 `83caa20`）並實機驗收 1 個樣本，見上一段「第 2 階段第一次實機」。**
+
 
 **預期行為：**斷線與「沒開放」分開說：斷線時訊息說明 machine 已斷線、不會 fallback 到本機、連線後再重試。
 
@@ -366,7 +404,7 @@
 
 ## ISSUE-212：遠端 codex 的 verify 報告，`codingResult` 沒有被記錄，verify 一直是「未通過」
 
-更新日期：2026-11-26。狀態：**已驗收（範圍有限，見最後一則）**（#381 已部署；2026-11-26 沙盒實機重跑通過，只驗了 1 個樣本）。先前：已修正、待驗收。2026-11-26 稍早曾重新開啟（#370 已部署後實機再次發生）。先前：已修正、待驗收。更新日期原為 2026-11-24。（本輪完成可重跑的 S1 情境重建與自動化回歸；歷史原件仍缺，遠端部署／實機驗收未完成）。
+更新日期：2026-12-02。狀態：**重新開啟／待調查**（2026-12-02 遠端 codex 的 **review** 結果再次沒有被 bridge 記錄；是否與下方 verify 的根因相同尚未確認）。先前：**已驗收（範圍有限，見最後一則）**（#381 已部署；2026-11-26 沙盒實機重跑通過，只驗了 1 個樣本）。先前：已修正、待驗收。2026-11-26 稍早曾重新開啟（#370 已部署後實機再次發生）。先前：已修正、待驗收。更新日期原為 2026-11-24。（本輪完成可重跑的 S1 情境重建與自動化回歸；歷史原件仍缺，遠端部署／實機驗收未完成）。
 
 - **部署（2026-11-25 09:18 台北時間）：**本機 main 已同步 GitHub main 的 PR #370（`e45f801`），`npm run build` 通過後重啟 bridge。新程序確認 Discord Gateway 已連線、Herdr watcher 已啟動，遠端 verify 所用機器已連線。長命令與退出碼的端到端驗收仍待執行。
 
@@ -398,6 +436,7 @@
 - **預期行為：**遠端機器開放的 kind，不需要本機也配置它；本機沒有 pi（使用者刻意把本機的 pi profile 註解掉），遠端有，卡片應能指定遠端的 pi。
 - **根因（2026-11-24 讀碼確認）：**`preflightRoles`（`src/card-role-assignment.ts`）對**每個角色（包含遠端）**都要求本機 `agentProfiles` 裡有該 kind、而且非 claude／codex 的 kind 要帶 `implementation` 或 `review` 能力的 profile；`remoteRoleCandidates`、`remoteReviewerCandidates` 與 `remoteRoleTargets` 也都以本機 profile 為單位（目標名稱 `remote:<machine>:<role>:<profile id>` 的最後一段就是 profile id，凍結進目標的 profile 是遠端啟動的配方）。使用者的 `config.json` 把 pi profile 註解掉了（2026-11-19 的 pi 寫入驗收是**暫時**打開它並在驗完還原，見本檔先前記載），所以沒有任何符合的 profile。
 - **使用者決定（2026-11-24）：**選「修驗證規則」，而不是在本機打開 pi profile 或改用別的 agent。
+- **重新開啟（2026-12-02，卡 `REQ-20261202-remote-lead-b`，遠端 machine `codex-pod`，role `review-remote-lead-p2-r5`）：**task 在 12:16 UTC 以「Assignment review-remote-lead-p2-r5 等待逾時（已等待 60 分 3 秒，上限 60 分鐘）」失敗。事後讀該遠端 pane，review 約 1 分鐘內已完成，結論 `changes_requested`、只有一個文件類 finding（f5），**結尾 `codingResult` JSON 有印在畫面上，但被終端折成多行縮排文字**，bridge 沒有收到這個結果。**這一輪的 review 結果內容未含直引號**（摘要使用「」引號），所以與 2026-11-26 的「verify 命令含未跳脫引號」不是同一個觸發條件；上方「修正」只涵蓋 verify 的 `commands`，`card-review`／`card-fix` 的 JSON 折行未處理，本次樣本落在這個範圍。**根因尚未確認**：沒有保存 bridge 當時收到的原始畫面，也沒有檢查 bridge 日誌中該指派的解析結果，不能排除是 marker 沒被收到、或 Lead 端的其他逾時機制。下一步：重現時保存該 pane 的完整原始畫面與 bridge 對該指派的日誌，區分「折行無法接回」與「結果根本沒送達」；review 結果解析與 verify 一樣補回歸測試。**這次沒有修正，也沒有部署。**
 - **修正（2026-11-24，原始碼）：**`machines[].cardReview.kinds` 開放的 kind，**本機完全沒有任何同 kind 的 profile** 時，為該遠端機器補一個**只用在遠端的隱含 profile**（id 等於 kind、`args: []`、沒有 model、能力為 analysis／implementation／review，不受本機 Team 的 profile 選取影響）。四個地方一致使用（`preflightRoles` 的遠端分支、`remoteRoleCandidates`、`remoteReviewerCandidates`、`remoteRoleTargets` 的凍結 profile）。**不變的部分：**本機有同 kind 的 profile 時完全不補（它的能力設定仍是閘門，使用者可以靠它關掉某個 kind）；隱含 profile 只用在遠端，`local:pi` 仍被拒絕、本機 `--coding` 自動啟用與 `profile:` 目標看不到它；指定 model 仍須有本機 profile 的允許清單（隱含 profile 沒有 model）；機器自己的閘門（`kinds`、`write`、`toolchain`、斷線排除）原樣保留。凍結快照重新驗證通過（凍結的候選當成本機 profile 重驗，行為一致）。
 - **測試（2026-11-24，本機 macOS，worktree）：**新增 `test/card-role-remote-implicit.test.ts` 9 項（本機沒有 pi 時遠端 pi 的 implement 與 reviewer 被接受且快照可重驗；機器的 kinds／write／toolchain 閘門仍生效；`local:pi` 仍被拒絕；指定 model 被拒絕；本機有同 kind 但只有 analysis 能力的 profile 時仍被拒絕、有 implementation 能力的 profile 時用它而不補隱含的；Team 選取清單不會遮蔽隱含 profile；Lead 候選與目標含隱含 profile 並遵守機器閘門；有本機 profile 時只有一個候選；斷線的機器不提供也不接受）。**修正前** 4 項失敗（5 項保護測試本來就該過）；暫時讓隱含 profile 永遠不產生：4 項失敗；暫時讓它即使本機已有同 kind 也補：2 項失敗；皆已還原。完整 `npm test` 2314 項、通過 2313、失敗 0、略過 1；typecheck、lint 通過。既有的角色與遠端測試沒有任何一項需要修改。
 - **副作用（沒有避開，使用者需要知道）：**隱含 profile 也進入 **Lead 的遠端候選**，所以本機沒有、遠端開放的 kind（目前是 遠端 machine 的 pi）會出現在**所有** coding 任務 Lead 可選的候選裡，不只是有 `roles` 的卡。寫入角色（implement／fixer）仍需要 `write: true`（預設關閉）；但唯讀角色（diagnose／review／verify）會多一個 pi 選項，而 **pi 當唯讀角色沒有實機驗過**（只驗過 implement 與 fixer，2026-11-19）。如果要避免，需要另外做「只對卡片 `roles` 明列的遠端 kind 才補隱含 profile」，這次沒有做。
