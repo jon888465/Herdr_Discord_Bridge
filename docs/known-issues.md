@@ -2,7 +2,7 @@
 
 ## ISSUE-235：遠端角色斷線後留下的現場（workspace、暫存目錄、trust 設定）不會在重新連線後自動清理，`card cleanup` 也清不到
 
-2026-12-03。狀態：**待調查**（現象在 1 個樣本重現；是否有自動重試機制、為什麼沒有觸發，尚未確認）。
+2026-12-03。狀態：**待調查（根因已由讀碼確認，尚未修正）**（現象在 1 個樣本重現；根因與日誌一致，但沒有用額外的探針重現驗證）。
 
 **使用者可見症狀：**遠端 Lead 執行中手動斷線（見 ISSUE-225 的斷線驗收，卡 `REQ-20261203-remote-lead-disconnect`），卡片依預期 fail-closed 失敗，但遠端 `codex-pod` 上留下：Lead 的 Herdr workspace（`wS`，標籤 `task-605651898a-df5b33a2`，最後狀態 `done`）、`/root/herdr-card-review/…__605651898a` 暫存目錄，以及 `/root/.codex/config.toml` 中該目錄的 `[projects."…"]` trust 區塊。bridge 日誌只有一行 `remote role codex-pod: cleanup_pending workspace,trust,directory label task-605651898a-df5b33a2 dir`。重新連線（日誌 `machine codex-pod: connected`）約 1 分鐘內遠端現場沒有被清掉；在 bridge 主控台執行 `card cleanup REQ-20261203-remote-lead-disconnect` 回「❌ 卡片 … 沒有作用中的 worktree」（該指令只處理本機 worktree 卡）。
 
@@ -10,11 +10,13 @@
 
 **已確認事實：**(1) 日誌顯示三項（workspace、trust、directory）都處於 `cleanup_pending`；(2) 重連後約 1 分鐘內無自動清理；(3) `card cleanup` 對這張非 worktree 卡無作用；(4) 手動清理後（見下）遠端回到原狀。
 
-**未確認：**bridge 是否有設計中的「重連後重試 cleanup_pending」（讀碼沒查）；等待時間是否只是不夠久（只觀察約 1 分鐘）；同樣現象是否也發生在 `blocked`／逾時（設計上保留現場）以外的路徑。
+**根因（2026-12-03 讀碼，與觀察到的日誌一致；沒有另外重現驗證）：**(1) 遠端 Lead 的清理只在失敗當下**執行一次**（`src/remote-snapshot.ts` 的 `cleanup` 以 `cleaned ??=` 記住第一次結果）。這次失敗原因字串是 `failed：herdr agent.prompt socket closed before response`，`mappedReason`（`src/autopick.ts`）沒有命中 blocked／逾時／取消，所以歸為 `failed`，走「真的去關 workspace、改 trust、刪目錄」的路徑；但此時 machine 已被手動斷線，三項都失敗，列入 pending（日誌 `…cleanup_pending workspace,trust,directory label task-… dir（failed）`，與日誌的 `（failed）` 吻合）。(2) **沒有任何重連後重試的機制**：`grep` 只找到傳輸層重連，沒有重試清理的程式。(3) **清理結果被丟棄**：`src/autopick-wiring.ts` 的 `close` 呼叫 `await remote.cleanup(reason ?? "completed")` 但不使用回傳的「（cleanup_pending：…）」字串，也沒有寫成卡片的 `cleanup_pending` 事件（該事件目前只用於本機 worktree 的 `card cleanup`，見 `src/card-cleanup.ts`），所以流程紀錄與通知都看不到，只有 bridge 主控台一行。(4) `card cleanup` 只處理本機 worktree 卡，對遠端現場無作用。設計註解（`src/card-role-session.ts`）把 blocked／逾時／不確定的現場定位為「保留給人處理」，但**目前沒有給人用的入口或提示**。
+
+**未確認：**同樣的丟棄問題是否也存在於 Worker 角色的遠端清理（`src/card-fix-remote.ts` 有 `closeNote` 路徑，看起來有帶出提示，沒有逐一驗證）；斷線沒有發生、但 workspace 關閉本身失敗時是否同樣沒有重試。
 
 **暫時處置（2026-12-03，手動）：**經 ssh 直連 `codex-pod`，先核對標籤與路徑對應該張卡，再 `herdr workspace close wS`、刪除該暫存目錄、從 `/root/.codex/config.toml` 移除該 trust 區塊（備份 `config.toml.bak-pre-leftover` 留在 pod 上）；之後遠端 workspace 只剩原有三個。**沒有修正程式。**
 
-**未驗證項目與下一步：**(1) 讀碼確認 `cleanup_pending` 的重試時機；(2) 若沒有，加上重連後重試或把待清理項目列在看板／`card show`，並以斷線沙盒卡驗收；(3) `card cleanup` 對遠端現場的行為（拒絕時帶出「遠端現場要另外處理」的提示）。
+**修正方向（尚未決定、尚未實作）：**(a) 把 Lead 清理回傳的 pending 字串寫成卡片流程紀錄的 `cleanup_pending` 事件並進通知，至少讓人看得到；(b) machine 在清理當下已斷線時，不要當成一般失敗，而是把待清理項目持久化，重新連線後重試；(c) `card cleanup` 對遠端現場回「遠端現場要另外處理」的提示，或提供遠端清理入口。**未驗證項目與下一步：**選定方向後，用斷線沙盒卡（`REQ-20261203-remote-lead-disconnect` 的情境）驗收「斷線後重連，遠端現場被清掉或被明確列出」，並補自動化測試涵蓋「清理時 machine 已斷線」。
 
 ## ISSUE-234：遠端 machine 上 codex 啟動後 3 秒退出（app-server daemon 的 socket 連結殘留），遠端角色「準備失敗」
 
