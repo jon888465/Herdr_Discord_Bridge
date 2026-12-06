@@ -1,4 +1,6 @@
 import { hasAgentSession, sameAgentSession } from "./response-stream.js";
+import { isCodexAgent } from "./codex-session.js";
+import { machineOfActor } from "./card-role-assignment.js";
 import type { AgentProfile } from "./agent-pool.js";
 import {
   assertFreshProfile,
@@ -54,7 +56,11 @@ export interface FixFlowDeps {
     agent: AgentRecord,
     prompt: string,
     timeoutMs: number,
-  ): Promise<{ state: "done" | "blocked"; text: string }>;
+  ): Promise<{
+    state: "done" | "blocked";
+    text: string;
+    session?: { kind: string; value: string };
+  }>;
   /** HEAD 與工作樹是否乾淨。 */
   state(cwd: string): Promise<{ head: string; dirty: boolean }>;
   /** 兩個 commit 之間改動的路徑（含改名的新舊路徑）。 */
@@ -70,12 +76,14 @@ export interface FixFlowInput {
   /** 最新一輪整體 review 的輪次。 */
   round: number;
   findings: OpenFinding[];
-  /** 最後一個作者的 pane：新 pane 從它分割出來，種類預設沿用它。 */
+  /** 新 workspace 的 pane：新 pane 從它分割出來；`agent` 是已記錄的 Lead 種類，預設沿用它。 */
   author: {
     agent?: string;
     paneId: string;
     workspaceId: string;
     session?: AgentRecord["agent_session"];
+    /** implement 的 writer 與先前 fixer 的 session；遠端 fixer 必須與它們都不同。 */
+    sessions?: Array<AgentRecord["agent_session"]>;
   };
   worktreePath: string;
   /** 使用者用 `--agent` 指定的種類。 */
@@ -99,6 +107,13 @@ export type FixOutcome =
       skipped: Array<{ id: string; reason: string }>;
     };
 
+/** 這一圈 fixer 的身分；session 不明就不帶（下一輪 review 會 fail closed）。 */
+export interface FixerIdentity {
+  kind: string;
+  machine: string;
+  session?: { kind: string; value: string };
+}
+
 export type FixFlowResult =
   | {
       ok: false;
@@ -110,6 +125,10 @@ export type FixFlowResult =
   | {
       ok: true;
       fixerKind: string;
+      /** 修正成功（`outcome.kind === "fixed"`）時才有。 */
+      fixer?: FixerIdentity;
+      /** 呼叫端要讓人看到的警告（例如 fixer 身分記錄失敗）。 */
+      warning?: string;
       outcome: FixOutcome;
       closed: boolean;
       closeNote?: string;
@@ -238,6 +257,7 @@ export async function runCardFix(
   return {
     ok: true,
     fixerKind: kind,
+    ...(outcome.fixer && outcome.outcome.kind === "fixed" ? { fixer: outcome.fixer } : {}),
     outcome: outcome.outcome,
     closed: closed.closed,
     ...(closeNote ? { closeNote } : {}),
@@ -248,7 +268,7 @@ export async function runCardFix(
 
 type Outcome =
   | { kind: "start-failed"; error: string }
-  | { kind: "done"; outcome: FixOutcome };
+  | { kind: "done"; outcome: FixOutcome; fixer?: FixerIdentity };
 
 const failed = (
   reason: string,
@@ -311,8 +331,11 @@ async function fixInPane(
     if (!live) throw new Error("卡片角色就緒後 pane 已不存在");
     ready.agent = live;
     if (
-      hasAgentSession(input.author.session) &&
-      sameAgentSession(input.author.session, live.agent_session)
+      (input.author.sessions ?? [input.author.session]).some(
+        (session) =>
+          hasAgentSession(session) &&
+          sameAgentSession(session, live.agent_session),
+      )
     )
       throw new Error("卡片角色不可使用作者同一 session");
     assertReadyIdentity(
@@ -353,6 +376,7 @@ async function fixInPane(
   };
 
   let text: string;
+  let observed: { kind: string; value: string } | undefined;
   try {
     const turn = await deps.runTurn(
       agent,
@@ -362,6 +386,7 @@ async function fixInPane(
     if (turn.state === "blocked")
       return failed("作者卡住了（blocked，可能在等人確認）");
     text = turn.text;
+    observed = turn.session;
   } catch (error) {
     return failed(`作者沒有回覆：${message(error)}`);
   }
@@ -411,8 +436,22 @@ async function fixInPane(
       parsed.skipped,
     );
   }
+  // codex 只信 nonce 觀察到的 session；其他種類用 Herdr 的 agent_session。
+  let session = isCodexAgent(agent) ? observed : agent.agent_session;
+  if (!hasAgentSession(session) && !isCodexAgent(agent)) {
+    const settled = await deps.panePort
+      .listAgentsWithWorkspaceNames()
+      .then((list) => list.find((a) => a.pane_id === agent.pane_id && a.terminal_id === agent.terminal_id))
+      .catch(() => undefined);
+    session = settled?.agent_session;
+  }
   return {
     kind: "done",
+    fixer: {
+      kind: run.kind,
+      machine: machineOfActor(agent),
+      ...(hasAgentSession(session) ? { session: { ...(session as { kind: string; value: string }) } } : {}),
+    },
     outcome: {
       kind: "fixed",
       fixed: parsed.fixed,
