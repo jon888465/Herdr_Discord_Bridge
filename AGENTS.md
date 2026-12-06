@@ -63,13 +63,14 @@
   - Discord 的 thread、channel、使用者 id。
   - token、金鑰與任何祕密。
 - **改用中性寫法：**環境寫「本機 macOS」「遠端 machine」，或沿用 repo 既有的 machine id（例如 `codex-pod`、`agy-pod`）；路徑寫 `~/…`、`<repo>/…` 或相對路徑。
-- **審核方式：**先用指令掃描新增行，再人工讀過一次。掃描範例：
+- **不算識別資訊：**repo 已公開的名稱（GitHub 帳號與 repo 名稱，例如沙盒 repo `hdb-write-sandbox`；config 裡的 machine id）、文件用的範例 IP（`192.0.2.x` 等 RFC 5737 位址）、測試裡明顯是假的路徑（例如 `/home/user`）。這些不需要改寫。
+- **審核方式：**只掃描**本次新增的行**，再人工讀過一次。不要掃整個檔案：`SPEC.md`、`docs/known-issues.md` 與測試本來就有範例 IP 和路徑，掃整檔一定會命中，與本次改動無關。掃描範例（已 commit 的分支換成 `git diff <base>..HEAD`；未追蹤的新檔另外用 `git diff --no-index /dev/null <檔案>` 加進來，不要用 `git add -N`，它會改動暫存區）：
 
   ```sh
   git diff --cached | grep '^+' | grep -nE '([0-9]{1,3}\.){3}[0-9]{1,3}|/Users/|/home/|@[A-Za-z0-9.-]+\.[a-z]{2,}'
   ```
 
-  掃描只能抓固定格式，主機名、帳號、部署名稱要靠人工判斷。
+  命中不等於違規，要逐筆判斷；掃描也只能抓固定格式，主機名、帳號、部署名稱要靠人工判斷。所以**不要把這個掃描寫成 verify 的 `! grep` 必過檢查**，在報告裡列出命中與判斷結果即可。
 - **PR 的驗證段落**寫明已做去識別化審核。
 - **發現已推送的識別資訊：**立刻停下並回報使用者，不要自行 force push 或改寫歷史。祕密要先作廢重發，不能只靠清歷史。
 

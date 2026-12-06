@@ -1,6 +1,6 @@
 # Pod 隔離執行 agent：規劃
 
-2026-11-13。**規劃文件，尚未實作**（第 1 階段已由操作者在自己的叢集手動套用，規則不在本 repo，見下）。本文只寫一般性架構，不放任何位址、主機名、帳號或實際部署配置（公開 repo，PR 歷史無法刪除）。
+2026-11-13；2026-12-04 補「bridge 移出 macOS，由 agent 操作 bridge」的評估。**規劃文件，尚未實作**（第 1 階段已由操作者在自己的叢集手動套用，規則不在本 repo，見下）。本文只寫一般性架構，不放任何位址、主機名、帳號或實際部署配置（公開 repo，PR 歷史無法刪除）。
 
 目標：agent 跑在 Kubernetes pod，bridge 仍是唯一調度者；agent 即使被 prompt injection 或自己出錯，也碰不到內網、叢集控制面與長期憑證。
 
@@ -115,6 +115,75 @@ agent 自己的登入憑證（例如 agy 的 OAuth 憑證）存放在 pod 的持
 **驗證了本規劃的方向：**即使是這類產品，文件也承認沒有 token manager、沙箱內可讀憑證要等 broker、provisioner 的出站與 pod 安全設定沒有寫明；第 3 階段的短效、限 repo 的 GitHub App token 與第 1 階段的 NetworkPolicy 是目前沒看到同類做法的部分（僅依已讀文件，不代表它們沒做）。
 
 **要提防的：**local 模式（預設）等於沒有隔離；IM 通道使用者白名單留空的語意必須明確。本專案的 Discord 授權檢查（`src/discord.ts`）對 `allowedGuildIds`、`allowedChannelIds`、`allowedUserIds` 都是「留空＝不限制該維度」（fail-open），只有 bot 開關這類控制要求使用者 ID 在清單內；部署時三者都應填寫，是否改成留空即拒絕列為後續待決項目（尚未決定、未實作）。
+
+## 目標情境：bridge 移出 macOS，由 agent 操作 bridge（2026-12-04 評估，未實作）
+
+使用者想要的形態：bridge server 改跑在一台由 ChatGPT（Codex）agent 操作的專用機器（下稱「agent 主機」），由它連到 pod，不再需要 macOS 主機；使用者也透過這個 agent 監控進度、提建議、改卡片、派工，偶爾讓它直接開發。本節是安全評估與前置條件，**沒有任何實作**，也沒有實機驗證。
+
+這個形態會改變上面的威脅模型：原本把「bridge 主機本身被攻陷」列為不在範圍，現在 bridge 主機上直接跑著一個會讀外部內容（PR、review 留言、pod 回傳結果）的 agent，**bridge 主機被 prompt injection 操控變成主要風險**。
+
+### 目前 pod 的隔離程度
+
+依本文件與 `docs/remote-lead.md` 整理，叢集規則不在 repo，沒有逐項實測。
+
+| 項目 | 現況 |
+|---|---|
+| 網路 | 第 1 階段：擋私有網段、叢集 API、link-local；**公網出站全開**，沒有網域白名單（第 2 階段未做） |
+| 叢集憑證 | 不掛 service account token |
+| GitHub 憑證 | pod 上沒有；程式碼經 bundle 送入，PR 階段 reviewer 用匿名 https |
+| agent 登入憑證 | 長期 OAuth 憑證放在持久儲存，agent 讀得到，沒有解法（見「agent 登入憑證」） |
+| 執行身分 | 2026-12-06 實測 codex-pod：agent 以非 root 帳號執行（家目錄路徑仍是 `/root`，檔案屬於該帳號）；agy-pod 未查。沒有 gVisor 等額外沙箱 |
+| 生命週期 | 長駐、多任務共用；每個任務新 session、新目錄，但家目錄、agent 設定、shell 設定會留到下一個任務 |
+| codex 權限 | `helper`、`reviewer` profile 帶 `--dangerously-bypass-approvals-and-sandbox`（ISSUE-125），pod 是唯一的邊界 |
+| 唯讀角色 | 靠 `afterTurn` 指紋比對，是事後偵測，不是事前禁止寫入 |
+| 控制方向 | hub-and-spoke：只有 bridge 經 ssh 進 pod，pod 連不回 bridge，agent 之間互不可達 |
+
+### 各角色放在 pod 的評估
+
+| 角色 | 評估 | 原因 |
+|---|---|---|
+| review／verify／diagnose（唯讀） | 可接受 | 就是現有隔離的設計對象；最壞情況是外洩程式碼（公開 repo）與 agent 登入憑證 |
+| 遠端 Lead（ISSUE-225 第 1、2 階段） | 尚可 | Lead 在 pod 上唯讀，只回指派計畫 JSON，由 bridge 解析執行；被誘導最多排出壞計畫，後面仍有不同種類的 verify／review、PR、CI |
+| implement／fixer（寫入；第 3、4 階段未完成） | 需先補強 | 寫入結果以 patch 帶回 bridge 主機的 worktree，之後在 bridge 主機上跑 `npm test` 與本機 verify：產生程式的 pod 有隔離，**執行程式的 bridge 主機沒有** |
+| 有控制權的 Lead（監控、改卡、派工、開發） | 目前不可行 | 需要下 bridge 指令與改卡片，等於開一條 pod 往 bridge 的控制通道，打破 hub-and-spoke；加上公網全開與可寫的長駐家目錄，一次 prompt injection 就能持續操控整套流程 |
+
+### 隔離 pod 擋不住的路徑
+
+1. **L2 自動 merge：**非敏感路徑（例如一般 `src/`）的 PR 在 L2 會自動 merge。implement 寫入惡意程式並騙過 review、verify、CI，就會進主線，之後以 bridge 的身分執行。與 agent 跑在哪裡無關。
+2. **長駐 pod 被汙染：**前一個任務改了 agent 設定、skill 目錄或 shell 設定，會影響下一個任務（含 reviewer）。agent 帳號對自己的家目錄（含 agent 設定）可寫，又放在持久儲存，「skill 唯讀」目前擋不住；非 root 只擋得住改系統檔，擋不住改自己的設定。
+3. **公網出站：**agent 登入憑證與任務內容可以直接送往任意外部網站。
+4. **pod 產生的程式在 bridge 主機上執行：**見上表 implement／fixer。
+
+### bridge 主機由 agent 操作時的前置條件
+
+agent 與 bridge 若以同一個身分跑在同一台機器，agent 讀得到 `policy.yml`、`config.json`（Discord bot token、GitHub 憑證）、連 pod 的 ssh 設定與 state 目錄，可以自己把 repo 升成 L2、直接 merge、直接進 pod；等於沒有任何分權。所以：
+
+1. **bridge 與 agent 分開身分：**bridge 以獨立 OS 帳號或容器執行；policy、config、憑證、state 目錄由 bridge 帳號擁有，agent 帳號不可讀寫。policy 維持使用者手寫，agent 改不到。
+2. **agent 只經 Gateway 操作 bridge：**白名單工具對應既有 `card` 指令（查詢、建立 draft 卡、設 ready、觸發 `card review`），參數驗證；**不開放** pane 送字、shell、修改 policy、merge、重啟與部署。
+3. **寫入類動作要人確認：**Gateway 先回傳待確認動作，使用者在 Discord 確認後才執行；agent 被誘導也無法自行完成。
+4. **agent 自己開發：**在獨立 clone 與 worktree，用獨立的 GitHub 身分（只限本 repo 的 fine-grained token 或 GitHub App，不能 merge、不能繞過 ruleset），只能開 PR；commit 作者用 noreply 並做去識別化審核。
+5. **GitHub 端強制：**以 CODEOWNERS 加「需要 code owner review」讓敏感路徑非得使用者核准；評估是否把 `src/` 也納入，堵住上面的 L2 路徑。現在「敏感路徑要人 merge」只由 bridge 程式擋，持有 merge 權的 token 可以繞過。
+6. **pod 產生的程式不在 bridge 主機執行：**verify 與 `npm test` 移進 pod 或可丟棄的 runner。
+7. **Discord 授權填滿：**`allowedGuildIds`、`allowedChannelIds`、`allowedUserIds` 目前留空即不限制（見上節），三者都要填。
+8. **稽核與緊急停止：**每次 Gateway 呼叫寫入卡片流程紀錄並通知 Discord；設頻率上限；一個開關同時停掉 Gateway、agent 的 GitHub 憑證與 autopick。
+9. **資料外送：**agent 看得到的內容都會送到模型供應商，Gateway 回傳前遮蔽路徑、位址與 id，diff 只回摘要。若 agent 由供應商雲端（例如手機 App 的 connector）呼叫，Gateway 需要公開 HTTPS 入口：用 tunnel 加 OAuth，只允許使用者一個帳號，本機不開埠。
+
+### 建議順序
+
+1. GitHub 端 CODEOWNERS 與 code owner review（不論 bridge 放哪裡都值得做）。
+2. pod 補強：確認每個 pod 都以非 root 執行（codex-pod 已是）、agent 設定與 skill 唯讀掛載、寫入角色每任務重置家目錄或用一次性 pod、第 2 階段 egress proxy。
+3. verify 與 `npm test` 移出 bridge 主機。
+4. bridge 搬到 agent 主機，與 agent 分開身分；agent 先只經 Gateway 做唯讀監控。
+5. 開放建立 draft 卡、設 ready、派工，經 Discord 確認。
+6. 最後才開放 agent 自己開發。
+
+不建議：讓 pod 內的 agent 擔任有控制權的 Lead。pod 維持唯讀角色與只產生計畫的遠端 Lead；控制權留在 bridge 與 Gateway。
+
+### 未確認
+
+- agent 主機的實際形態：agent 在該機執行或由供應商雲端操作、能否限制在指定 OS 帳號，都未確認。
+- bridge 在非 macOS 主機上執行（Herdr、hook socket、`scripts/run.sh`）沒有驗證過。
+- Gateway、確認流程、bridge 與 agent 分帳號都沒有設計細節與實作。
 
 ## 未驗證項目
 
