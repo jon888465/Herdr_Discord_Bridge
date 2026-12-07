@@ -2,15 +2,36 @@
 
 ## ISSUE-239：fixer 推上新 commit 後，loop 立刻 review，因「讀取期間 PR 有新的 commit」停下
 
-2026-12-07。狀態：**待調查**（同一張卡連續 2 次，根因未確認）。
+2026-12-07。狀態：**已修正、待驗收**（同一張卡連續發生 2 次；實機行為尚未驗證）。
 
 **使用者可見症狀：**卡 `REQ-20261207-issue238-report-resend`（PR #442）的 loop 在 fixer 第 1 圈（06:29:22 UTC，head `f2c000c`）與第 2 圈（06:35:45 UTC，head `83bd20d`）推上新 commit 後，幾秒內就停下：`loop_stopped`「review 條件、版本條件未滿足」，原因「review 沒有進行：讀取期間 PR 有新的 commit，這次取得的內容對不上單一 head；請重新執行」。autopick 因此判失敗（`autopick_stopped`）。兩次都由人手動 `card loop <card> --merge` 重跑後正常進入下一輪 review。
 
 **預期行為：**fixer 推上的 commit 是 loop 自己造成的預期變化；review 應等 GitHub 的 PR 資料反映新 head 後再讀，或在對不上時自動重讀，而不是停下要人重跑。
 
-**推測（未確認）：**推送後 GitHub 的 PR head／diff 需要時間更新，review 讀 PR 時不同 API 回應的 head 不一致。
+**根因（2026-12-07 讀碼確認的部分）：**`card loop` 在 push 完成後直接開始 review，沒有把推送的 commit 交給 review，也沒有任何等待；`fetchReviewMaterial` 只讀一組（head → 檔案清單 → diff → head），兩次 head 不同就拒絕，沒有重讀。
 
-**下一步：**讀 loop 從 fix 到 review 的銜接與「對不上單一 head」的判斷，確認是否缺等待或重試；再發生時記錄推送與讀取的時間差。
+**未確認：**GitHub 的 PR 資料在推送後延遲更新（第一次讀到舊 head、第二次讀到新 head）。這符合症狀，但讀碼無法確認時序，當次也沒有記錄兩次讀到的 head 與時間差。
+
+**修正（2026-12-07，行為契約見 `SPEC.md`）：**
+- push 以驗證過的 commit SHA 為來源 ref，並回傳該 SHA。loop 經 `reviewStep`、`reviewPullRequest`、`reviewCardPullRequest`、`fetchMaterial` 把它交給 `fetchReviewMaterial` 當預期 head。每 3 秒查一次、最多等 60 秒，包含查詢時間。每次查詢使用單調時鐘算出的剩餘時間作為 timeout，取得的 head 不是預期值就不 review。
+- 推送後的 review 用同一組固定 base/head SHA 呼叫 Compare API 取檔案清單與 diff。手動 review 和沒有預期 head 的 loop review 沿用分頁 PR 檔案端點，避免 Compare JSON 附帶的 commit 資料增加取清單的負擔，並與固定 SHA 的 Compare diff 核對路徑。材料核對完成後再讀 PR 狀態，base 或 head 有變就整組重讀，最多 3 次。其他拒絕不重試。
+- 範圍：`src/card-review-fetch.ts`、`src/card-loop.ts`、`src/card-command.ts`、`src/card-review-wiring.ts`、`src/main.ts`、`src/card-pr-flow.ts`、`src/github.ts`。review 字數上限、輪數上限、CI 等待未改。
+
+**限制：**推送後的 review 以固定 SHA 取得清單與 diff，PR 在兩次請求之間更新已不會造成跨 head 的材料錯配。沒有預期 head 時，PR 檔案清單仍取自當下的 PR（不綁 SHA）：讀取期間版本有變就整組重讀；版本前後相同而路徑對不上才拒絕。清單只用來核對固定版本 diff 的完整性，材料一律來自固定的 base／head；理論上若 head 在兩次狀態查詢之間換成別的版本又換回來，且兩版路徑集合相同，核對用的清單會來自另一版，但 review 的 diff 仍是固定版本。兩條路徑都會拒絕不完整的清單。
+
+**測試（2026-12-07，本機 macOS）：**`npm run typecheck` 通過；`npm run lint` 通過（307 個 TypeScript 檔）；`npm test` 2538 項，2537 通過、0 失敗、1 略過。新測試放在 `test/card-review-fetch.test.ts`、`test/card-loop.test.ts`、`test/card-review-wiring.test.ts`、`test/card-review-command.test.ts`，用假的 exec 與假時鐘；原本「讀取期間改變一次就拒絕」的舊測試已移除，由重讀成功與持續改變兩個測試取代。上述數字是補接線測試之前的結果。
+
+**接線測試（2026-12-07 review 後補上，本機 macOS）：**原本寫在 `main.ts` 的 `fetchMaterial` 參數轉接移成 `src/card-review-fetch.ts` 的 `reviewMaterialFetcher(exec)`，`main.ts` 直接使用，行為不變。`test/card-review-fetch.test.ts` 用假的 exec 與假時鐘驗證傳入的預期 head 有生效；暫時讓轉接丟掉 options 時，該測試失敗（19 項中 1 項）。還原後 `npm run typecheck` 通過；`npm run lint` 通過（307 個 TypeScript 檔）；`npm test` 2539 項，2538 通過、0 失敗、1 略過。
+
+**本輪驗證（2026-12-07，本機 macOS）：**新增的手動清單來源回歸測試在修正前失敗，修正後通過。`npm run typecheck` 與 `npm run lint` 通過（lint 檢查 307 個 TypeScript 檔）。`npm test` 含 build 通過，共 2544 項，2543 通過、0 失敗、1 略過。涵蓋固定 SHA push refspec、loop 傳遞預期 head、固定 base/head 的 Compare 請求、base 改變後重讀、將慢查詢納入等待期限，以及手動分頁清單與固定 diff 的組合。
+
+**PR #444 第 3 輪 review 人工修正（2026-12-07）：**PR 階段 review 三輪共 9 筆（F1–F9）：第 1、2 輪由 fixer 修正（第 1 輪動到敏感路徑 `src/github.ts`，人工讀過後才推送）；第 3 輪達上限改人工修正。F8：手動 review 先確認讀取前後 PR 的 base／head 相同才判斷清單是否對得上，版本變了就整組重讀，不再把另一個 head 的清單誤報成不符。F9（手動 review 的清單不綁 SHA）沒有改成 Compare API，因為第 2 輪 F5 才為了避開 Compare JSON 的負擔改回分頁檔案端點；改為記錄限制（見下）。驗證：新增的 2 項 F8 測試在修正前失敗、修正後通過（`test/card-review-fetch.test.ts` 26 項全過）；`npm run typecheck`、`npm run lint`（307 個 TypeScript 檔）通過；`npm test` 2546 項，2545 通過、0 失敗、1 略過。
+
+**仍未覆蓋：**`main.ts` 把 `reviewMaterialFetcher(defaultExec)` 放進 review 依賴的那一行只有型別檢查，沒有測試執行 `main.ts` 的組裝；真實 `gh`、預設的計時等待（`performance.now`／`setTimeout`）也沒有測試。
+
+**未驗證：**實機行為。部署後要有一次 `card loop` 經過 fixer 推送且沒有停在 review，才能驗收；執行中的 bridge 尚未重啟。
+
+**下一步：**部署後觀察下一次經過 fixer 推送的 loop；若仍停下，記錄推送時間、錯誤訊息中的 head 與時間差。
 
 ## ISSUE-238：codex verify 把 `codingResult` 寫在回覆標記外，bridge 判「沒有報告」讓 task 失敗
 

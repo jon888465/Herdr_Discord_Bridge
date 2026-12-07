@@ -52,6 +52,7 @@ export interface ReviewWiringDeps {
   fetchMaterial(
     repo: { owner: string; repo: string },
     number: number,
+    expectedHead?: string,
   ): Promise<ReviewMaterial>;
   flow: ReviewFlowDeps;
 }
@@ -59,7 +60,7 @@ export interface ReviewWiringDeps {
 export async function reviewCardPullRequest(
   deps: ReviewWiringDeps,
   card: Card,
-  options: { agent?: string; round: number },
+  options: { agent?: string; round: number; expectedHead?: string },
 ): Promise<ReviewRun> {
   const assignedTaskId = deps.assignments.forCard(card.id).at(-1)?.taskId;
   const snapshot = deps.taskRoleSnapshot
@@ -124,7 +125,11 @@ export async function reviewCardPullRequest(
   if (remote && !deps.roleContext?.remoteMachines?.some((m) => m.id === remote))
     throw new Error("遠端 review 失敗：machine 未開放卡片 review");
   if (remote && !deps.remote) throw new Error("remote reviewer 介面不存在，不開始 review");
-  const material = await deps.fetchMaterial({ owner, repo }, pr.number);
+  const material = await deps.fetchMaterial(
+    { owner, repo },
+    pr.number,
+    options.expectedHead,
+  );
   const flowInput: Parameters<typeof runCardReview>[1] = {
     card: effectiveCard,
     round: options.round,

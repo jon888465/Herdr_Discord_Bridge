@@ -234,10 +234,13 @@ test("ISSUE-187 malformed UTF-8 in the same patch has identical precheck and rev
     limit: 80_000,
     excess: patch.length - 80_000,
   });
+  git("commit", "-qm", "add malformed UTF-8 fixture");
   const runner: Exec = async (_file, args) => {
-    if (args[0] === "api") return { stdout: "invalid.txt\n" };
-    if (args[1] === "diff") return { stdout: patch };
-    return { stdout: JSON.stringify({ state: "OPEN", headRefOid: base }) };
+    if (args[0] === "api")
+      return { stdout: args.includes("--jq") ? "invalid.txt\n" : patch };
+    return {
+      stdout: JSON.stringify({ state: "OPEN", baseRefOid: base, headRefOid: head() }),
+    };
   };
   await assert.rejects(fetchReviewMaterial(runner, repoInfo, 1), {
     message: reviewLimitError(measured.exceeded!),

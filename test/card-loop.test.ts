@@ -331,3 +331,26 @@ test("the merge option without the two merge steps is refused up front", async (
   await assert.rejects(runLoop(run.steps, { merge: true }), /waitCi|merge/);
   assert.deepEqual(run.log, []);
 });
+
+test("ISSUE-239: the review after fix and push expects the pushed head, keeps it on retry, and a later push replaces it", async () => {
+  const { steps } = setup(
+    ["changes_requested", "inconclusive", "changes_requested", "pass"],
+    [{ kind: "fixed" }, { kind: "fixed" }],
+  );
+  const expected: Array<string | undefined> = [];
+  const heads = ["a".repeat(40), "b".repeat(40)];
+  const review = steps.review;
+  steps.review = async (expectedHead) => {
+    expected.push(expectedHead);
+    return review();
+  };
+  steps.push = async () => ({ text: "pushed", headSha: heads.shift() });
+  const result = await runLoop(steps, { maxRounds: 5 });
+  assert.equal(result.status, "passed");
+  assert.deepEqual(expected, [
+    undefined,
+    "a".repeat(40),
+    "a".repeat(40),
+    "b".repeat(40),
+  ]);
+});

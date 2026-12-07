@@ -127,7 +127,7 @@ import { sharedCardPullRequests } from "./card-prs.js";
 import { openCardPullRequest } from "./card-pr-flow.js";
 import { attachCardPullRequest } from "./card-attach-pr.js";
 import { DeliveryPrecheckError, measureDelivery } from "./card-delivery-precheck.js";
-import { fetchReviewMaterial } from "./card-review-fetch.js";
+import { reviewMaterialFetcher } from "./card-review-fetch.js";
 import { resolveCardAuthor } from "./card-author.js";
 import { CardFixerStore } from "./card-fixers.js";
 import { localWorkspacePort } from "./card-workspace.js";
@@ -1128,8 +1128,7 @@ export async function handleCommand(
                 }
               },
               policy: () => loadPolicy(join(configDirectory(), "policy.yml")),
-              fetchMaterial: (repo, number) =>
-                fetchReviewMaterial(defaultExec, repo, number),
+              fetchMaterial: reviewMaterialFetcher(defaultExec),
               roleContext: cardRoleContext(runtime),
               ...remoteReviewInjection(runtime.herdr),
               flow: {

@@ -1,5 +1,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { LEDGER_MAX_FILE_BYTES } from "../src/card.js";
+import { CardStore } from "../src/card-store.js";
+import { runCardCommand, type CardCommandDeps } from "../src/card-command.js";
 import { recordFindingBatch } from "../src/card-findings.js";
 import {
   formatReviewReply,
@@ -136,4 +142,70 @@ test("the reply says whether the reviewer pane was closed, and warns with the re
 test("a result that was not written to the card says so", () => {
   const text = formatReviewReply("REQ-20261104-export", ok(), undefined);
   assert.match(text, /沒有寫入卡片|未寫入/);
+});
+
+test("ISSUE-239: card loop hands the head it pushed to the next review; card review passes none", async () => {
+  const rootDir = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "card-expected-head-")), "cards");
+  const id = "REQ-20261207-expected";
+  new CardStore(rootDir, { maxFileBytes: LEDGER_MAX_FILE_BYTES }).create({
+    id,
+    type: "requirement",
+    status: "done",
+    title: "x",
+    version: 1,
+    created: "2026-12-07",
+    updated: "2026-12-07",
+    body: BODY,
+  });
+  const pushed = "b".repeat(40);
+  const expected: Array<string | undefined> = [];
+  const verdicts = ["changes_requested", "pass", "pass"] as const;
+  // 只提供 loop 的 review → fix → push 與 `card review` 用得到的依賴。
+  const deps = {
+    rootDir,
+    now: () => "2026-12-07T00:00:00Z",
+    today: () => "2026-12-07",
+    reviewPullRequest: async (_card: unknown, options: { round: number; expectedHead?: string }) => {
+      const verdict = verdicts[expected.length];
+      expected.push(options.expectedHead);
+      const run = ok();
+      if (!run.result.ok) throw new Error("unreachable");
+      run.result.batch = {
+        round: options.round,
+        scope: "whole",
+        headSha: HEAD,
+        verdict,
+        findings: verdict === "pass" ? [] : [{ severity: "low", path: "src/a.ts", summary: "x" }],
+      };
+      return run;
+    },
+    fixCard: async (_card: unknown, options: { findings: Array<{ id: string }> }) => ({
+      ok: true,
+      fixerKind: "claude",
+      closed: true,
+      outcome: {
+        kind: "fixed",
+        fixed: options.findings.map((finding) => finding.id),
+        skipped: [],
+        headBefore: HEAD,
+        headAfter: pushed,
+        files: ["src/a.ts"],
+        sensitivePaths: [],
+      },
+    }),
+    openPullRequest: async () => ({
+      created: false,
+      number: 42,
+      url: "https://github.com/jon888465/Herdr_Discord_Bridge/pull/42",
+      headSha: pushed,
+      base: "",
+      branch: `card/${id}`,
+      repo: "jon888465/Herdr_Discord_Bridge",
+      repoPath: "/home/user/Herdr_Discord_Bridge",
+      sensitivePaths: [],
+    }),
+  } as unknown as CardCommandDeps;
+  await runCardCommand(["loop", id], deps);
+  await runCardCommand(["review", id], deps);
+  assert.deepEqual(expected, [undefined, pushed, undefined]);
 });

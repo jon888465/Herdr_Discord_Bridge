@@ -27,15 +27,18 @@ export interface LoopView {
 
 export interface LoopSteps {
   view(): LoopView;
-  /** 做一次 review 並寫進卡片；前提不符等問題以丟錯誤表示。 */
-  review(): Promise<{ text: string; verdict: LoopVerdict }>;
+  /**
+   * 做一次 review 並寫進卡片；前提不符等問題以丟錯誤表示。`expectedHead` 是這個 loop 最後推送的 commit
+   * （還沒推送過就沒有）；review 的材料必須來自它（ISSUE-239）。
+   */
+  review(expectedHead?: string): Promise<{ text: string; verdict: LoopVerdict }>;
   /** 把 open 的 findings 交給新作者修一圈（成功時 commit 在 worktree、finding 標 fixed）；沒開始以丟錯誤表示。 */
   fix(): Promise<
     | { kind: "fixed"; text: string; sensitivePaths: string[] }
     | { kind: "failed"; text: string }
   >;
   /** 把新 commit push 到既有的 PR。 */
-  push(): Promise<{ text: string }>;
+  push(): Promise<{ text: string; headSha?: string }>;
   stopRequested(): boolean;
   notify(text: string): Promise<void>;
   /**
@@ -85,6 +88,8 @@ export async function runLoop(
   let count = 0;
   // push 之後的新 head 一定要先 review，即使還有 open 的 finding（作者可能略過了一筆）。
   let needsReview = false;
+  // 最後一次推送的 head；同一個 head 的重試沿用，下次 push 才換掉。
+  let expectedHead: string | undefined;
   let inconclusiveStreak = steps.view().latestVerdict === "inconclusive" ? 1 : 0;
 
   const say = async (text: string): Promise<void> => {
@@ -175,6 +180,7 @@ export async function runLoop(
         return cancelled("；修正已 commit 在 worktree、還沒 push");
       try {
         const pushed = await steps.push();
+        expectedHead = pushed.headSha;
         count++;
         await say(pushed.text);
       } catch (error) {
@@ -191,7 +197,7 @@ export async function runLoop(
     if (view.latestRound >= maxRounds) return limit(view.latestRound);
     let reviewed: Awaited<ReturnType<LoopSteps["review"]>>;
     try {
-      reviewed = await steps.review();
+      reviewed = await steps.review(expectedHead);
       count++;
     } catch (error) {
       return stop("review", `review 沒有進行：${message(error)}`);

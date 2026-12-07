@@ -335,7 +335,12 @@ test("an open PR for the branch is updated by pushing, not duplicated", async ()
     log.some((l) => l.includes("pr create")),
     false,
   );
-  assert.ok(log.some((l) => l.includes(" push ")));
+  assert.equal(result.headSha, HEAD);
+  assert.ok(
+    log.some((line) =>
+      line.endsWith(`push origin ${result.headSha}:refs/heads/${BRANCH}`),
+    ),
+  );
   assert.deepEqual(recorded, []);
   assert.deepEqual(heads, [HEAD]);
 });

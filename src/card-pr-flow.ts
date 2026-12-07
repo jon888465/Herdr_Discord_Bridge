@@ -163,6 +163,7 @@ export async function openCardPullRequest(
   await pushBranch(deps.exec, {
     repoPath: worktree.repoPath,
     branch: worktree.branch,
+    headSha: facts.headSha,
   });
 
   if (open) {

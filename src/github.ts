@@ -17,7 +17,7 @@ import { redactSecrets } from "./redact.js";
 export type Exec = (
   file: "git" | "gh",
   args: string[],
-  options?: { cwd?: string },
+  options?: { cwd?: string; timeoutMs?: number },
 ) => Promise<{ stdout: string }>;
 
 export type GithubErrorCode =
@@ -45,7 +45,8 @@ const EXEC_TIMEOUT_MS = 60_000;
 export const defaultExec: Exec = async (file, args, options) => {
   const { stdout } = await execFileAsync(file, args, {
     cwd: options?.cwd,
-    timeout: EXEC_TIMEOUT_MS,
+    timeout: options?.timeoutMs ?? EXEC_TIMEOUT_MS,
+    ...(options?.timeoutMs !== undefined ? { killSignal: "SIGKILL" } : {}),
     maxBuffer: 2 * 1024 * 1024,
     env: {
       ...process.env,
@@ -63,6 +64,7 @@ const REPO_NAME = /^[A-Za-z0-9._-]{1,100}$/;
 const CARD_BRANCH = /^card\/[A-Za-z0-9][A-Za-z0-9._-]{0,69}$/;
 const BASE_BRANCH = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,99}$/;
 const SHA = /^[0-9a-f]{7,40}$/;
+const FULL_SHA = /^[0-9a-f]{40}$/;
 const MAX_TITLE = 256;
 const MAX_BODY = 10_000;
 
@@ -246,13 +248,13 @@ export async function branchFacts(
       "git_failed",
     )
   ).trim();
-  if (!/^[0-9a-f]{40}$/.test(headSha))
+  if (!FULL_SHA.test(headSha))
     throw new GithubError("unexpected", "unexpected rev-parse output");
   const countText = (
     await run(
       exec,
       "git",
-      ["-C", input.repoPath, "rev-list", "--count", `${input.baseSha}..${ref}`],
+      ["-C", input.repoPath, "rev-list", "--count", `${input.baseSha}..${headSha}`],
       "git_failed",
     )
   ).trim();
@@ -272,14 +274,16 @@ export async function branchFacts(
   return { headSha, ahead, dirty };
 }
 
-/** push `card/<…>` 分支到 origin。明確 refspec，不帶任何旗標（沒有 --force）。 */
+/** push 已驗證的 commit 到 origin 的 `card/<…>` 分支，不帶任何旗標。 */
 export async function pushBranch(
   exec: Exec,
-  input: { repoPath: string; branch: string },
+  input: { repoPath: string; branch: string; headSha: string },
 ): Promise<void> {
   assertAbsolute(input.repoPath, "repository path");
   assertCardBranch(input.branch);
-  const refspec = `refs/heads/${input.branch}:refs/heads/${input.branch}`;
+  if (!FULL_SHA.test(input.headSha))
+    throw new GithubError("invalid", "invalid push commit sha");
+  const refspec = `${input.headSha}:refs/heads/${input.branch}`;
   await run(
     exec,
     "git",
@@ -482,6 +486,7 @@ export interface PullRequestState {
   state: PullRequestInfo["state"];
   headSha: string;
   mergeSha?: string;
+  baseSha?: string;
 }
 
 export async function pullRequestState(
@@ -501,7 +506,7 @@ export async function pullRequestState(
         "--repo",
         slug(repo),
         "--json",
-        "state,headRefOid,mergedAt,mergeCommit",
+        "state,headRefOid,baseRefOid,mergedAt,mergeCommit",
       ],
       "gh_failed",
     ),
@@ -512,6 +517,7 @@ export async function pullRequestState(
   return {
     state: data.state,
     headSha: data.headRefOid,
+    ...(typeof data.baseRefOid === "string" ? { baseSha: data.baseRefOid } : {}),
     ...(typeof merge?.oid === "string" ? { mergeSha: merge.oid } : {}),
   };
 }
@@ -644,6 +650,60 @@ export async function pullRequestFiles(
     .map((line) => line.trim())
     .filter((line) => line.length > 0);
   return { files, complete: files.length < PULL_FILES_CAP };
+}
+
+interface ComparisonRefs {
+  baseSha?: string;
+  headSha: string;
+}
+
+function comparisonEndpoint(repo: GithubRepo, refs: ComparisonRefs): string {
+  if (
+    !refs.baseSha ||
+    !FULL_SHA.test(refs.baseSha) ||
+    !FULL_SHA.test(refs.headSha)
+  )
+    throw new GithubError("unexpected", "invalid PR comparison commit sha");
+  return `repos/${slug(repo)}/compare/${refs.baseSha}...${refs.headSha}`;
+}
+
+/** Compare 的檔案清單最多 300 筆，只在第一頁回傳。 */
+export async function comparisonFiles(
+  exec: Exec,
+  repo: GithubRepo,
+  refs: ComparisonRefs,
+): Promise<{ files: string[]; complete: boolean }> {
+  const output = await run(
+    exec,
+    "gh",
+    [
+      "api",
+      comparisonEndpoint(repo, refs),
+      "--jq",
+      ".files[] | .filename, (.previous_filename // empty)",
+    ],
+    "gh_failed",
+  );
+  const files = output.split("\n").filter(Boolean);
+  return { files, complete: files.length < 300 };
+}
+
+export async function comparisonDiff(
+  exec: Exec,
+  repo: GithubRepo,
+  refs: ComparisonRefs,
+): Promise<string> {
+  return run(
+    exec,
+    "gh",
+    [
+      "api",
+      comparisonEndpoint(repo, refs),
+      "-H",
+      "Accept: application/vnd.github.diff",
+    ],
+    "gh_failed",
+  );
 }
 
 /** 一個 PR 的 unified diff（唯讀，不帶顏色）。輸出超過 exec 的緩衝上限時 gh 會失敗，由呼叫端當成「太大」。 */
