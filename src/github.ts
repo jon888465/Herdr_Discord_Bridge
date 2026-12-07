@@ -249,6 +249,7 @@ export async function fetchRemoteBaseBranch(
       repoPath,
       "fetch",
       "--no-tags",
+      "--refmap=",
       "origin",
       `refs/heads/${base}:refs/remotes/origin/${base}`,
     ],

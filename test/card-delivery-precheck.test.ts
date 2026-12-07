@@ -339,12 +339,24 @@ const missingBase = (pattern: RegExp) => (error: unknown) => {
 
 test("ISSUE-240 fetches a missing base once, then measures without touching the worktree", async (t) => {
   const { cwd, git, base, version } = staleClone(t);
+  git(
+    "config",
+    "--add",
+    "remote.origin.fetch",
+    "refs/heads/main:refs/remotes/origin/extra",
+  );
   const state = () => [
     git("rev-parse", "HEAD"),
     git("show-ref", "--heads"),
     git("status", "--porcelain"),
   ];
   const before = state();
+  const refs = () =>
+    git(
+      "for-each-ref",
+      "--format=%(refname) %(if)%(symref)%(then)%(symref)%(else)%(objectname)%(end)",
+    );
+  const refsBefore = refs();
   const budgets: number[] = [];
   const measured = await measureDelivery(cwd, base, version, undefined, {
     fetchMissingBase: async (timeoutMs) => {
@@ -358,6 +370,13 @@ test("ISSUE-240 fetches a missing base once, then measures without touching the 
   assert.ok(budgets[0] > 0 && budgets[0] <= 20_000);
   assert.deepEqual(state(), before);
   assert.equal(git("rev-parse", "origin/main").trim(), base);
+  assert.equal(
+    refs(),
+    refsBefore.replace(
+      `refs/remotes/origin/main ${version.headSha}\n`,
+      `refs/remotes/origin/main ${base}\n`,
+    ),
+  );
 });
 
 test("ISSUE-240 a failed fetch is reported as missing_base", async (t) => {
@@ -473,15 +492,17 @@ setTimeout(() => process.exit(), 30000);
 test("ISSUE-240 an exhausted budget skips the fetch", async (t) => {
   const { cwd, base, version } = staleClone(t);
   let clock = 0;
+  let fetches = 0;
   await assert.rejects(
     measureDelivery(cwd, base, version, undefined, {
       // Each reading costs 400ms: the budget runs out around the base check.
       now: () => (clock += 400),
       timeoutMs: 1_500,
-      fetchMissingBase: async () => assert.fail("must not fetch"),
+      fetchMissingBase: async () => void fetches++,
     }),
     missingBase(/逾時/),
   );
+  assert.equal(fetches, 0);
 });
 
 test("ISSUE-240 the fetch refspec holds only the validated base, never forced", async () => {
@@ -499,6 +520,7 @@ test("ISSUE-240 the fetch refspec holds only the validated base, never forced", 
         "/repo",
         "fetch",
         "--no-tags",
+        "--refmap=",
         "origin",
         "refs/heads/release/stable:refs/remotes/origin/release/stable",
       ],
