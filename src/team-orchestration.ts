@@ -1003,7 +1003,11 @@ export function planningInstruction(input: TeamTaskInput): string {
     "The JSON object must have an assignments array. Each assignment has id (unique string), workerPaneId (listed Worker target), instruction (concrete subtask), and dependsOn (array of assignment IDs).",
     "Worker targets may be existing panes or profile:<id> entries. Profiles start lazily only when selected. Assign only listed targets; do not invent IDs or assign yourself. Decide roles dynamically; there is no fixed coding/review pipeline.",
     input.coding
-      ? "For this coding task, do not use an empty plan to implement the work yourself."
+      ? [
+          "For this coding task, do not use an empty plan to implement the work yourself.",
+          'Two-assignment JSON shape (example only; select listed targets and real artifact IDs): {"assignments":[{"id":"check-review","workerPaneId":"<review target>","role":"review","access":"read","writeScope":[],"artifactRefs":["<implement artifact>"],"findingRefs":[],"dependsOn":[],"instruction":"Review the delivery."},{"id":"check-verify","workerPaneId":"<verify target>","role":"verify","access":"read","writeScope":[],"artifactRefs":["<implement artifact>"],"findingRefs":[],"dependsOn":[],"instruction":"Run the acceptance checks."}]}',
+          "Close each assignment with one brace. Separate assignments with a comma, then close the final assignment and end the plan with a closing bracket and brace. Check the JSON before returning it.",
+        ].join("\n")
       : "Return an empty assignments array if you can do the task yourself or no further delegation is needed. You may perform the remaining work and verification in the final synthesis phase. Keep assignments independent unless a dependency is required.",
   ].join("\n");
 }
