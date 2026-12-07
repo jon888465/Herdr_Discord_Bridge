@@ -1,7 +1,13 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { GithubError, type Exec } from "../src/github.js";
-import { fetchReviewMaterial } from "../src/card-review-fetch.js";
+import {
+  EXPECTED_HEAD_POLL_MS,
+  EXPECTED_HEAD_WAIT_MS,
+  MAX_REVIEW_READ_ATTEMPTS,
+  fetchReviewMaterial,
+  reviewMaterialFetcher,
+} from "../src/card-review-fetch.js";
 import { MAX_REVIEW_DIFF_CHARS, MAX_REVIEW_FILES } from "../src/card-review.js";
 
 const repo = { owner: "jon888465", repo: "Herdr_Discord_Bridge" };
@@ -93,10 +99,6 @@ test("a PR that is not open is refused", async () => {
   await refused({ state: "CLOSED" }, /已 merge|已關閉|不是開著/);
 });
 
-test("a head that moved while reading is refused so the review always matches one head sha", async () => {
-  await refused({ heads: [HEAD, OTHER] }, /新的 commit|重新/);
-});
-
 test("too many files are refused before the diff is fetched, and the reason says to split the work", async () => {
   const files = Array.from({ length: MAX_REVIEW_FILES + 1 }, (_, i) => `src/f${i}.ts`);
   const { exec, calls } = fake({ files: `${files.join("\n")}\n` });
@@ -153,4 +155,156 @@ test("a failing gh call is passed through as a GithubError", async () => {
 test("the PR number is validated", async () => {
   const { exec } = fake();
   await assert.rejects(fetchReviewMaterial(exec, repo, 0), GithubError);
+});
+
+// ---- ISSUE-239：預期 head 與讀取期間改變的重讀 ----
+
+const THIRD = "a".repeat(40);
+
+/** 不真的等待：sleep 只把假時鐘往前推。 */
+function fakeClock() {
+  let time = 0;
+  const sleeps: number[] = [];
+  return {
+    sleeps,
+    now: () => time,
+    sleep: async (ms: number) => {
+      sleeps.push(ms);
+      time += ms;
+    },
+  };
+}
+
+const views = (calls: string[]) =>
+  calls.filter((call) => call.startsWith("gh pr view")).length;
+const diffs = (calls: string[]) =>
+  calls.filter((call) => call.startsWith("gh pr diff")).length;
+
+test("with an expected head it waits while the PR still shows the old head, then reads that head", async () => {
+  const { exec, calls } = fake({ heads: [OTHER, OTHER, HEAD, HEAD, HEAD] });
+  const clock = fakeClock();
+  const material = await fetchReviewMaterial(exec, repo, 42, {
+    expectedHead: HEAD,
+    ...clock,
+  });
+  assert.equal(material.headSha, HEAD);
+  assert.deepEqual(clock.sleeps, [EXPECTED_HEAD_POLL_MS, EXPECTED_HEAD_POLL_MS]);
+  assert.equal(diffs(calls), 1, "no material is read before the head matches");
+});
+
+test("waiting for the expected head times out with its own message and reads no material", async () => {
+  const { exec, calls } = fake({ heads: Array(100).fill(OTHER) });
+  const clock = fakeClock();
+  await assert.rejects(
+    fetchReviewMaterial(exec, repo, 42, { expectedHead: HEAD, ...clock }),
+    (error: unknown) =>
+      error instanceof GithubError &&
+      error.code === "invalid" &&
+      error.message.includes("PR 尚未反映剛推送的 commit"),
+  );
+  assert.equal(clock.now(), EXPECTED_HEAD_WAIT_MS);
+  assert.equal(calls.length, views(calls), "only the head was read");
+});
+
+test("a closed or merged PR is refused at once, without waiting for the expected head", async () => {
+  for (const state of ["CLOSED", "MERGED"]) {
+    const { exec, calls } = fake({ state, heads: [OTHER] });
+    const clock = fakeClock();
+    await assert.rejects(
+      fetchReviewMaterial(exec, repo, 42, { expectedHead: HEAD, ...clock }),
+      /不是開著的 PR/,
+    );
+    assert.deepEqual(clock.sleeps, []);
+    assert.equal(calls.length, 1);
+  }
+});
+
+test("a head that changes once during a read makes it redo the whole set, using only the last attempt", async () => {
+  const heads = [HEAD, OTHER, OTHER, OTHER];
+  let diffReads = 0;
+  const base = fake({ heads });
+  const exec: Exec = async (file, args, options) => {
+    const result = await base.exec(file, args, options);
+    if (args[0] === "pr" && args[1] === "diff")
+      return { stdout: `${result.stdout}+attempt ${++diffReads}\n` };
+    return result;
+  };
+  const material = await fetchReviewMaterial(exec, repo, 42);
+  assert.equal(material.headSha, OTHER);
+  assert.match(material.diff, /\+attempt 2\n$/);
+  assert.equal(material.diff.includes("attempt 1"), false);
+  assert.equal(views(base.calls), 4);
+  assert.equal(base.calls.filter((c) => c.includes("/files")).length, 2);
+});
+
+test("a head that keeps changing is refused after the attempt limit with the original message", async () => {
+  const { exec, calls } = fake({
+    heads: [HEAD, OTHER, THIRD, HEAD, OTHER, THIRD, HEAD, OTHER],
+  });
+  await assert.rejects(
+    fetchReviewMaterial(exec, repo, 42),
+    /讀取期間 PR 有新的 commit，這次取得的內容對不上單一 head；請重新執行/,
+  );
+  assert.equal(diffs(calls), MAX_REVIEW_READ_ATTEMPTS);
+  assert.equal(views(calls), MAX_REVIEW_READ_ATTEMPTS * 2);
+});
+
+test("a head other than the expected one is never returned", async () => {
+  // 等到預期 head 之後，有人另外推了 commit：之後整組讀到的是別的 head。
+  const moved = fake({ heads: [HEAD, OTHER, OTHER] });
+  await assert.rejects(
+    fetchReviewMaterial(moved.exec, repo, 42, { expectedHead: HEAD, ...fakeClock() }),
+    /不是剛推送的 commit/,
+  );
+  // 讀取途中改變：重讀後仍不是預期 head。
+  const during = fake({ heads: [HEAD, HEAD, OTHER, OTHER, OTHER] });
+  await assert.rejects(
+    fetchReviewMaterial(during.exec, repo, 42, { expectedHead: HEAD, ...fakeClock() }),
+    /不是剛推送的 commit/,
+  );
+  assert.equal(diffs(during.calls), 2);
+});
+
+test("other refusals are not retried", async () => {
+  const many = Array.from({ length: MAX_REVIEW_FILES + 1 }, (_, i) => `src/f${i}.ts`);
+  const plans: Array<[Plan, RegExp]> = [
+    [{ state: "MERGED" }, /不是開著/],
+    [{ state: "CLOSED" }, /不是開著/],
+    [{ files: "" }, /沒有動到任何檔案/],
+    [{ files: `${many.join("\n")}\n` }, /切分/],
+    [{ diff: "" }, /空的/],
+    [{ diff: diffOf("src/a.ts") }, /對不上/],
+    [{ diff: 'diff --git "a/x y" "b/x y"\n' }, /無法解析/],
+    [{ filesError: Object.assign(new Error("boom"), { stderr: "HTTP 404" }) }, /./],
+  ];
+  // 清單不完整：GitHub 的檔案 API 最多回 3000 筆。
+  plans.push([
+    { files: Array.from({ length: 3000 }, (_, i) => `f${i}`).join("\n") },
+    /完整清單/,
+  ]);
+  for (const [plan, reason] of plans) {
+    const { exec, calls } = fake(plan);
+    const clock = fakeClock();
+    await assert.rejects(
+      fetchReviewMaterial(exec, repo, 42, { expectedHead: HEAD, ...clock }),
+      reason,
+    );
+    assert.deepEqual(clock.sleeps, []);
+    assert.ok(calls.filter((c) => c.includes("/files")).length <= 1, String(reason));
+    assert.ok(diffs(calls) <= 1, String(reason));
+  }
+});
+
+test("the fetcher used by main.ts forwards the expected head", async () => {
+  const waited = fake({ heads: [OTHER, OTHER, HEAD, HEAD, HEAD] });
+  const clock = fakeClock();
+  const material = await reviewMaterialFetcher(waited.exec, clock)(repo, 42, HEAD);
+  assert.equal(material.headSha, HEAD);
+  assert.deepEqual(clock.sleeps, [EXPECTED_HEAD_POLL_MS, EXPECTED_HEAD_POLL_MS]);
+
+  const other = fake({ heads: [HEAD, OTHER, OTHER] });
+  await assert.rejects(
+    reviewMaterialFetcher(other.exec, fakeClock())(repo, 42, HEAD),
+    /不是剛推送的 commit/,
+  );
 });

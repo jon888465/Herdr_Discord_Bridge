@@ -114,6 +114,8 @@ export interface CardCommandDeps {
     options: {
       agent?: string;
       round: number;
+      /** `card loop` 推送後的 head；review 的材料必須來自它（ISSUE-239）。 */
+      expectedHead?: string;
       onRoleAssigned?: (identity: RoleIdentity) => void;
       recordRoleStrict?: (identity: RoleIdentity) => void | Promise<void>;
     },
@@ -830,6 +832,7 @@ async function reviewStep(
   id: string,
   agent: string | undefined,
   deps: CardCommandDeps,
+  expectedHead?: string,
 ): Promise<{ text: string; verdict: LoopVerdict }> {
   const store = openDirectory(deps);
   const read = store?.read(id);
@@ -841,6 +844,7 @@ async function reviewStep(
     const run = await deps.reviewPullRequest(read.card, {
       ...(agent !== undefined ? { agent } : {}),
       round,
+      ...(expectedHead !== undefined ? { expectedHead } : {}),
       recordRoleStrict: (identity: RoleIdentity) => {
         const written = store.recordEvent(id, roleEvent(identity, deps.now()));
         if (!written.ok)
@@ -1130,9 +1134,12 @@ async function loopCardCommand(
             openFindings: summarizeFindings(current.card.body, 0).counts.open,
           };
         },
-        review: () => reviewStep(id, agent, deps),
+        review: (expectedHead) => reviewStep(id, agent, deps, expectedHead),
         fix: () => fixStep(id, fixAgent, deps),
-        push: async () => ({ text: (await pushStep(id, deps)).text }),
+        push: async () => {
+          const pushed = await pushStep(id, deps);
+          return { text: pushed.text, headSha: pushed.outcome.headSha };
+        },
         stopRequested: () => loopStops.has(id),
         notify: async (text) => {
           await deps.notify?.(text);

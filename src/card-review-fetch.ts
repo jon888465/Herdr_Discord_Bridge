@@ -1,7 +1,8 @@
 // 取得 review 用的 PR 材料（追蹤清單 F5 階段 3b）：head sha、動到的檔案清單、diff。全部唯讀（gh pr view／api／diff），
 // 不 merge、不留言、不改任何東西。目的是讓 reviewer 看到的內容和「這個 head sha」精確對得上：
 // - 只 review 開著的 PR；
-// - 先讀 head、再讀檔案清單與 diff、最後再讀一次 head，兩次不同就整個拒絕（讀取期間有新 commit）；
+// - 先讀 head、再讀檔案清單與 diff、最後再讀一次 head，兩次不同就整組重讀，到上限仍不同才拒絕（ISSUE-239）；
+// - 呼叫端剛推送過 commit 時帶「預期 head」：先等 PR 反映它，取得的 head 不是它就拒絕；
 // - diff 標頭列出的路徑必須和檔案清單完全一致，對不上就拒絕，不猜；
 // - 檔案數與 diff 大小有上限，超過就拒絕並說明要請 Lead 把需求重新切分（使用者 2026-11-04：diff 太大代表規劃切太大）。
 
@@ -16,6 +17,18 @@ import {
 export const MAX_REVIEW_FILES = 20;
 /** ISSUE-111 raised this limit from 60,000 to 80,000. */
 export const MAX_REVIEW_DIFF_CHARS = 80_000;
+/** 等 PR head 變成預期 head 的最長時間與間隔（ISSUE-239）。 */
+export const EXPECTED_HEAD_WAIT_MS = 60_000;
+export const EXPECTED_HEAD_POLL_MS = 3_000;
+/** head 在讀取期間改變時，整組讀取最多做幾次（含第一次）。 */
+export const MAX_REVIEW_READ_ATTEMPTS = 3;
+
+export interface ReviewFetchOptions {
+  /** 呼叫端剛推送的 commit；有的話只接受這個 head 的材料。 */
+  expectedHead?: string;
+  sleep?: (ms: number) => Promise<void>;
+  now?: () => number;
+}
 
 export function reviewLimit(kind: "files" | "diff", actual: number) {
   const limit = kind === "files" ? MAX_REVIEW_FILES : MAX_REVIEW_DIFF_CHARS;
@@ -71,16 +84,50 @@ const shown = (paths: string[]): string =>
     ? `${paths.slice(0, SHOWN).join("、")} 等 ${paths.length} 個`
     : paths.join("、");
 
-export async function fetchReviewMaterial(
+async function openHead(
   exec: Exec,
   repo: GithubRepo,
   number: number,
-): Promise<ReviewMaterial> {
-  const before = await pullRequestState(exec, repo, number);
-  if (before.state !== "OPEN")
+): Promise<string> {
+  const current = await pullRequestState(exec, repo, number);
+  if (current.state !== "OPEN")
     throw refuse(
-      `PR #${number} 已${before.state === "MERGED" ? " merge" : "關閉"}，不是開著的 PR，不需要 review`,
+      `PR #${number} 已${current.state === "MERGED" ? " merge" : "關閉"}，不是開著的 PR，不需要 review`,
     );
+  return current.headSha;
+}
+
+async function waitForHead(
+  exec: Exec,
+  repo: GithubRepo,
+  number: number,
+  expected: string,
+  options: ReviewFetchOptions,
+): Promise<void> {
+  const now = options.now ?? Date.now;
+  const sleep =
+    options.sleep ??
+    ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+  const deadline = now() + EXPECTED_HEAD_WAIT_MS;
+  for (;;) {
+    const head = await openHead(exec, repo, number);
+    if (head === expected) return;
+    const left = deadline - now();
+    if (left <= 0)
+      throw refuse(
+        `PR 尚未反映剛推送的 commit（等了 ${EXPECTED_HEAD_WAIT_MS / 1000} 秒；預期 head ${expected.slice(0, 12)}，PR 目前是 ${head.slice(0, 12)}）；請稍後重新執行`,
+      );
+    await sleep(Math.min(EXPECTED_HEAD_POLL_MS, left));
+  }
+}
+
+/** 一組完整的讀取（head → 檔案清單 → diff → head）；head 在中途改變回 `undefined`。 */
+async function readMaterial(
+  exec: Exec,
+  repo: GithubRepo,
+  number: number,
+): Promise<ReviewMaterial | undefined> {
+  const before = await openHead(exec, repo, number);
 
   const listed = await pullRequestFiles(exec, repo, number);
   if (!listed.complete)
@@ -123,9 +170,39 @@ export async function fetchReviewMaterial(
     );
 
   const after = await pullRequestState(exec, repo, number);
-  if (after.headSha !== before.headSha)
-    throw refuse(
-      "讀取期間 PR 有新的 commit，這次取得的內容對不上單一 head；請重新執行",
-    );
-  return { headSha: before.headSha, files, diff };
+  if (after.headSha !== before) return undefined;
+  return { headSha: before, files, diff };
 }
+
+export async function fetchReviewMaterial(
+  exec: Exec,
+  repo: GithubRepo,
+  number: number,
+  options: ReviewFetchOptions = {},
+): Promise<ReviewMaterial> {
+  const expected = options.expectedHead;
+  if (expected !== undefined)
+    await waitForHead(exec, repo, number, expected, options);
+  for (let attempt = 0; attempt < MAX_REVIEW_READ_ATTEMPTS; attempt++) {
+    const material = await readMaterial(exec, repo, number);
+    if (!material) continue;
+    if (expected !== undefined && material.headSha !== expected)
+      throw refuse(
+        `PR 的 head（${material.headSha.slice(0, 12)}）不是剛推送的 commit（${expected.slice(0, 12)}），不拿它當修正後的版本 review；請確認 PR 後重新執行`,
+      );
+    return material;
+  }
+  throw refuse(
+    "讀取期間 PR 有新的 commit，這次取得的內容對不上單一 head；請重新執行",
+  );
+}
+
+/** `ReviewWiringDeps.fetchMaterial` 的實作；`clock` 只給測試換掉等待。 */
+export const reviewMaterialFetcher =
+  (exec: Exec, clock: Pick<ReviewFetchOptions, "sleep" | "now"> = {}) =>
+  (
+    repo: GithubRepo,
+    number: number,
+    expectedHead?: string,
+  ): Promise<ReviewMaterial> =>
+    fetchReviewMaterial(exec, repo, number, { ...clock, expectedHead });

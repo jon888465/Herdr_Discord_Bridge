@@ -348,3 +348,16 @@ test("with writes open, the remote reviewer's workspace and cwd are remote, not 
   assert.match(creates[0]!, /^create:pod:\/srv\/reviews\/owner__repo__[0-9a-f]{10}:review-[0-9a-f]{10}-[0-9a-f]{8}$/);
   assert.deepEqual(seen.workspaces, []);
 });
+
+test("ISSUE-239: the expected head reaches fetchMaterial; a manual review passes none", async () => {
+  const expected: Array<string | undefined> = [];
+  const { deps } = setup({
+    fetchMaterial: async (_repo, _number, expectedHead) => {
+      expected.push(expectedHead);
+      throw new Error("stop here");
+    },
+  });
+  await assert.rejects(reviewCardPullRequest(deps, card, { round: 1, expectedHead: HEAD }), /stop here/);
+  await assert.rejects(reviewCardPullRequest(deps, card, { round: 1 }), /stop here/);
+  assert.deepEqual(expected, [HEAD, undefined]);
+});
