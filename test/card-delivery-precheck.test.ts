@@ -244,7 +244,11 @@ test("ISSUE-187 malformed UTF-8 in the same patch has identical precheck and rev
     if (args[0] === "api")
       return { stdout: args.includes("--jq") ? "invalid.txt\n" : patch };
     return {
-      stdout: JSON.stringify({ state: "OPEN", baseRefOid: base, headRefOid: head() }),
+      stdout: JSON.stringify({
+        state: "OPEN",
+        baseRefOid: base,
+        headRefOid: head(),
+      }),
     };
   };
   await assert.rejects(fetchReviewMaterial(runner, repoInfo, 1), {
@@ -397,6 +401,51 @@ test("ISSUE-240 fetches a missing base once, then measures without touching the 
       `refs/remotes/origin/main ${base}\n`,
     ),
   );
+});
+
+test("ISSUE-240 a rewritten remote base only ever moves origin/<base> (review F5)", async (t) => {
+  // 遠端 base 被改寫（非 fast-forward）。git 文件說 refs/heads、refs/tags 以外的非快轉更新
+  // 不加 + 也會接受；本機 git 2.54 實測卻是拒絕。兩種結果都允許，但都只能動 origin/main。
+  const remote = repository(t);
+  const root = mkdtempSync(join(tmpdir(), "precheck-rewrite-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const cwd = join(root, "source");
+  execFileSync("git", ["clone", "-q", remote.cwd, cwd]);
+  const git = (...args: string[]) =>
+    execFileSync("git", args, { cwd, encoding: "utf8" });
+  const old = git("rev-parse", "origin/main").trim();
+  remote.write("rewritten.txt", "rewritten history\n");
+  remote.git("add", ".");
+  remote.git("commit", "-q", "--amend", "-m", "rewritten base");
+  const base = remote.head();
+  assert.notEqual(base, old);
+  const baseline = captureCodingTree(cwd);
+  writeFileSync(join(cwd, "new.txt"), "delivery\n");
+  const version = versionFromBaseline(baseline, captureCodingTree(cwd));
+  const others = () =>
+    git("for-each-ref", "--format=%(refname) %(objectname)")
+      .split("\n")
+      .filter((line) => line && !line.startsWith("refs/remotes/origin/main "))
+      .join("\n");
+  const othersBefore = others();
+  const headBefore = git("rev-parse", "HEAD");
+  let outcome: "measured" | "missing_base";
+  try {
+    const measured = await measureDelivery(cwd, base, version, undefined, {
+      fetchMissingBase: (timeoutMs) =>
+        fetchRemoteBaseBranch(defaultExec, cwd, "main", timeoutMs),
+    });
+    assert.deepEqual(measured.files, ["new.txt"]);
+    outcome = "measured";
+  } catch (error) {
+    missingBase(/已嘗試 fetch/)(error);
+    outcome = "missing_base";
+  }
+  const tracking = git("rev-parse", "origin/main").trim();
+  // 被拒絕：追蹤 ref 不動、記 missing_base；被接受：追蹤 ref 跟上改寫後的 base、正常量測。
+  assert.equal(tracking, outcome === "measured" ? base : old);
+  assert.equal(others(), othersBefore);
+  assert.equal(git("rev-parse", "HEAD"), headBefore);
 });
 
 test("ISSUE-240 a failed fetch is reported as missing_base", async (t) => {

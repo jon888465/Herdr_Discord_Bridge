@@ -17,9 +17,9 @@
 - `src/card-delivery-precheck.ts`：缺 base 時呼叫一次 fetch 後重檢；失敗、逾時或仍缺少記 `missing_base`。原本每個 Git 指令各 20 秒，改為整次量測（含 fetch）共用 20 秒。
 - `src/main.ts`：`precheckDelivery` 對卡片 worktree 的 `repoPath` 傳入上述 fetch。
 
-**限制：**預檢與這次 fetch 只在橋接本機的來源 repo 執行；遠端 machine 沒有另外的 fetch。遠端 base 分支若被改寫（非 fast-forward），不強制的 fetch 會失敗並記 `missing_base`。超出預算時 bridge 以 `AbortSignal` 中止 fetch，`git fetch` 子行程收到 SIGKILL（exec 的逾時同時保留）；只直接終止 `git fetch` 本身，它啟動的傳輸子行程靠連線中斷自行結束，未逐一終止。
+**限制：**預檢與這次 fetch 只在橋接本機的來源 repo 執行；遠端 machine 沒有另外的 fetch。遠端 base 分支若被改寫（非 fast-forward）：refspec 不加 `+`，但 git 文件說 `refs/heads`、`refs/tags` 以外的非快轉更新不加 `+` 也會接受，本機 git 2.54 實測卻是拒絕（PR #446 review F5）。所以結果依 git 版本可能是「拒絕、記 `missing_base`」或「`origin/<base>` 跟上改寫後的 base、正常量測」；兩種情況都只動 `origin/<base>`，不動其他 ref、工作樹與本機分支（`test/card-delivery-precheck.test.ts` 以真實 git 驗證，兩種結果都接受）。超出預算時 bridge 以 `AbortSignal` 中止 fetch，`git fetch` 子行程收到 SIGKILL（exec 的逾時同時保留）；只直接終止 `git fetch` 本身，它啟動的傳輸子行程靠連線中斷自行結束，未逐一終止。
 
-**測試（2026-12-07，本機 macOS）：**`npm run typecheck` 通過；`npm run lint` 通過（307 個 TypeScript 檔）；`npm test` 2555 項，2554 通過、0 失敗、1 略過。新測試在 `test/card-delivery-precheck.test.ts`，用暫存 Git repo／clone 與假的 exec；實作前 build 失敗（缺匯出與參數）。
+**測試（2026-12-07，本機 macOS）：**`npm run typecheck` 通過；`npm run lint` 通過（307 個 TypeScript 檔）；`npm test` 2555 項，2554 通過、0 失敗、1 略過。新測試在 `test/card-delivery-precheck.test.ts`，用暫存 Git repo／clone 與假的 exec；實作前 build 失敗（缺匯出與參數）。**PR #446 review 第 3 輪人工處理（2026-12-07，本機 macOS）：**F5（遠端 base 改寫時非快轉更新的說明）更正上方限制說明，新增以真實 git 驗證「只動 `origin/<base>`」的測試（git 2.54 走拒絕路徑；以 `+` refspec 在暫存 repo 另行確認接受路徑的追蹤 ref 會跟上）。這是描述性測試，修正前的程式也會通過。`npm run typecheck`、`npm run lint`（307 個 TypeScript 檔）通過；`npm test` 2556 項，2555 通過、0 失敗、1 略過。
 
 **Review finding f1（2026-12-07，已修正）：**原本逾時只停止等待，沒有取消 fetch。現在 `Exec`／`fetchRemoteBaseBranch` 接受 `signal`，預算用完先 abort 再回報逾時。測試驗證 callback 收到的 signal 已 aborted，並用暫存 repo 加上卡住的 `remote.origin.uploadpack` 確認實際的 `git fetch` 行程在預算內被終止（含「只靠 signal、不帶 exec 逾時」一例）；`node --test dist/test/card-delivery-precheck.test.js` 19 項全過。
 
