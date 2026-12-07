@@ -1,8 +1,22 @@
 # Known Issues
 
+## ISSUE-240：卡片 PR 預檢因本機缺少 PR base commit 而跳過（`missing_base`）
+
+2026-12-07。狀態：**待調查**（發生 1 次；不阻擋流程，修正方向未定）。
+
+**使用者可見症狀：**卡 `REQ-20261207-issue239-review-after-push` 在 07:44:49 UTC 記 `precheck_warning`：「[missing_base] 無法預檢 PR diff：git merge-base 無法執行（本機缺少 PR base commit）」，並依 `notify` 送出「無法預檢」。之後照既有閘門繼續、開出 PR #444，沒有事先的 diff 大小檢查。
+
+**已確認事實：**當時 GitHub 上 `main` 已是 PR #443 合併後的 commit，但本機來源 repo 在 `gh pr merge` 之後沒有 fetch，`origin/main` 仍停在前一個 commit，所以預檢用的 base commit 不在本機物件庫。手動 `git fetch origin` 後 `origin/main` 才更新。
+
+**預期行為：**合併其他 PR 後，預檢仍能取得 base 並量測 diff；或至少在缺 base 時先嘗試取得，而不是直接跳過。
+
+**未確認：**預檢的 base 從哪裡取得（`origin/<預設分支>` 或 PR 的 `baseRefOid`）、是否該由預檢在缺 base 時唯讀 fetch 一次，以及 fetch 對遠端 machine 的影響。
+
+**下一步：**讀 `src/card-delivery-precheck.ts` 取得 base 的路徑後決定修正方向；在此之前，合併 PR 後在來源 repo 先 `git fetch origin` 可避免。
+
 ## ISSUE-239：fixer 推上新 commit 後，loop 立刻 review，因「讀取期間 PR 有新的 commit」停下
 
-2026-12-07。狀態：**已修正、待驗收**（同一張卡連續發生 2 次；實機行為尚未驗證）。
+2026-12-07。狀態：**已修正、待驗收**（同一張卡連續發生 2 次；2026-12-07 已部署，實機行為尚未驗證）。
 
 **使用者可見症狀：**卡 `REQ-20261207-issue238-report-resend`（PR #442）的 loop 在 fixer 第 1 圈（06:29:22 UTC，head `f2c000c`）與第 2 圈（06:35:45 UTC，head `83bd20d`）推上新 commit 後，幾秒內就停下：`loop_stopped`「review 條件、版本條件未滿足」，原因「review 沒有進行：讀取期間 PR 有新的 commit，這次取得的內容對不上單一 head；請重新執行」。autopick 因此判失敗（`autopick_stopped`）。兩次都由人手動 `card loop <card> --merge` 重跑後正常進入下一輪 review。
 
@@ -29,7 +43,7 @@
 
 **仍未覆蓋：**`main.ts` 把 `reviewMaterialFetcher(defaultExec)` 放進 review 依賴的那一行只有型別檢查，沒有測試執行 `main.ts` 的組裝；真實 `gh`、預設的計時等待（`performance.now`／`setTimeout`）也沒有測試。
 
-**未驗證：**實機行為。部署後要有一次 `card loop` 經過 fixer 推送且沒有停在 review，才能驗收；執行中的 bridge 尚未重啟。
+**未驗證：**實機行為。2026-12-07 08:29 UTC 已部署（main `06ae7ec`，`run.sh -r` 重啟，執行中的 bridge 已含本修正）；要有一次 `card loop` 經過 fixer 推送且沒有停在 review，才能驗收。PR #444 本身的 loop 在 fixer 推送後都直接進入下一輪 review，但當時執行的是舊版 bridge，不算本修正的樣本。
 
 **下一步：**部署後觀察下一次經過 fixer 推送的 loop；若仍停下，記錄推送時間、錯誤訊息中的 head 與時間差。
 
