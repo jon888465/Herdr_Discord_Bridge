@@ -24,6 +24,8 @@ export interface TeamTurnContext {
   /** Revalidate before every actual RPC attempt, including agent_not_ready retries. */
   beforePromptAttempt?: () => void | Promise<void>;
   beforeComplete?: () => Promise<void>;
+  /** ISSUE-238：即將要求 Agent 重送報告（每回合最多一次），供呼叫端記錄。 */
+  onReportResend?: () => void | Promise<void>;
   /**
    * 該 Agent 在 `since`（毫秒時間戳）之後由 CLI hook 回報的完整最終訊息；沒有（或 hook 未啟用）
    * 回 undefined。hook 訊息不受 pane 寬度影響（ISSUE-086：Claude Code 依寬度硬換行會切斷 JSON）。
@@ -38,7 +40,10 @@ export interface TeamTurnContext {
    * ISSUE-175：用 nonce 找 codex session 的方式。沒有就找本機的 rollout；遠端 codex 的 rollout 在遠端機器上，
    * 由呼叫端提供查遠端的版本。找不到或不唯一都回傳 undefined（呼叫端 fail closed）。
    */
-  findCodexSession?: (nonce: string, since: number) => Promise<{ kind: "id"; value: string } | undefined>;
+  findCodexSession?: (
+    nonce: string,
+    since: number,
+  ) => Promise<{ kind: "id"; value: string } | undefined>;
 }
 
 /** 終端畫面已看到框、但 hook 事件可能還在路上時，最多再等多久。 */
@@ -51,16 +56,7 @@ const sources: ReadSource[] = [
   "detection",
 ];
 
-/** A request owns a fresh response envelope, never a pane's old idle/output. */
-export async function runTeamTurn(
-  agent: AgentRecord,
-  instruction: string,
-  herdr: OrchestrationPort,
-  timeoutMs: number,
-  lines: number,
-  context?: TeamTurnContext,
-  onBlocked?: (agent: AgentRecord) => void | Promise<void>,
-): Promise<{
+type TeamTurnResult = {
   state: "done" | "blocked";
   text: string;
   terminal: boolean;
@@ -70,7 +66,27 @@ export async function runTeamTurn(
    * （pane／terminal／workspace／種類沒變、session 全程一致）的 Herdr session；沒有則 undefined。
    */
   session?: { kind: string; value: string };
-}> {
+};
+
+/** ISSUE-238：回合已完成、標記成對，但中間是空的。 */
+const EMPTY_FRAME: unique symbol = Symbol("empty report frame");
+const RESEND_NOTE = "report resend was already requested";
+const RESEND_INSTRUCTION =
+  "Your previous reply had nothing between its report markers, so no report was received. Reply once more with the FULL report between the new pair of markers below, not before or after them. Do not redo work that is already finished.";
+
+/**
+ * A request owns a fresh response envelope, never a pane's old idle/output.
+ * ISSUE-238：空的回覆框只要求同一個 Agent 重送一次，沿用同一個截止時間與身分核對。
+ */
+export async function runTeamTurn(
+  agent: AgentRecord,
+  instruction: string,
+  herdr: OrchestrationPort,
+  timeoutMs: number,
+  lines: number,
+  context?: TeamTurnContext,
+  onBlocked?: (agent: AgentRecord) => void | Promise<void>,
+): Promise<TeamTurnResult> {
   const clock = context?.promptRetry?.clock ?? {
     now: () => Date.now(),
     sleep: (ms: number) => delay(ms),
@@ -79,13 +95,79 @@ export async function runTeamTurn(
   const deadline = clock.now() + timeoutMs;
   const signal = context?.signal;
   const check = () => signal?.throwIfAborted();
+  const turn: TurnState = {
+    clock,
+    deadline,
+    // ISSUE-066：剛啟動的 Agent 派工時還沒有 session，處理完第一個 prompt 後才被 Herdr 登記。
+    // 允許 session「第一次出現」（其餘身份欄位都沒變時），並記住它；之後換成別的值或消失仍是身份改變。
+    // 重送回合沿用同一個值。
+    expectedSession: agent.agent_session,
+    resendRequested: false,
+  };
+  const attempt = (resend: boolean) =>
+    runAttempt(
+      agent,
+      instruction,
+      herdr,
+      timeoutMs,
+      lines,
+      context,
+      onBlocked,
+      turn,
+      resend,
+    );
+  try {
+    const first = await attempt(false);
+    if (first !== EMPTY_FRAME) return first;
+    const second = await attempt(true);
+    // 重送回合遇到空框會直接丟錯，不會再回傳 EMPTY_FRAME。
+    if (second !== EMPTY_FRAME) return second;
+    throw new Error(`Agent ${agent.pane_id} completed without a report`);
+  } catch (error) {
+    // 只在訊息尾端補註記：錯誤型別與開頭不變，isTurnDeadlineError 等比對照舊。
+    if (turn.resendRequested && !signal?.aborted && isTurnDeadlineError(error))
+      (error as Error).message += ` (${RESEND_NOTE})`;
+    throw error;
+  }
+}
+
+interface TurnState {
+  clock: Clock;
+  deadline: number;
+  expectedSession: AgentRecord["agent_session"];
+  resendRequested: boolean;
+}
+
+/** 一次「送出提示、等本次回覆框」；每次呼叫都有自己的 nonce、baseline、transcript 與 hook 起點。 */
+async function runAttempt(
+  agent: AgentRecord,
+  instruction: string,
+  herdr: OrchestrationPort,
+  timeoutMs: number,
+  lines: number,
+  context: TeamTurnContext | undefined,
+  onBlocked: ((agent: AgentRecord) => void | Promise<void>) | undefined,
+  turn: TurnState,
+  resend: boolean,
+): Promise<TeamTurnResult | typeof EMPTY_FRAME> {
+  const { clock, deadline } = turn;
+  const signal = context?.signal;
+  const check = () => signal?.throwIfAborted();
   check();
+  const noReport = () =>
+    new Error(
+      `Agent ${agent.pane_id} completed without a report${resend ? ` (${RESEND_NOTE})` : ""}`,
+    );
+  const emptyFrame = (): typeof EMPTY_FRAME => {
+    if (resend) throw noReport();
+    return EMPTY_FRAME;
+  };
   const nonce = randomBytes(16).toString("hex");
   const begin = `BRIDGE_BEGIN_${nonce}`;
   const end = `BRIDGE_END_${nonce}`;
   // Deliberately describe END before BEGIN: an echoed prompt cannot form a frame.
   const prompt = [
-    instruction,
+    resend ? RESEND_INSTRUCTION : instruction,
     "Response transport: put your final answer inside the markers below. Do not emit these markers in commentary or tool output. Only emit the closing marker after all work and the final report are complete.",
     `Closing marker (last line): ${end}`,
     `Opening marker (first line): ${begin}`,
@@ -116,9 +198,6 @@ export async function runTeamTurn(
   check();
   const since = Date.now();
   const isCodex = Boolean(agent.agent?.toLowerCase().includes("codex"));
-  // ISSUE-066：剛啟動的 Agent 派工時還沒有 session，處理完第一個 prompt 後才被 Herdr 登記。
-  // 允許 session「第一次出現」（其餘身份欄位都沒變時），並記住它；之後換成別的值或消失仍是身份改變。
-  let expectedSession = agent.agent_session;
   const observedSession = async (): Promise<
     { kind: string; value: string } | undefined
   > => {
@@ -127,15 +206,15 @@ export async function runTeamTurn(
       // ISSUE-154：遠端 machine 的 Herdr 版本較舊時 pane 沒有 agent_session，但 pod 的 session hook 仍會回報
       // Stop 事件（帶 session id 與 `<machine>:` 前綴的 pane ID）。只在遠端 pane、Herdr 沒有 session、
       // 且是本回合開始後到達的 Stop 事件時採用，其他情況維持原行為。
-      if (!hasAgentSession(expectedSession)) {
+      if (!hasAgentSession(turn.expectedSession)) {
         if (!agent.machine) return undefined;
         const stop = hookEvents.stopForPane(agent.pane_id, since);
         return stop?.sessionId
           ? { kind: "id" as const, value: stop.sessionId }
           : undefined;
       }
-      // ISSUE-107：expectedSession 每次等待後都核對過，所以是回合內一致的 session。
-      const { kind, value } = expectedSession as {
+      // ISSUE-107：turn.expectedSession 每次等待後都核對過，所以是回合內一致的 session。
+      const { kind, value } = turn.expectedSession as {
         kind: string;
         value: string;
       };
@@ -148,16 +227,23 @@ export async function runTeamTurn(
   // ISSUE-089：codex 的回覆比 pane 可視高度長時，Herdr 的終端讀取只剩最後幾列，框會遺失；
   // rollout 檔有完整、未換行的最終訊息。沒有已知 session 時用 nonce 找到 rollout。
   let rolloutTriedAt = 0;
-  const hookFrame = (current: AgentRecord): string | undefined => {
+  // `paired`：兩個標記都在（只有這種空框會要求重送）。重送回合只認新標記之間的內容。
+  const hookFrame = (
+    current: AgentRecord,
+  ): { text: string; paired: boolean } | undefined => {
     const message = context?.hookFinal?.(current, since);
-    return message === undefined
+    if (message === undefined) return;
+    const paired = extractFrame(message, begin, end);
+    if (paired !== undefined) return { text: paired, paired: true };
+    if (resend) return;
+    const unopened = extractUnopenedFrame(message, begin, end);
+    return unopened === undefined
       ? undefined
-      : (extractFrame(message, begin, end) ??
-          extractUnopenedFrame(message, begin, end));
+      : { text: unopened, paired: false };
   };
   let transcript = await CodexTranscript.connect(agent, prompt);
   check();
-  const dispatchCheck = context?.beforeDispatch?.();
+  const dispatchCheck = resend ? undefined : context?.beforeDispatch?.();
   if (dispatchCheck) await dispatchCheck;
   check();
   // 優先使用 Herdr 的 atomic agent.prompt(wait=...)，確保發送與首次 settled
@@ -174,11 +260,15 @@ export async function runTeamTurn(
   let lastNotReady: HerdrError | undefined;
   const exhausted = () =>
     new Error(
-      `Waited ${(clock.now() - retryStarted) / 1000} seconds for Agent ${agent.pane_id}; first prompt was not delivered: ${lastNotReady!.message}`,
+      resend
+        ? `Agent ${agent.pane_id} completed without a report; report resend prompt was not delivered after ${(clock.now() - retryStarted) / 1000} seconds: ${lastNotReady!.message}`
+        : `Waited ${(clock.now() - retryStarted) / 1000} seconds for Agent ${agent.pane_id}; first prompt was not delivered: ${lastNotReady!.message}`,
     );
   const expiredBeforeDispatch = () =>
     new Error(
-      `Turn budget for Agent ${agent.pane_id} was used up before the first prompt was dispatched; nothing was sent`,
+      resend
+        ? `Timed out waiting for current response from ${agent.pane_id}; no verified completion (empty report frame, no time left to resend)`
+        : `Turn budget for Agent ${agent.pane_id} was used up before the first prompt was dispatched; nothing was sent`,
     );
   for (;;) {
     check();
@@ -188,6 +278,11 @@ export async function runTeamTurn(
     if (attemptCheck) await attemptCheck;
     check();
     if (clock.now() >= deadline) throw expiredBeforeDispatch();
+    if (resend && !turn.resendRequested) {
+      turn.resendRequested = true;
+      await context?.onReportResend?.();
+      check();
+    }
     try {
       promptSettled = herdr.promptAgentAndWait
         ? await herdr.promptAgentAndWait(
@@ -195,7 +290,9 @@ export async function runTeamTurn(
             prompt,
             // ISSUE-124：沒有重試過就維持回合上限 timeoutMs（契約是「等待上限＝timeoutMs」，不因為
             // 算出 deadline 之後過了幾毫秒而變成 timeoutMs-1）；重試之後才改用共享預算的剩餘時間。
-            lastNotReady ? Math.max(1, deadline - clock.now()) : timeoutMs,
+            lastNotReady || resend
+              ? Math.max(1, deadline - clock.now())
+              : timeoutMs,
           )
         : (await herdr.promptAgent(agent.pane_id, prompt), undefined);
       break;
@@ -254,12 +351,12 @@ export async function runTeamTurn(
       throw new Error(
         `Agent identity changed while waiting for ${agent.pane_id}`,
       );
-    if (!sameAgentSession(current.agent_session, expectedSession)) {
+    if (!sameAgentSession(current.agent_session, turn.expectedSession)) {
       if (
-        !hasAgentSession(expectedSession) &&
+        !hasAgentSession(turn.expectedSession) &&
         hasAgentSession(current.agent_session)
       )
-        expectedSession = current.agent_session;
+        turn.expectedSession = current.agent_session;
       else
         throw new Error(
           `Agent identity changed while waiting for ${agent.pane_id}`,
@@ -308,11 +405,10 @@ export async function runTeamTurn(
         transcript = undefined;
       }
       if (transcript?.turn.completed) {
-        const text =
-          extractFrame(transcript.turn.final, begin, end) ??
-          transcript.turn.final.trim();
-        if (!text)
-          throw new Error(`Agent ${agent.pane_id} completed without a report`);
+        const framed = extractFrame(transcript.turn.final, begin, end);
+        if (framed === "") return emptyFrame();
+        const text = framed ?? (resend ? "" : transcript.turn.final.trim());
+        if (!text) throw noReport();
         await context?.beforeComplete?.();
         check();
         return {
@@ -326,13 +422,15 @@ export async function runTeamTurn(
     if (["idle", "done"].includes(lastStatus) && !transcript?.turn.completed) {
       const fromHook = hookFrame(current);
       if (fromHook !== undefined) {
-        if (!fromHook)
-          throw new Error(`Agent ${agent.pane_id} completed without a report`);
+        if (!fromHook.text) {
+          if (fromHook.paired) return emptyFrame();
+          throw noReport();
+        }
         await context?.beforeComplete?.();
         check();
         return {
           state: "done",
-          text: fromHook,
+          text: fromHook.text,
           terminal: false,
           session: await observedSession(),
         };
@@ -356,10 +454,7 @@ export async function runTeamTurn(
           end,
         );
         if (text !== undefined) {
-          if (!text.trim())
-            throw new Error(
-              `Agent ${agent.pane_id} completed without a report`,
-            );
+          if (!text.trim()) return emptyFrame();
           // 畫面框可能被硬換行切斷；hook 事件通常稍後才到，寬限一下以優先使用它。
           if (context?.hookFinal) {
             const graceEnd = Math.min(deadline, clock.now() + HOOK_GRACE_MS);
@@ -372,12 +467,12 @@ export async function runTeamTurn(
               check();
               fromHook = hookFrame(current);
             }
-            if (fromHook?.trim()) {
+            if (fromHook?.text.trim()) {
               await context.beforeComplete?.();
               check();
               return {
                 state: "done",
-                text: fromHook,
+                text: fromHook.text,
                 terminal: false,
                 session: await observedSession(),
               };

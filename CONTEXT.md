@@ -197,7 +197,7 @@ ISSUE-127（2026-11-08，待實機驗收）：新增 role_assigned 固定模板�
 
 ## Team first prompt readiness (ISSUE-137, 2026-11-09)
 
-`src/team-turn.ts` retries only Herdr `agent_not_ready` for up to 15 seconds, within the turn budget and abort signal. Successful or stalled prompts are never resent. See [known issues](docs/known-issues.md) for source/tests and pending live acceptance；沒有實機驗證 pi 當 Lead。
+`src/team-turn.ts` retries only Herdr `agent_not_ready` for up to 15 seconds, within the turn budget and abort signal. Successful or stalled prompts are never resent; the only follow-up is a single report resend request when a completed turn has an empty marker frame (ISSUE-238). See [known issues](docs/known-issues.md) for source/tests and pending live acceptance；沒有實機驗證 pi 當 Lead。
 
 ## Card role assignments
 

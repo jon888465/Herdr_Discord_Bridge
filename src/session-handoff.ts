@@ -244,7 +244,13 @@ export class SessionHandoffRuntime {
           this.herdr,
           this.timeoutMs,
           160,
-          { taskId: id, phase: "planning" },
+          {
+            taskId: id,
+            phase: "planning",
+            onReportResend: () => {
+              this.store.update(id, "report_resend_requested", () => {});
+            },
+          },
         );
         if (result.state !== "done")
           throw new Error("destination blocked during read-only verification");
@@ -328,7 +334,13 @@ export class SessionHandoffRuntime {
           this.herdr,
           this.timeoutMs,
           160,
-          { taskId: id, phase: "synthesis" },
+          {
+            taskId: id,
+            phase: "synthesis",
+            onReportResend: () => {
+              this.store.update(id, "report_resend_requested", () => {});
+            },
+          },
         );
         if (result.state !== "done")
           throw new Error(

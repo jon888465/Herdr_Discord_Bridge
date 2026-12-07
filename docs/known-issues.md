@@ -2,7 +2,7 @@
 
 ## ISSUE-238：codex verify 把 `codingResult` 寫在回覆標記外，bridge 判「沒有報告」讓 task 失敗
 
-2026-12-07。狀態：**待調查**（1 次，修正方向未定）。
+2026-12-07。狀態：**已修正、待驗收**（發生 1 次；實機行為尚未驗證）。
 
 **使用者可見症狀：**卡 `REQ-20261207-issue237-cleanup-fallback` 的 autopick task 中，`verify-237b`（本機 codex gpt-6-luna）實際跑完四項檢查且都 exit 0，bridge 卻記 `Agent … completed without a report`，該指派失敗；驗收閘門因「目前版本沒有成功的 verify」讓整個 task 失敗、autopick 停下，即使 implement、review（複審 pass）都已完成。
 
@@ -10,9 +10,15 @@
 
 **預期行為：**合格的 verify 結果不應因標記位置被丟棄；或至少讓 Lead／使用者知道「有結果但格式不符」，而不是當成沒有報告。
 
-**未確認：**是否放寬為「標記之間為空、且標記前緊鄰一段可解析的 `codingResult` JSON 時採用它」（需防止誤取提示回顯或舊回覆），或改成在提示中更明確要求、遇到時自動要求重送一次。發生頻率（目前 1 次）。
+**根因（讀碼確認）：**`runTeamTurn` 的三個來源取到空框時都直接丟 `completed without a report`，沒有任何補救。Agent 為什麼把 JSON 寫在標記外**未確認**。
 
-**處理：**本次改為手動接手（重跑檢查後 commit、開 PR #438）。**下一步：**再發生時保留 rollout 與 hook 訊息；決定修正方向後補測試。
+**當次處理：**手動接手（重跑檢查後 commit、開 PR #438）。
+
+**修正（2026-12-07，行為契約見 `SPEC.md`）：**採用「要求重送」，不放寬解析。成對的空框會對同一個 Agent 以新 nonce 要求重送一次，沿用原截止時間與身分核對；重送仍失敗時錯誤訊息註明已要求重送。範圍：`src/team-turn.ts`；紀錄接在 Team 任務（`team-orchestration.ts`、`team-task-engine.ts`、`team-task-store.ts`）、`card review`／`card fix`（`main.ts`）與 handoff（`session-handoff.ts`）；`team-discuss.ts` 只把「重送提示送不出去」歸為時間限制。
+
+**測試（2026-12-07，本機 macOS）：**新增的 ISSUE-238 測試 22 項，套用在修正前的 `team-turn.ts` 上 20 項失敗，修正後全數通過；`npm run typecheck`、`npm run lint`（307 個 TypeScript 檔）通過；`npm test` 2509 項、2508 通過、0 失敗。
+
+**未驗證項目與限制：**沒有實機重現，執行中的 bridge 尚未重啟、沒有部署本修正。`team discuss` 與 console 直接提問沒有持久紀錄。卡片流程紀錄的事件由 `main.ts` 以固定文字寫入，沒有加進 `card-events.ts` 的型別模板。缺開頭標記等其他格式錯誤不在範圍。**下一步：**部署後下次發生時，確認有 `report_resend_requested` 紀錄且 task 繼續；在此之前保持待驗收。
 
 ## ISSUE-237：卡片 worktree 的 workspace 已被關閉時，`card cleanup` 直接失敗
 

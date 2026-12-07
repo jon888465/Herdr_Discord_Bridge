@@ -103,6 +103,7 @@ export type OrchestrationEvent = {
     | "plan_validated"
     | "plan_rejected"
     | "turn_dispatched"
+    | "report_resend_requested"
     | "turn_settled"
     | "task_started"
     | "plan_requested"
@@ -270,6 +271,13 @@ export async function runTeamTask(
         hookFinal: input.hookFinal,
         beforeDispatch: () =>
           emit({ type: "turn_dispatched", taskId: input.taskId, agent, phase }),
+        onReportResend: () =>
+          emit({
+            type: "report_resend_requested",
+            taskId: input.taskId,
+            agent,
+            phase,
+          }),
       },
       input.onQuestion
         ? (current) => input.onQuestion!(current, phase)
@@ -727,6 +735,14 @@ async function runAssignment(
                 cleanupReason = "uncertain";
               }
             : undefined,
+        onReportResend: () =>
+          emit({
+            type: "report_resend_requested",
+            taskId: input.taskId,
+            agent: worker,
+            phase: "assignment",
+            assignmentId: assignment.id,
+          }),
         beforeDispatch: input.roleSnapshot
           ? async () => {
               await input.validateRoleActor?.(worker);

@@ -95,6 +95,12 @@ export interface DurableTeamTask {
   finishedAt?: string;
   synthesis?: string;
   detail?: string;
+  /** ISSUE-238：要求 Agent 重送報告的紀錄。 */
+  reportResends?: Array<{
+    at: string;
+    phase: "planning" | "assignment" | "synthesis";
+    assignmentId?: string;
+  }>;
   /** Absent on general team ask and on schema v1/v2 journals. */
   codingMode?: true;
   coding?: CodingTaskState;

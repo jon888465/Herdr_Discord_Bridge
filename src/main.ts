@@ -1048,6 +1048,8 @@ export async function handleCommand(
                         hookEvents,
                       ),
                       observeSession: true,
+                      onReportResend: () =>
+                        recordCardReportResend(card.id, "fix", options.round),
                       ...(hasRoleGuard()
                         ? {
                             beforePromptAttempt: async () => {
@@ -1154,6 +1156,8 @@ export async function handleCommand(
                         hookEvents,
                       ),
                       observeSession: true,
+                      onReportResend: () =>
+                        recordCardReportResend(card.id, "review", options.round),
                       ...(hasRoleGuard()
                         ? {
                             beforePromptAttempt: async () => {
@@ -2805,6 +2809,26 @@ async function reportTeamTask(
   await runtime.discord.reply(
     context.message,
     `${agentHeaderFor(lead)}\n**Team Task ${result.state}** · \`${taskId}\`\n\n${[...warnings, result.synthesis || result.detail || "(no synthesis)"].join("\n\n")}`,
+  );
+}
+
+/** ISSUE-238：card review／fix 沒有 assignment id，記 phase 與輪次供統計。 */
+function recordCardReportResend(
+  cardId: string,
+  phase: "review" | "fix",
+  round: number,
+): void {
+  recordRoleSafely(() =>
+    new CardStore(join(stateDirectory(), "cards"), {
+      maxFileBytes: LEDGER_MAX_FILE_BYTES,
+    }).appendLog(cardId, [
+      {
+        event: "report_resend_requested",
+        time: new Date().toISOString().replace(/\.\d{3}Z$/, "Z"),
+        eventId: `resend-${randomUUID()}`,
+        text: `已要求重送報告：phase=${phase}，第 ${round} 輪`,
+      },
+    ]),
   );
 }
 

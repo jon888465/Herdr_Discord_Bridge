@@ -663,6 +663,16 @@ export class TeamTaskEngine {
           assignment!.agent = structuredClone(event.agent!);
           assignment!.continuity = event.detail;
           break;
+        case "report_resend_requested":
+          // ISSUE-238：留下發生紀錄供統計，不改變任何狀態。
+          (task.reportResends ??= []).push({
+            at: new Date().toISOString(),
+            phase: event.phase!,
+            ...(event.assignmentId
+              ? { assignmentId: event.assignmentId }
+              : {}),
+          });
+          break;
         case "turn_dispatched":
           task.turns.push({
             agent: structuredClone(event.agent!),
