@@ -1048,6 +1048,11 @@ export async function handleCommand(
                         hookEvents,
                       ),
                       observeSession: true,
+                      onReportResend: cardReportResendRecorder(
+                        card.id,
+                        "fix",
+                        options.round,
+                      ),
                       ...(hasRoleGuard()
                         ? {
                             beforePromptAttempt: async () => {
@@ -1154,6 +1159,11 @@ export async function handleCommand(
                         hookEvents,
                       ),
                       observeSession: true,
+                      onReportResend: cardReportResendRecorder(
+                        card.id,
+                        "review",
+                        options.round,
+                      ),
                       ...(hasRoleGuard()
                         ? {
                             beforePromptAttempt: async () => {
@@ -2806,6 +2816,28 @@ async function reportTeamTask(
     context.message,
     `${agentHeaderFor(lead)}\n**Team Task ${result.state}** · \`${taskId}\`\n\n${[...warnings, result.synthesis || result.detail || "(no synthesis)"].join("\n\n")}`,
   );
+}
+
+/** ISSUE-238：card review／fix 沒有 assignment id，記 phase 與輪次供統計。 */
+export function cardReportResendRecorder(
+  cardId: string,
+  phase: "review" | "fix",
+  round: number,
+  cardsDirectory = join(stateDirectory(), "cards"),
+): () => void {
+  return () =>
+    recordRoleSafely(() =>
+      new CardStore(cardsDirectory, {
+        maxFileBytes: LEDGER_MAX_FILE_BYTES,
+      }).appendLog(cardId, [
+        {
+          event: "report_resend_requested",
+          time: new Date().toISOString().replace(/\.\d{3}Z$/, "Z"),
+          eventId: `resend-${randomUUID()}`,
+          text: `已要求重送報告：phase=${phase}，第 ${round} 輪`,
+        },
+      ]),
+    );
 }
 
 /** Reuse CLI identification; the event validator rejects invalid identity facts. */

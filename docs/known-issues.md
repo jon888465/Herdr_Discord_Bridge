@@ -1,8 +1,20 @@
 # Known Issues
 
+## ISSUE-239：fixer 推上新 commit 後，loop 立刻 review，因「讀取期間 PR 有新的 commit」停下
+
+2026-12-07。狀態：**待調查**（同一張卡連續 2 次，根因未確認）。
+
+**使用者可見症狀：**卡 `REQ-20261207-issue238-report-resend`（PR #442）的 loop 在 fixer 第 1 圈（06:29:22 UTC，head `f2c000c`）與第 2 圈（06:35:45 UTC，head `83bd20d`）推上新 commit 後，幾秒內就停下：`loop_stopped`「review 條件、版本條件未滿足」，原因「review 沒有進行：讀取期間 PR 有新的 commit，這次取得的內容對不上單一 head；請重新執行」。autopick 因此判失敗（`autopick_stopped`）。兩次都由人手動 `card loop <card> --merge` 重跑後正常進入下一輪 review。
+
+**預期行為：**fixer 推上的 commit 是 loop 自己造成的預期變化；review 應等 GitHub 的 PR 資料反映新 head 後再讀，或在對不上時自動重讀，而不是停下要人重跑。
+
+**推測（未確認）：**推送後 GitHub 的 PR head／diff 需要時間更新，review 讀 PR 時不同 API 回應的 head 不一致。
+
+**下一步：**讀 loop 從 fix 到 review 的銜接與「對不上單一 head」的判斷，確認是否缺等待或重試；再發生時記錄推送與讀取的時間差。
+
 ## ISSUE-238：codex verify 把 `codingResult` 寫在回覆標記外，bridge 判「沒有報告」讓 task 失敗
 
-2026-12-07。狀態：**待調查**（1 次，修正方向未定）。
+2026-12-07。狀態：**已修正、待驗收**（發生 1 次；實機行為尚未驗證）。
 
 **使用者可見症狀：**卡 `REQ-20261207-issue237-cleanup-fallback` 的 autopick task 中，`verify-237b`（本機 codex gpt-6-luna）實際跑完四項檢查且都 exit 0，bridge 卻記 `Agent … completed without a report`，該指派失敗；驗收閘門因「目前版本沒有成功的 verify」讓整個 task 失敗、autopick 停下，即使 implement、review（複審 pass）都已完成。
 
@@ -10,9 +22,17 @@
 
 **預期行為：**合格的 verify 結果不應因標記位置被丟棄；或至少讓 Lead／使用者知道「有結果但格式不符」，而不是當成沒有報告。
 
-**未確認：**是否放寬為「標記之間為空、且標記前緊鄰一段可解析的 `codingResult` JSON 時採用它」（需防止誤取提示回顯或舊回覆），或改成在提示中更明確要求、遇到時自動要求重送一次。發生頻率（目前 1 次）。
+**根因（讀碼確認）：**`runTeamTurn` 的三個來源取到空框時都直接丟 `completed without a report`，沒有任何補救。Agent 為什麼把 JSON 寫在標記外**未確認**。
 
-**處理：**本次改為手動接手（重跑檢查後 commit、開 PR #438）。**下一步：**再發生時保留 rollout 與 hook 訊息；決定修正方向後補測試。
+**當次處理：**手動接手（重跑檢查後 commit、開 PR #438）。
+
+**修正（2026-12-07，行為契約見 `SPEC.md`）：**採用「要求重送」，不放寬解析。成對的空框會對同一個 Agent 以新 nonce 要求重送一次，沿用原截止時間與身分核對；重送仍失敗時錯誤訊息註明已要求重送。範圍：`src/team-turn.ts`；紀錄接在 Team 任務（`team-orchestration.ts`、`team-task-engine.ts`、`team-task-store.ts`）、`card review`／`card fix`（`main.ts`）與 handoff（`session-handoff.ts`）；`team-discuss.ts` 只把「重送提示送不出去」歸為時間限制。
+
+**PR #442 的 review（2026-12-07）：**PR 階段 reviewer（本機 codex gpt-6.2-sol）三輪共 13 筆發現。第 1、2 輪（F1–F8：重送前的身分與 session 核對、blocked／unknown 的處理順序、紀錄時機、截止時間）由 fixer 修正；第 3 輪（F9–F13）達 review 上限，改人工修正：重送改用只送出的 `promptAgent`，送達後立刻記錄，之後的等待可中斷（F10、F11）；期限內讀到的終端框不因 hook 寬限碰到截止時間而判逾時（F9，與 F4「讀取越過截止時間不得結案」並存）；Herdr 沒有 session 時以空框回合 Stop hook 的 session 核對重送回合（F12）；本段測試紀錄更新（F13）。
+
+**測試（2026-12-07，本機 macOS）：**初版：新增的 ISSUE-238 測試 22 項，套用在修正前的 `team-turn.ts` 上 20 項失敗，修正後全數通過；`npm run typecheck`、`npm run lint`（307 個 TypeScript 檔）通過；`npm test` 2509 項、2508 通過、0 失敗。**第 3 輪人工修正後（2026-12-07，本機 macOS）：**ISSUE-238 測試共 42 項（`team-turn` 41、`team-orchestration` 1，含參數化案例）；新增與改寫的 8 項套用在第 2 輪版本（`83bd20d`）上失敗，修正後全數通過，`team-turn` 測試檔連跑 10 次 0 失敗；`npm run typecheck`、`npm run lint`（307 個 TypeScript 檔）通過；`npm test` 2529 項、2528 通過、0 失敗、1 略過。
+
+**未驗證項目與限制：**沒有實機重現，執行中的 bridge 尚未重啟、沒有部署本修正。`team discuss` 與 console 直接提問沒有持久紀錄。卡片流程紀錄的事件由 `main.ts` 以固定文字寫入，沒有加進 `card-events.ts` 的型別模板。缺開頭標記等其他格式錯誤不在範圍。**下一步：**部署後下次發生時，確認有 `report_resend_requested` 紀錄且 task 繼續；在此之前保持待驗收。
 
 ## ISSUE-237：卡片 worktree 的 workspace 已被關閉時，`card cleanup` 直接失敗
 

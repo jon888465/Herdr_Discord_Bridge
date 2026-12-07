@@ -644,7 +644,7 @@ async function runDiscussion(
         isTurnDeadlineError(error) ||
         signal.reason === DEADLINE ||
         (error instanceof Error &&
-          /timed out|Turn budget for Agent|first prompt was not delivered/i.test(
+          /timed out|Turn budget for Agent|first prompt was not delivered|report resend prompt was not delivered/i.test(
             error.message,
           ));
       if (timedOut) limits.add("time");

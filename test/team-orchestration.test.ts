@@ -1359,3 +1359,76 @@ test("ISSUE-224: repairJsonStrings 不動合法 JSON，陣列裡的字串元素�
   // 結構真的壞掉就修不起來，由呼叫端拒絕。
   assert.throws(() => JSON.parse(repairJsonStrings('{"a": "x", "b"')));
 });
+
+test("ISSUE-238 a report resend is recorded in the task journal with the assignment id or phase", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "report-resend-"));
+  try {
+    const store = new TeamTaskStore(join(dir, "tasks"));
+    const prompts: Array<[string, string]> = [];
+    const count = (pane: string) =>
+      prompts.filter(([target]) => target === pane).length;
+    const port: OrchestrationPort & {
+      listAgentsWithWorkspaceNames(): Promise<AgentRecord[]>;
+      cancelAgent(target: string): Promise<void>;
+    } = {
+      async promptAgent(target, prompt) {
+        prompts.push([target, prompt]);
+      },
+      async waitAgent(target) {
+        return {
+          ...(target === lead.pane_id ? lead : workerA),
+          agent_status: "done",
+        };
+      },
+      async readAgent(target) {
+        const prompt = latestPrompt(prompts, target);
+        // Worker 的第一次回覆與 Lead 彙整的第一次回覆都是空的框。
+        if (target !== lead.pane_id)
+          return framed(prompt, count(target) === 1 ? "" : "Worker complete");
+        return framed(
+          prompt,
+          count(target) === 1
+            ? '{"assignments":[{"id":"work","workerPaneId":"w2:p6","instruction":"Inspect"}]}'
+            : count(target) === 2
+              ? ""
+              : "Synthesis complete",
+        );
+      },
+      async listAgentsWithWorkspaceNames() {
+        return [lead, workerA];
+      },
+      async cancelAgent() {},
+    };
+    const events: OrchestrationEvent[] = [];
+    const engine = new TeamTaskEngine(store, port, new Set());
+    const result = await engine.run(
+      { taskId: "resend", prompt: "Inspect", lead, workers: [workerA] },
+      (event) => events.push(event),
+    );
+    assert.equal(result.state, "completed");
+    const expected = [
+      { phase: "assignment", assignmentId: "work" },
+      { phase: "synthesis" },
+    ];
+    assert.deepEqual(
+      store.get("resend").reportResends?.map(({ at: _at, ...rest }) => rest),
+      expected,
+    );
+    assert.equal(
+      store
+        .events("resend")
+        .filter((e) => e.type === "report_resend_requested").length,
+      2,
+    );
+    assert.equal(
+      events.filter((e) => e.type === "turn_dispatched").length,
+      3,
+    );
+    assert.equal(
+      new TeamTaskStore(join(dir, "tasks")).get("resend").reportResends?.length,
+      2,
+    );
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

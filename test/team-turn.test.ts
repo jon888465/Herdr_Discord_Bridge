@@ -1,11 +1,19 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import {
+  appendFileSync,
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { CardStore } from "../src/card-store.js";
+import { cardReportResendRecorder } from "../src/main.js";
 import { HerdrError } from "../src/herdr.js";
 import { hookEvents } from "../src/hook-events.js";
-import { runTeamTurn } from "../src/team-turn.js";
+import { isTurnDeadlineError, runTeamTurn } from "../src/team-turn.js";
 import type { OrchestrationPort } from "../src/team-orchestration.js";
 import type { AgentRecord } from "../src/types.js";
 
@@ -350,13 +358,20 @@ const runObserving = (agent: AgentRecord, waits: AgentRecord[]) =>
 test("a codex Agent's session comes from the caller's finder when one is provided, and the finder gets this turn's nonce", async () => {
   const codex = { ...base, agent: "codex" };
   const seen: Array<{ nonce: string; since: number }> = [];
-  const result = await runTeamTurn(codex, "work", fakePort([{ ...codex }]), 2_000, 20, {
-    ...observing,
-    findCodexSession: async (nonce, since) => {
-      seen.push({ nonce, since });
-      return { kind: "id", value: "remote-session" };
+  const result = await runTeamTurn(
+    codex,
+    "work",
+    fakePort([{ ...codex }]),
+    2_000,
+    20,
+    {
+      ...observing,
+      findCodexSession: async (nonce, since) => {
+        seen.push({ nonce, since });
+        return { kind: "id", value: "remote-session" };
+      },
     },
-  });
+  );
   assert.deepEqual(result.session, { kind: "id", value: "remote-session" });
   assert.equal(seen.length > 0, true);
   assert.match(seen[0]!.nonce, /^[a-f0-9]{16,}$/);
@@ -365,10 +380,17 @@ test("a codex Agent's session comes from the caller's finder when one is provide
 
 test("a codex Agent's session stays unknown when the provided finder finds none", async () => {
   const codex = { ...base, agent: "codex" };
-  const result = await runTeamTurn(codex, "work", fakePort([{ ...codex }]), 2_000, 20, {
-    ...observing,
-    findCodexSession: async () => undefined,
-  });
+  const result = await runTeamTurn(
+    codex,
+    "work",
+    fakePort([{ ...codex }]),
+    2_000,
+    20,
+    {
+      ...observing,
+      findCodexSession: async () => undefined,
+    },
+  );
   assert.equal(result.session, undefined);
 });
 
@@ -593,19 +615,42 @@ test("shared hook lookup falls back to screen for missing messages and never rea
 test("remote hook lookup falls back from missing session event to machine-prefixed pane", async () => {
   const { createTurnHookFinal } = await import("../src/turn-hook-final.js");
   const calls: string[] = [];
-  const fn = createTurnHookFinal({ claude: "auto" }, {
-    stopSince: (session) => { calls.push(`session:${session}`); return undefined; },
-    stopForPane: (pane) => { calls.push(`pane:${pane}`); return { message: "hook plan" } as never; },
-  });
-  const agent = { ...base, agent: "claude", pane_id: "pod:w1:p1", agent_session: { kind: "id", value: "s1" } };
+  const fn = createTurnHookFinal(
+    { claude: "auto" },
+    {
+      stopSince: (session) => {
+        calls.push(`session:${session}`);
+        return undefined;
+      },
+      stopForPane: (pane) => {
+        calls.push(`pane:${pane}`);
+        return { message: "hook plan" } as never;
+      },
+    },
+  );
+  const agent = {
+    ...base,
+    agent: "claude",
+    pane_id: "pod:w1:p1",
+    agent_session: { kind: "id", value: "s1" },
+  };
   assert.equal(fn(agent, 1), "hook plan");
   assert.deepEqual(calls, ["session:s1", "pane:pod:w1:p1"]);
 
   calls.length = 0;
-  const matched = createTurnHookFinal({ claude: "auto" }, {
-    stopSince: (session) => { calls.push(`session:${session}`); return { message: "session plan" } as never; },
-    stopForPane: (pane) => { calls.push(`pane:${pane}`); return { message: "pane plan" } as never; },
-  });
+  const matched = createTurnHookFinal(
+    { claude: "auto" },
+    {
+      stopSince: (session) => {
+        calls.push(`session:${session}`);
+        return { message: "session plan" } as never;
+      },
+      stopForPane: (pane) => {
+        calls.push(`pane:${pane}`);
+        return { message: "pane plan" } as never;
+      },
+    },
+  );
   assert.equal(matched(agent, 1), "session plan");
   assert.deepEqual(calls, ["session:s1"]);
 });
@@ -855,9 +900,7 @@ test("a turn that times out logs one diagnostics line with counts only and keeps
     waitAgent: async () => ({ ...base, agent_status: "done" }),
     // 只有 BEGIN、沒有 END：取不到框，會一路等到逾時。
     readAgent: async () =>
-      prompt
-        ? `${prompt.match(/BRIDGE_BEGIN_[a-f0-9]+/)![0]}\n${secret}`
-        : "",
+      prompt ? `${prompt.match(/BRIDGE_BEGIN_[a-f0-9]+/)![0]}\n${secret}` : "",
   };
   await assert.rejects(
     runTeamTurn(base, "plan", port, 250, 20, {
@@ -898,3 +941,677 @@ test("a turn that completes normally logs no diagnostics", async (t) => {
     0,
   );
 });
+
+// ISSUE-238：回合完成、標記成對但中間是空的時，要求同一個 Agent 以新的標記重送一次。
+const REPORT = '{"codingResult":{"kind":"verify","commands":[]}}';
+const RESENT = /report resend was already requested/;
+const markers = (prompt: string) => ({
+  begin: prompt.match(/BRIDGE_BEGIN_[a-f0-9]+/)![0],
+  end: prompt.match(/BRIDGE_END_[a-f0-9]+/)![0],
+});
+const framedBy = (prompt: string, body: string) =>
+  `${markers(prompt).begin}\n${body}\n${markers(prompt).end}`;
+/** 實機樣本的形狀：JSON 寫在標記之前，兩個標記之間是空的。 */
+const outside = (prompt: string) => `${REPORT}\n${framedBy(prompt, "  ")}`;
+
+/** `reply(n, prompts)`：第 n 次送出之後，畫面上看到的內容。 */
+function resendPort(
+  reply: (n: number, prompts: string[]) => string,
+  agent: AgentRecord = base,
+) {
+  const prompts: string[] = [];
+  const port: OrchestrationPort = {
+    promptAgent: async (_target, text) => {
+      prompts.push(text);
+    },
+    waitAgent: async () => ({ ...agent, agent_status: "done" }),
+    readAgent: async () =>
+      prompts.length ? reply(prompts.length, prompts) : "",
+  };
+  return { port, prompts };
+}
+const emptyThenFilled = (n: number, prompts: string[]) =>
+  n === 1 ? outside(prompts[0]!) : framedBy(prompts[1]!, "resent report");
+
+function assertResendPrompt(prompts: string[]) {
+  assert.equal(prompts.length, 2);
+  const [first, second] = prompts as [string, string];
+  assert.notEqual(markers(first).begin, markers(second).begin);
+  assert.ok(!second.includes(markers(first).begin));
+  assert.ok(!second.includes(markers(first).end));
+  assert.ok(
+    second.indexOf(markers(second).end) < second.indexOf(markers(second).begin),
+  );
+  assert.match(second, /FULL report/);
+}
+
+test("ISSUE-238 an empty screen frame is resent once and the resent content is used", async () => {
+  const { port, prompts } = resendPort(emptyThenFilled);
+  let requested = 0,
+    dispatched = 0,
+    validated = 0;
+  const result = await runTeamTurn(base, "verify", port, 2_000, 20, {
+    onReportResend: () => {
+      requested++;
+    },
+    beforeDispatch: () => {
+      dispatched++;
+    },
+    beforePromptAttempt: () => {
+      validated++;
+    },
+  });
+  assert.equal(result.text, "resent report");
+  assert.equal(result.terminal, true);
+  assert.deepEqual([requested, dispatched, validated], [1, 1, 2]);
+  assertResendPrompt(prompts);
+});
+
+test("ISSUE-238 an empty hook frame is resent; the hook lookup restarts and old messages are ignored", async () => {
+  const { port, prompts } = resendPort(() => "");
+  const since: number[] = [];
+  let stale = 0;
+  const result = await runTeamTurn(base, "verify", port, 3_000, 20, {
+    hookFinal: (_agent, from) => {
+      since[prompts.length - 1] ??= from;
+      if (prompts.length === 1) return outside(prompts[0]!);
+      // 重送後 hook 先給舊訊息（舊標記），之後才是新的回覆。
+      return ++stale < 3
+        ? framedBy(prompts[0]!, "old report")
+        : framedBy(prompts[1]!, "resent report");
+    },
+  });
+  assert.equal(result.text, "resent report");
+  assert.equal(result.terminal, false);
+  assert.ok(since[1]! >= since[0]!);
+  assertResendPrompt(prompts);
+});
+
+for (const mode of ["known", "registered", "missing", "replaced"] as const) {
+  test(`ISSUE-238 checks the session from an empty rollout before resending (${mode})`, async () => {
+    const home = mkdtempSync(join(tmpdir(), "codex-resend-"));
+    const previous = process.env.CODEX_HOME;
+    process.env.CODEX_HOME = home;
+    const id = "01a1a9e0-0000-7000-8000-000000000238";
+    const codex: AgentRecord = {
+      ...base,
+      agent: "codex",
+      ...(mode === "known" ? { agent_session: session(id) } : {}),
+    };
+    const day = join(home, "sessions", "2026", "12", "07");
+    mkdirSync(day, { recursive: true });
+    const file = join(day, `rollout-2026-12-07T10-00-00-${id}.jsonl`);
+    const replacement = join(
+      day,
+      "rollout-2026-12-07T10-00-00-01a1a9e0-0000-7000-8000-000000000239.jsonl",
+    );
+    writeFileSync(file, "");
+    const { port, prompts } = resendPort(
+      () => "› Ask Codex to do anything",
+      codex,
+    );
+    let waits = 0;
+    port.waitAgent = async () => ({
+      ...codex,
+      ...(++waits >= 2 && mode === "registered"
+        ? { agent_session: session(id) }
+        : {}),
+      agent_status: "done",
+    });
+    const send = port.promptAgent;
+    port.promptAgent = async (target, text) => {
+      await send(target, text);
+      const turn = `t${prompts.length}`;
+      const event = (payload: object) =>
+        JSON.stringify({ type: "event_msg", payload }) + "\n";
+      appendFileSync(
+        mode === "replaced" && prompts.length === 2 ? replacement : file,
+        event({ type: "task_started", turn_id: turn }) +
+          event({ type: "user_message", message: text }) +
+          event({
+            type: "agent_message",
+            phase: "final_answer",
+            message:
+              prompts.length === 1
+                ? outside(text)
+                : framedBy(text, "resent report"),
+          }) +
+          event({ type: "task_complete", turn_id: turn }),
+      );
+    };
+    const found: string[] = [];
+    try {
+      const report = runTeamTurn(codex, "verify", port, 5_000, 20, {
+        observeSession: true,
+        findCodexSession: async (nonce) => {
+          found.push(nonce);
+          return { kind: "id", value: id };
+        },
+      });
+      if (mode === "missing" || mode === "replaced") {
+        await assert.rejects(report, /Agent identity changed/);
+        assert.equal(prompts.length, 1);
+        return;
+      }
+      const result = await report;
+      assert.equal(result.text, "resent report");
+      assert.equal(result.terminal, false);
+      assertResendPrompt(prompts);
+      assert.deepEqual(found, [markers(prompts[1]!).begin.slice(13)]);
+    } finally {
+      if (previous === undefined) delete process.env.CODEX_HOME;
+      else process.env.CODEX_HOME = previous;
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+}
+
+test("ISSUE-238 a second empty frame fails distinguishably and is never resent again", async () => {
+  const { port, prompts } = resendPort((n, all) => outside(all[n - 1]!));
+  await assert.rejects(
+    runTeamTurn(base, "verify", port, 2_000, 20),
+    /completed without a report \(report resend was already requested\)/,
+  );
+  assert.equal(prompts.length, 2);
+});
+
+for (const [name, second] of [
+  ["only the old frame", (p: string[]) => framedBy(p[0]!, "old report")],
+  ["JSON without markers", () => REPORT],
+  ["only the closing marker", (p: string[]) => `x\n${markers(p[1]!).end}`],
+  ["only the prompt echo", (p: string[]) => p[1]!.replace("verify", "")],
+] as const) {
+  test(`ISSUE-238 a resend answered with ${name} times out as a turn deadline`, async (t) => {
+    t.mock.method(console, "warn", () => {});
+    const { port, prompts } = resendPort((n, all) =>
+      n === 1 ? outside(all[0]!) : second(all),
+    );
+    await assert.rejects(
+      runTeamTurn(base, "verify", port, 300, 20),
+      (error: Error) =>
+        isTurnDeadlineError(error) && RESENT.test(error.message),
+    );
+    assert.equal(prompts.length, 2);
+  });
+}
+
+test("ISSUE-238 a resent hook reply without an opening marker is not relaxed", async (t) => {
+  t.mock.method(console, "warn", () => {});
+  const { port, prompts } = resendPort(() => "");
+  await assert.rejects(
+    runTeamTurn(base, "verify", port, 300, 20, {
+      hookFinal: () =>
+        prompts.length === 1
+          ? outside(prompts[0]!)
+          : `${REPORT}\n${markers(prompts[1]!).end}`,
+    }),
+    RESENT,
+  );
+});
+
+test("ISSUE-238 a non-empty frame is not resent", async () => {
+  const { port, prompts } = resendPort((_n, all) => framedBy(all[0]!, "ok"));
+  let requested = 0;
+  const result = await runTeamTurn(base, "verify", port, 2_000, 20, {
+    onReportResend: () => {
+      requested++;
+    },
+  });
+  assert.equal(result.text, "ok");
+  assert.deepEqual([prompts.length, requested], [1, 0]);
+});
+
+for (const [name, change, expected] of [
+  ["terminal change", { terminal_id: "t-2" }, /Agent identity changed/],
+  ["pane change", { pane_id: "w17:p9" }, /Agent identity changed/],
+  ["session change", { agent_session: session("s2") }, /identity changed/],
+  ["unknown", { agent_status: "unknown" }, /ended in unknown/],
+] as const) {
+  test(`ISSUE-238 ${name} while waiting for the resend fails as before`, async () => {
+    const known = { ...base, agent_session: session("s1") };
+    const { port, prompts } = resendPort(emptyThenFilled, known);
+    port.waitAgent = async () =>
+      prompts.length === 1 ? known : ({ ...known, ...change } as AgentRecord);
+    await assert.rejects(
+      runTeamTurn(known, "verify", port, 2_000, 20),
+      expected,
+    );
+    assert.equal(prompts.length, 2);
+  });
+}
+
+test("ISSUE-238 blocked and abort while waiting for the resend follow the existing rules", async () => {
+  const blocked = resendPort(emptyThenFilled);
+  blocked.port.waitAgent = async () => ({
+    ...base,
+    agent_status: blocked.prompts.length === 1 ? "done" : "blocked",
+  });
+  assert.equal(
+    (await runTeamTurn(base, "verify", blocked.port, 2_000, 20)).state,
+    "blocked",
+  );
+
+  const aborted = resendPort(emptyThenFilled);
+  const controller = new AbortController();
+  aborted.port.waitAgent = async () => {
+    if (aborted.prompts.length === 2) controller.abort(new Error("cancelled"));
+    return base;
+  };
+  await assert.rejects(
+    runTeamTurn(base, "verify", aborted.port, 2_000, 20, {
+      signal: controller.signal,
+    }),
+    /cancelled/,
+  );
+});
+
+for (const atomic of [false, true]) {
+  test(`ISSUE-238 checks the tracked session before each resend dispatch (atomic=${atomic})`, async () => {
+    const registered = { ...base, agent_session: session("original") };
+    const replacement = { ...base, agent_session: session("replacement") };
+    const { port, prompts } = resendPort(emptyThenFilled, registered);
+    let live = registered;
+    const read = port.readAgent;
+    port.readAgent = async (...args) => {
+      const output = await read(...args);
+      if (prompts.length === 1) live = replacement;
+      return output;
+    };
+    port.waitAgent = async () => live;
+    if (atomic) {
+      port.promptAgentAndWait = async (target, text) => {
+        await port.promptAgent(target, text);
+        return live;
+      };
+    }
+    let requested = 0;
+    await assert.rejects(
+      runTeamTurn(base, "verify", port, 2_000, 20, {
+        onReportResend: () => {
+          requested++;
+        },
+      }),
+      /Agent identity changed/,
+    );
+    assert.deepEqual([prompts.length, requested], [1, 0]);
+  });
+}
+
+test("ISSUE-238 checks the session again after a rejected resend dispatch", async () => {
+  const agent = { ...base, agent_session: session("original") };
+  const { port, prompts } = resendPort(emptyThenFilled, agent);
+  let live = agent;
+  let attempts = 0;
+  port.waitAgent = async () => live;
+  const send = port.promptAgent;
+  port.promptAgent = async (target, prompt) => {
+    if (++attempts === 2) {
+      live = { ...agent, agent_session: session("replacement") };
+      throw new HerdrError("agent.prompt", "agent_not_ready", "not ready");
+    }
+    await send(target, prompt);
+  };
+  await assert.rejects(
+    runTeamTurn(agent, "verify", port, 2_000, 20, {
+      promptRetry: { clock: retryClock() },
+    }),
+    /Agent identity changed/,
+  );
+  assert.equal(attempts, 2);
+  assert.equal(prompts.length, 1);
+});
+
+for (const change of [
+  { terminal_id: "replacement" },
+  { agent_session: session("replacement") },
+]) {
+  test(`ISSUE-238 rejects a changed ${Object.keys(change)[0]} even when the resend settles blocked`, async () => {
+    const agent = { ...base, agent_session: session("original") };
+    const { port, prompts } = resendPort(emptyThenFilled, agent);
+    port.promptAgentAndWait = async (target, text) => {
+      await port.promptAgent(target, text);
+      return agent;
+    };
+    port.waitAgent = async () =>
+      prompts.length === 1
+        ? agent
+        : { ...agent, ...change, agent_status: "blocked" };
+    await assert.rejects(
+      runTeamTurn(agent, "verify", port, 2_000, 20),
+      /Agent identity changed/,
+    );
+    assert.equal(prompts.length, 2);
+  });
+}
+
+test("ISSUE-238 records after dispatch and still enforces the original deadline", async () => {
+  const clock = retryClock();
+  const { port, prompts } = resendPort(emptyThenFilled);
+  port.promptAgentAndWait = async (target, text) => {
+    await port.promptAgent(target, text);
+    return base;
+  };
+  await assert.rejects(
+    runTeamTurn(base, "verify", port, 100, 20, {
+      promptRetry: { clock },
+      onReportResend: async () => {
+        assert.equal(prompts.length, 2);
+        await clock.sleep(100);
+      },
+    }),
+    RESENT,
+  );
+  assert.equal(prompts.length, 2);
+});
+
+for (const late of ["wait", "read"] as const) {
+  test(`ISSUE-238 rejects a complete resend after the original deadline during ${late}`, async () => {
+    const clock = retryClock();
+    const { port, prompts } = resendPort(emptyThenFilled);
+    const wait = port.waitAgent;
+    port.waitAgent = async (...args) => {
+      if (prompts.length === 2 && late === "wait") await clock.sleep(100);
+      return wait(...args);
+    };
+    const read = port.readAgent;
+    port.readAgent = async (...args) => {
+      if (prompts.length === 2 && late === "read") await clock.sleep(100);
+      return read(...args);
+    };
+    await assert.rejects(
+      runTeamTurn(base, "verify", port, 100, 20, {
+        promptRetry: { clock },
+      }),
+      (error: Error) =>
+        isTurnDeadlineError(error) && RESENT.test(error.message),
+    );
+    assert.equal(prompts.length, 2);
+  });
+}
+
+test("ISSUE-238 the resend only gets what is left of the original deadline", async (t) => {
+  t.mock.method(console, "warn", () => {});
+  const clock = retryClock();
+  const { port, prompts } = resendPort(emptyThenFilled);
+  const budgets: number[] = [];
+  let atomic = 0;
+  port.promptAgentAndWait = async (_target, text, timeout) => {
+    atomic++;
+    await port.promptAgent(_target, text);
+    budgets.push(timeout);
+    await clock.sleep(60);
+    return base;
+  };
+  const waits: number[] = [];
+  port.waitAgent = async (_target, _statuses, timeout) => {
+    waits.push(timeout ?? -1);
+    if (prompts.length === 2) await clock.sleep(60);
+    return { ...base, agent_status: "done" };
+  };
+  await assert.rejects(
+    runTeamTurn(base, "verify", port, 100, 20, { promptRetry: { clock } }),
+    (error: Error) => isTurnDeadlineError(error) && RESENT.test(error.message),
+  );
+  // 第一次用 atomic（回合上限）；重送只送出，之後的等待只拿剩下的 40。
+  assert.deepEqual([atomic, budgets, waits], [1, [100], [40, 40]]);
+  assert.equal(prompts.length, 2);
+});
+
+test("ISSUE-238 a valid resent screen frame read in time survives a hook grace that reaches the deadline (review F9)", async () => {
+  const clock = retryClock();
+  const { port, prompts } = resendPort(emptyThenFilled);
+  const result = await runTeamTurn(base, "verify", port, 100, 20, {
+    promptRetry: { clock },
+    hookFinal: () => undefined,
+  });
+  assert.equal(result.text, "resent report");
+  assert.equal(result.terminal, true);
+  assert.equal(clock.now(), 100, "寬限等到截止時間為止");
+  assert.equal(prompts.length, 2);
+});
+
+test("ISSUE-238 the resend is dispatched without the atomic wait and recorded at once, even if no reply follows (review F10)", async (t) => {
+  t.mock.method(console, "warn", () => {});
+  const { port, prompts } = resendPort((n, all) =>
+    n === 1 ? outside(all[0]!) : framedBy(all[0]!, "old report"),
+  );
+  let atomic = 0;
+  const recordedAt: number[] = [];
+  port.promptAgentAndWait = async (target, text) => {
+    atomic++;
+    await port.promptAgent(target, text);
+    return { ...base, agent_status: "done" };
+  };
+  await assert.rejects(
+    runTeamTurn(base, "verify", port, 300, 20, {
+      onReportResend: () => {
+        recordedAt.push(prompts.length);
+      },
+    }),
+    (error: Error) => isTurnDeadlineError(error) && RESENT.test(error.message),
+  );
+  assert.deepEqual([atomic, prompts.length, recordedAt], [1, 2, [2]]);
+});
+
+test("ISSUE-238 abort while waiting for the resent reply is not held up by a dispatch RPC (review F11)", async () => {
+  const { port, prompts } = resendPort(emptyThenFilled);
+  port.promptAgentAndWait = async (target, text) => {
+    await port.promptAgent(target, text);
+    return { ...base, agent_status: "done" };
+  };
+  const controller = new AbortController();
+  port.waitAgent = (async () => {
+    if (prompts.length < 2) return { ...base, agent_status: "done" };
+    setTimeout(() => controller.abort(new Error("cancelled")), 5);
+    return new Promise<AgentRecord>(() => {});
+  }) as OrchestrationPort["waitAgent"];
+  const started = Date.now();
+  await assert.rejects(
+    runTeamTurn(base, "verify", port, 60_000, 20, {
+      signal: controller.signal,
+    }),
+    /cancelled/,
+  );
+  assert.ok(Date.now() - started < 5_000);
+  assert.equal(prompts.length, 2);
+});
+
+for (const [name, resentSession, expected] of [
+  ["same", "hook-a", "resent report"],
+  ["replaced", "hook-b", /Agent identity changed/],
+  ["missing", undefined, RESENT],
+] as const) {
+  test(`ISSUE-238 without a Herdr session the empty hook frame's Stop session is checked on resend (${name}, review F12)`, async (t) => {
+    t.mock.method(console, "warn", () => {});
+    const agent: AgentRecord = { ...base, pane_id: `w238:${name}` };
+    const { port, prompts } = resendPort(() => "", agent);
+    const stop = (sessionId: string) =>
+      hookEvents.record({
+        event: "Stop",
+        sessionId,
+        paneId: agent.pane_id,
+        message: "",
+      });
+    const turn = runTeamTurn(agent, "verify", port, 400, 20, {
+      hookFinal: () => {
+        if (prompts.length === 1) {
+          stop("hook-a");
+          return outside(prompts[0]!);
+        }
+        if (resentSession) stop(resentSession);
+        return framedBy(prompts[1]!, "resent report");
+      },
+    });
+    if (typeof expected === "string") assert.equal((await turn).text, expected);
+    else await assert.rejects(turn, expected);
+    assert.equal(prompts.length, 2);
+  });
+}
+
+test("ISSUE-238 nothing is resent or recorded when no time is left or revalidation fails", async () => {
+  for (const mode of ["expired", "invalid"] as const) {
+    const clock = retryClock();
+    const { port, prompts } = resendPort(emptyThenFilled);
+    const read = port.readAgent;
+    port.readAgent = async (...args) => {
+      if (prompts.length && mode === "expired") await clock.sleep(500);
+      return read(...args);
+    };
+    let attempts = 0,
+      requested = 0;
+    await assert.rejects(
+      runTeamTurn(base, "verify", port, 100, 20, {
+        promptRetry: { clock },
+        beforePromptAttempt: () => {
+          if (++attempts === 2) throw new Error("pane is gone");
+        },
+        onReportResend: () => {
+          requested++;
+        },
+      }),
+      mode === "expired" ? /no time left to resend/ : /pane is gone/,
+    );
+    assert.deepEqual([prompts.length, requested], [1, 0]);
+  }
+});
+
+test("ISSUE-238 the resend retries agent_not_ready and observes a stalled prompt without resending", async () => {
+  const { port, prompts } = resendPort(emptyThenFilled);
+  let calls = 0,
+    requested = 0;
+  const send = port.promptAgent;
+  port.promptAgent = async (target, text) => {
+    calls++;
+    if (calls === 2)
+      throw new HerdrError("agent.prompt", "agent_not_ready", "not ready");
+    await send(target, text);
+    if (calls === 3)
+      throw new HerdrError("agent.prompt", "agent_prompt_stalled", "stalled");
+  };
+  const result = await runTeamTurn(base, "verify", port, 5_000, 20, {
+    promptRetry: { clock: retryClock() },
+    onReportResend: () => {
+      requested++;
+    },
+  });
+  assert.equal(result.text, "resent report");
+  assert.deepEqual([calls, prompts.length, requested], [3, 2, 1]);
+});
+
+test("ISSUE-238 an undeliverable resend says so", async () => {
+  const { port } = resendPort(emptyThenFilled);
+  const send = port.promptAgent;
+  let calls = 0;
+  let requested = 0;
+  port.promptAgent = async (target, text) => {
+    if (++calls > 1)
+      throw new HerdrError("agent.prompt", "agent_not_ready", "not ready");
+    await send(target, text);
+  };
+  await assert.rejects(
+    runTeamTurn(base, "verify", port, 60_000, 20, {
+      onReportResend: () => {
+        requested++;
+      },
+      promptRetry: { clock: retryClock(), timeoutMs: 1_000 },
+    }),
+    /completed without a report; report resend prompt was not delivered/,
+  );
+  assert.equal(requested, 0);
+});
+
+for (const status of ["blocked", "unknown", "approval"] as const) {
+  test(`ISSUE-238 handles ${status} before attempting dispatch`, async () => {
+    const { port, prompts } = resendPort(emptyThenFilled);
+    let waits = 0;
+    let requested = 0;
+    let approved = false;
+    port.waitAgent = async () => ({
+      ...base,
+      agent_status:
+        ++waits === 1 || approved
+          ? "done"
+          : status === "unknown"
+            ? "unknown"
+            : "blocked",
+    });
+    const turn = runTeamTurn(
+      base,
+      "verify",
+      port,
+      2_000,
+      20,
+      {
+        promptRetry: { clock: retryClock() },
+        onReportResend: () => {
+          requested++;
+        },
+      },
+      status === "approval"
+        ? () => {
+            assert.equal(prompts.length, 1);
+            approved = true;
+          }
+        : undefined,
+    );
+    if (status === "unknown") await assert.rejects(turn, /ended in unknown/);
+    else
+      assert.equal(
+        (await turn).state,
+        status === "blocked" ? "blocked" : "done",
+      );
+    assert.deepEqual(
+      [prompts.length, requested],
+      status === "approval" ? [2, 1] : [1, 0],
+    );
+  });
+}
+
+for (const phase of ["review", "fix"] as const) {
+  test(`ISSUE-238 card ${phase} records one readable resend event across dispatch retries`, async (t) => {
+    const root = mkdtempSync(join(tmpdir(), "card-resend-"));
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    const id = "REQ-20261207-report-resend";
+    writeFileSync(
+      join(root, `${id}.md`),
+      `---
+id: ${id}
+type: requirement
+status: draft
+title: Report resend
+version: 1
+created: 2026-12-07
+updated: 2026-12-07
+---
+
+# Report resend
+`,
+    );
+    const { port, prompts } = resendPort(emptyThenFilled);
+    const send = port.promptAgent;
+    let calls = 0;
+    port.promptAgent = async (target, prompt) => {
+      if (++calls === 2)
+        throw new HerdrError("agent.prompt", "agent_not_ready", "not ready");
+      await send(target, prompt);
+    };
+    const turn = await runTeamTurn(base, "verify", port, 2_000, 20, {
+      promptRetry: { clock: retryClock() },
+      onReportResend: cardReportResendRecorder(id, phase, 2, root),
+    });
+    assert.equal(turn.text, "resent report");
+    assert.equal(calls, 3);
+    assertResendPrompt(prompts);
+    const log = new CardStore(root).readLog(id);
+    assert.ok(log.ok);
+    assert.deepEqual(
+      log.entries.map(({ event, text }) => ({ event, text })),
+      [
+        {
+          event: "report_resend_requested",
+          text: `已要求重送報告：phase=${phase}，第 2 輪`,
+        },
+      ],
+    );
+  });
+}
