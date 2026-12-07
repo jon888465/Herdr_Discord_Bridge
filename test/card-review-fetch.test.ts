@@ -30,18 +30,22 @@ interface Plan {
   bases?: string[];
   heads?: string[];
   files?: string;
+  /** 依序回傳的檔案清單；用完後退回 `files`。 */
+  fileLists?: string[];
   diff?: string | Error;
   filesError?: Error;
 }
 
 const isFiles = (call: string) => call.includes(" --jq ");
-const isDiff = (call: string) => call.endsWith("Accept: application/vnd.github.diff");
+const isDiff = (call: string) =>
+  call.endsWith("Accept: application/vnd.github.diff");
 
 function fake(plan: Plan = {}) {
   const calls: string[] = [];
   const heads = [...(plan.heads ?? [HEAD, HEAD])];
   const states = [...(plan.states ?? [])];
   const bases = [...(plan.bases ?? [])];
+  const fileLists = [...(plan.fileLists ?? [])];
   const exec: Exec = async (file, args) => {
     const joined = `${file} ${args.join(" ")}`;
     calls.push(joined);
@@ -55,7 +59,9 @@ function fake(plan: Plan = {}) {
       };
     if (isFiles(joined)) {
       if (plan.filesError) throw plan.filesError;
-      return { stdout: plan.files ?? "src/a.ts\ntest/a.test.ts\n" };
+      return {
+        stdout: fileLists.shift() ?? plan.files ?? "src/a.ts\ntest/a.test.ts\n",
+      };
     }
     if (isDiff(joined)) {
       if (plan.diff instanceof Error) throw plan.diff;
@@ -85,11 +91,7 @@ test("it returns the head sha, the changed files and the diff of an open PR, rea
   assert.deepEqual(material.files, ["src/a.ts", "test/a.test.ts"]);
   assert.match(material.diff, /^diff --git a\/src\/a\.ts b\/src\/a\.ts/);
   const order = calls.map((call) =>
-    call.startsWith("gh pr view")
-      ? "view"
-      : isFiles(call)
-        ? "files"
-        : "diff",
+    call.startsWith("gh pr view") ? "view" : isFiles(call) ? "files" : "diff",
   );
   assert.deepEqual(order, ["view", "files", "diff", "view"]);
 });
@@ -100,7 +102,11 @@ test("every call is read-only and targets the PR or its comparison", async () =>
   for (const call of calls) {
     assert.match(call, /^gh (pr view 42 |api (?:--paginate )?repos\/)/, call);
     assert.ok(call.includes("jon888465/Herdr_Discord_Bridge"), call);
-    assert.equal(/ (-X|--method|--input|-f|-F|--field)\b/.test(call), false, call);
+    assert.equal(
+      / (-X|--method|--input|-f|-F|--field)\b/.test(call),
+      false,
+      call,
+    );
   }
 });
 
@@ -110,19 +116,33 @@ test("a PR that is not open is refused", async () => {
 });
 
 test("too many files are refused before the diff is fetched, and the reason says to split the work", async () => {
-  const files = Array.from({ length: MAX_REVIEW_FILES + 1 }, (_, i) => `src/f${i}.ts`);
+  const files = Array.from(
+    { length: MAX_REVIEW_FILES + 1 },
+    (_, i) => `src/f${i}.ts`,
+  );
   const { exec, calls } = fake({ files: `${files.join("\n")}\n` });
   await assert.rejects(
     fetchReviewMaterial(exec, repo, 42),
-    (error: unknown) => error instanceof GithubError && /切分/.test(error.message),
+    (error: unknown) =>
+      error instanceof GithubError && /切分/.test(error.message),
   );
   assert.equal(calls.some(isDiff), false);
 });
 
 test("a diff over the size limit or over gh's output buffer is refused as too large", async () => {
-  await refused({ diff: `${diffOf("src/a.ts", "test/a.test.ts")}${"+x\n".repeat(MAX_REVIEW_DIFF_CHARS)}` }, /切分/, "over the limit");
   await refused(
-    { diff: Object.assign(new Error("stdout maxBuffer length exceeded"), { code: "ERR_CHILD_PROCESS_STDIO_MAXBUFFER" }) },
+    {
+      diff: `${diffOf("src/a.ts", "test/a.test.ts")}${"+x\n".repeat(MAX_REVIEW_DIFF_CHARS)}`,
+    },
+    /切分/,
+    "over the limit",
+  );
+  await refused(
+    {
+      diff: Object.assign(new Error("stdout maxBuffer length exceeded"), {
+        code: "ERR_CHILD_PROCESS_STDIO_MAXBUFFER",
+      }),
+    },
     /切分/,
     "maxBuffer",
   );
@@ -134,17 +154,32 @@ test("an empty diff or no files is refused", async () => {
 });
 
 test("a diff that does not list exactly the PR's files is refused, naming the difference", async () => {
-  await refused({ diff: diffOf("src/a.ts") }, /test\/a\.test\.ts/, "diff is missing a file");
-  await refused({ diff: diffOf("src/a.ts", "test/a.test.ts", "src/extra.ts") }, /src\/extra\.ts/, "diff has an extra file");
+  await refused(
+    { diff: diffOf("src/a.ts") },
+    /test\/a\.test\.ts/,
+    "diff is missing a file",
+  );
+  await refused(
+    { diff: diffOf("src/a.ts", "test/a.test.ts", "src/extra.ts") },
+    /src\/extra\.ts/,
+    "diff has an extra file",
+  );
 });
 
 test("a renamed file counts under both its old and new path", async () => {
   const diff =
     "diff --git a/src/old.ts b/src/new.ts\nsimilarity index 90%\nrename from src/old.ts\nrename to src/new.ts\nindex 1..2 100644\n--- a/src/old.ts\n+++ b/src/new.ts\n@@ -1 +1 @@\n-a\n+b\n" +
     diffOf("test/a.test.ts");
-  const { exec } = fake({ files: "src/new.ts\nsrc/old.ts\ntest/a.test.ts\n", diff });
+  const { exec } = fake({
+    files: "src/new.ts\nsrc/old.ts\ntest/a.test.ts\n",
+    diff,
+  });
   const material = await fetchReviewMaterial(exec, repo, 42);
-  assert.deepEqual(material.files, ["src/new.ts", "src/old.ts", "test/a.test.ts"]);
+  assert.deepEqual(material.files, [
+    "src/new.ts",
+    "src/old.ts",
+    "test/a.test.ts",
+  ]);
 });
 
 test("a diff header that cannot be read is refused instead of guessed", async () => {
@@ -155,10 +190,13 @@ test("a diff header that cannot be read is refused instead of guessed", async ()
 });
 
 test("a failing gh call is passed through as a GithubError", async () => {
-  const { exec } = fake({ filesError: Object.assign(new Error("boom"), { stderr: "HTTP 404" }) });
+  const { exec } = fake({
+    filesError: Object.assign(new Error("boom"), { stderr: "HTTP 404" }),
+  });
   await assert.rejects(
     fetchReviewMaterial(exec, repo, 42),
-    (error: unknown) => error instanceof GithubError && error.code === "gh_failed",
+    (error: unknown) =>
+      error instanceof GithubError && error.code === "gh_failed",
   );
 });
 
@@ -187,8 +225,7 @@ function fakeClock() {
 
 const views = (calls: string[]) =>
   calls.filter((call) => call.startsWith("gh pr view")).length;
-const diffs = (calls: string[]) =>
-  calls.filter(isDiff).length;
+const diffs = (calls: string[]) => calls.filter(isDiff).length;
 
 test("with an expected head it waits while the PR still shows the old head, then reads that head", async () => {
   const { exec, calls } = fake({ heads: [OTHER, OTHER, HEAD, HEAD, HEAD] });
@@ -198,7 +235,10 @@ test("with an expected head it waits while the PR still shows the old head, then
     ...clock,
   });
   assert.equal(material.headSha, HEAD);
-  assert.deepEqual(clock.sleeps, [EXPECTED_HEAD_POLL_MS, EXPECTED_HEAD_POLL_MS]);
+  assert.deepEqual(clock.sleeps, [
+    EXPECTED_HEAD_POLL_MS,
+    EXPECTED_HEAD_POLL_MS,
+  ]);
   assert.equal(diffs(calls), 1, "no material is read before the head matches");
 });
 
@@ -264,20 +304,29 @@ test("a head other than the expected one is never returned", async () => {
   // 等到預期 head 之後，有人另外推了 commit：之後整組讀到的是別的 head。
   const moved = fake({ heads: [HEAD, OTHER, OTHER] });
   await assert.rejects(
-    fetchReviewMaterial(moved.exec, repo, 42, { expectedHead: HEAD, ...fakeClock() }),
+    fetchReviewMaterial(moved.exec, repo, 42, {
+      expectedHead: HEAD,
+      ...fakeClock(),
+    }),
     /不是剛推送的 commit/,
   );
   // 讀取途中改變：重讀後仍不是預期 head。
   const during = fake({ heads: [HEAD, HEAD, OTHER, OTHER, OTHER] });
   await assert.rejects(
-    fetchReviewMaterial(during.exec, repo, 42, { expectedHead: HEAD, ...fakeClock() }),
+    fetchReviewMaterial(during.exec, repo, 42, {
+      expectedHead: HEAD,
+      ...fakeClock(),
+    }),
     /不是剛推送的 commit/,
   );
   assert.equal(diffs(during.calls), 2);
 });
 
 test("other refusals are not retried", async () => {
-  const many = Array.from({ length: MAX_REVIEW_FILES + 1 }, (_, i) => `src/f${i}.ts`);
+  const many = Array.from(
+    { length: MAX_REVIEW_FILES + 1 },
+    (_, i) => `src/f${i}.ts`,
+  );
   const plans: Array<[Plan, RegExp]> = [
     [{ state: "MERGED" }, /不是開著/],
     [{ state: "CLOSED" }, /不是開著/],
@@ -286,7 +335,10 @@ test("other refusals are not retried", async () => {
     [{ diff: "" }, /空的/],
     [{ diff: diffOf("src/a.ts") }, /對不上/],
     [{ diff: 'diff --git "a/x y" "b/x y"\n' }, /無法解析/],
-    [{ filesError: Object.assign(new Error("boom"), { stderr: "HTTP 404" }) }, /./],
+    [
+      { filesError: Object.assign(new Error("boom"), { stderr: "HTTP 404" }) },
+      /./,
+    ],
   ];
   // 清單不完整：GitHub 的 compare API 最多回 300 筆。
   plans.push([
@@ -309,9 +361,16 @@ test("other refusals are not retried", async () => {
 test("the fetcher used by main.ts forwards the expected head", async () => {
   const waited = fake({ heads: [OTHER, OTHER, HEAD, HEAD, HEAD] });
   const clock = fakeClock();
-  const material = await reviewMaterialFetcher(waited.exec, clock)(repo, 42, HEAD);
+  const material = await reviewMaterialFetcher(waited.exec, clock)(
+    repo,
+    42,
+    HEAD,
+  );
   assert.equal(material.headSha, HEAD);
-  assert.deepEqual(clock.sleeps, [EXPECTED_HEAD_POLL_MS, EXPECTED_HEAD_POLL_MS]);
+  assert.deepEqual(clock.sleeps, [
+    EXPECTED_HEAD_POLL_MS,
+    EXPECTED_HEAD_POLL_MS,
+  ]);
 
   const other = fake({ heads: [HEAD, OTHER, OTHER] });
   await assert.rejects(
@@ -322,7 +381,10 @@ test("the fetcher used by main.ts forwards the expected head", async () => {
 
 test("the files and diff are requested by the same fixed base and head SHAs", async () => {
   const { exec, calls } = fake();
-  await fetchReviewMaterial(exec, repo, 42, { expectedHead: HEAD, ...fakeClock() });
+  await fetchReviewMaterial(exec, repo, 42, {
+    expectedHead: HEAD,
+    ...fakeClock(),
+  });
   const reads = calls.filter((call) => !call.startsWith("gh pr view"));
   assert.equal(reads.length, 2);
   for (const read of reads) {
@@ -335,21 +397,55 @@ test("manual review uses the paginated PR file list and a fixed comparison diff"
   await fetchReviewMaterial(exec, repo, 42);
   const reads = calls.filter((call) => !call.startsWith("gh pr view"));
   assert.equal(reads.length, 2);
-  assert.match(reads[0], /^gh api --paginate repos\/[^ ]+\/pulls\/42\/files --jq /);
+  assert.match(
+    reads[0],
+    /^gh api --paginate repos\/[^ ]+\/pulls\/42\/files --jq /,
+  );
   assert.ok(reads[1].includes(`/compare/${BASE}...${HEAD}`));
 });
 
+test("manual review: a file list from another head during the read is retried, not refused as a mismatch (review F8)", async () => {
+  const { exec, calls } = fake({
+    // 第一組：讀清單時 head 已換成 OTHER，清單是 OTHER 的路徑；讀完再查 head 發現變了。
+    heads: [HEAD, OTHER, HEAD, HEAD],
+    fileLists: ["src/other.ts\n"],
+  });
+  const material = await fetchReviewMaterial(exec, repo, 42);
+  assert.equal(material.headSha, HEAD);
+  assert.deepEqual(material.files, ["src/a.ts", "test/a.test.ts"]);
+  assert.equal(calls.filter(isFiles).length, 2);
+});
+
+test("manual review: a mismatch with a stable head is still refused at once (review F8)", async () => {
+  const { exec, calls } = fake({ files: "src/other.ts\n" });
+  await assert.rejects(
+    fetchReviewMaterial(exec, repo, 42),
+    /diff 與檔案清單對不上/,
+  );
+  assert.equal(calls.filter(isFiles).length, 1);
+  assert.equal(views(calls), 2, "先確認前後版本一致，再拒絕");
+});
+
 test("a base change with a stable head discards the first comparison", async () => {
-  const { exec, calls } = fake({ bases: [BASE, BASE, NEXT_BASE, NEXT_BASE, NEXT_BASE] });
-  const material = await fetchReviewMaterial(exec, repo, 42, { expectedHead: HEAD, ...fakeClock() });
+  const { exec, calls } = fake({
+    bases: [BASE, BASE, NEXT_BASE, NEXT_BASE, NEXT_BASE],
+  });
+  const material = await fetchReviewMaterial(exec, repo, 42, {
+    expectedHead: HEAD,
+    ...fakeClock(),
+  });
   assert.equal(material.headSha, HEAD);
   const reads = calls.filter((call) => call.includes("/compare/"));
   assert.equal(reads.length, 4);
   assert.ok(
-    reads.slice(0, 2).every((call) => call.includes(`/compare/${BASE}...${HEAD}`)),
+    reads
+      .slice(0, 2)
+      .every((call) => call.includes(`/compare/${BASE}...${HEAD}`)),
   );
   assert.ok(
-    reads.slice(2).every((call) => call.includes(`/compare/${NEXT_BASE}...${HEAD}`)),
+    reads
+      .slice(2)
+      .every((call) => call.includes(`/compare/${NEXT_BASE}...${HEAD}`)),
   );
 });
 

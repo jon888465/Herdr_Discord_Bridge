@@ -156,7 +156,8 @@ async function readMaterial(
       "PR 動到的檔案多到無法取得完整清單；請 Lead 把需求重新切分成較小的部分",
     );
   const files = [...new Set(listed.files)];
-  if (files.length === 0) throw refuse("PR 沒有動到任何檔案，沒有東西可以 review");
+  if (files.length === 0)
+    throw refuse("PR 沒有動到任何檔案，沒有東西可以 review");
   const fileLimit = reviewLimit("files", files.length);
   if (fileLimit) throw refuse(reviewLimitError(fileLimit));
 
@@ -170,7 +171,8 @@ async function readMaterial(
       );
     throw error;
   }
-  if (diff.trim() === "") throw refuse("PR 的 diff 是空的，沒有東西可以 review");
+  if (diff.trim() === "")
+    throw refuse("PR 的 diff 是空的，沒有東西可以 review");
   const diffLimit = reviewLimit("diff", diff.length);
   if (diffLimit) throw refuse(reviewLimitError(diffLimit));
 
@@ -185,14 +187,18 @@ async function readMaterial(
   }
   const missing = files.filter((file) => !inDiff.has(file));
   const extra = [...inDiff].filter((file) => !files.includes(file));
+
+  // review F8：先確認讀取前後是同一個版本。版本變了就整組重讀（清單可能屬於另一個 head）；
+  // 版本穩定時清單仍對不上，才是真的不符，直接拒絕。
+  const after = await openPullRequest(exec, repo, number);
+  if (after.headSha !== before.headSha || after.baseSha !== before.baseSha)
+    return undefined;
   if (missing.length > 0 || extra.length > 0)
     throw refuse(
       `PR 的 diff 與檔案清單對不上${missing.length ? `：diff 裡沒有 ${shown(missing)}` : ""}${extra.length ? `${missing.length ? "；" : "："}diff 多出 ${shown(extra)}` : ""}`,
     );
-
-  const after = await openPullRequest(exec, repo, number);
-  if (after.headSha !== before.headSha || after.baseSha !== before.baseSha)
-    return undefined;
+  // 手動 review 的清單來自 PR 檔案端點（不綁 SHA，review F9）。材料只在清單與固定 SHA 的 diff
+  // 路徑完全一致時採用，所以 review 的內容一律來自 before 的 base／head。
   return { headSha: before.headSha, files, diff };
 }
 
