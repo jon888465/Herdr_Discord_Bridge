@@ -6,7 +6,11 @@
 // - 不刪分支（Herdr 本來就不刪）。
 // - 所有輸入在送出前驗證；回應缺欄位就拒絕，不猜測。
 
+import { execFile } from "node:child_process";
+import fs from "node:fs";
 import path from "node:path";
+import { promisify } from "node:util";
+import { directoryMissing } from "./card-worktrees.js";
 import { HerdrError } from "./herdr.js";
 import { isCardId } from "./card.js";
 
@@ -112,6 +116,7 @@ interface ListedWorkspace {
   workspace_id?: unknown;
   pane_count?: unknown;
   agent_status?: unknown;
+  cwd?: unknown;
   worktree?: { is_linked_worktree?: unknown; repo_root?: unknown; checkout_path?: unknown };
 }
 
@@ -288,6 +293,221 @@ export async function removeWorktree(
       "worktree.remove reported a forced removal; the bridge never forces",
     );
   return { ok: true };
+}
+
+/** card cleanup 不經 Herdr 時用的 git 操作（ISSUE-237）。永不加 `--force`、不刪分支。 */
+export interface GitWorktreePort {
+  /** 只有確定不存在才回 true；權限等其他錯誤照拋。 */
+  directoryMissing(target: string): boolean;
+  isRegistered(repoPath: string, target: string): Promise<boolean>;
+  /** 有未提交或未追蹤的檔案。 */
+  isDirty(target: string): Promise<boolean>;
+  remove(repoPath: string, target: string): Promise<void>;
+  /** 只清掉路徑已不存在的 worktree 登記。 */
+  prune(repoPath: string): Promise<void>;
+}
+
+const execFileAsync = promisify(execFile);
+
+async function runGit(directory: string, args: string[]): Promise<string> {
+  const { stdout } = await execFileAsync("git", ["-C", directory, ...args], {
+    timeout: CREATE_TIMEOUT_MS,
+    maxBuffer: 16 * 1024 * 1024,
+  });
+  return stdout;
+}
+
+/** 解開符號連結後的路徑；路徑已不存在時解開仍存在的上層。 */
+function canonicalPath(target: string): string {
+  const resolved = path.resolve(target);
+  try {
+    return fs.realpathSync(resolved);
+  } catch {
+    const parent = path.dirname(resolved);
+    return parent === resolved
+      ? resolved
+      : path.join(canonicalPath(parent), path.basename(resolved));
+  }
+}
+
+function samePath(a: string, b: string): boolean {
+  return canonicalPath(a) === canonicalPath(b);
+}
+
+export const gitWorktreePort: GitWorktreePort = {
+  directoryMissing,
+  async isRegistered(repoPath, target) {
+    const out = await runGit(repoPath, ["worktree", "list", "--porcelain"]);
+    return out
+      .split("\n")
+      .some(
+        (line) =>
+          line.startsWith("worktree ") &&
+          samePath(line.slice("worktree ".length), target),
+      );
+  },
+  async isDirty(target) {
+    const out = await runGit(target, [
+      "status",
+      "--porcelain",
+      "--untracked-files=all",
+      "--ignore-submodules=none",
+    ]);
+    return out.trim() !== "";
+  },
+  async remove(repoPath, target) {
+    // repo 或使用者設了 `status.showUntrackedFiles=no` 時，git 自己的檢查看不到未追蹤檔案、
+    // 不加 --force 也會刪掉；這裡固定覆寫（`-c` 會傳給 git 內部的 status）。
+    await runGit(repoPath, [
+      "-c",
+      "status.showUntrackedFiles=all",
+      "worktree",
+      "remove",
+      target,
+    ]);
+  },
+  async prune(repoPath) {
+    await runGit(repoPath, ["worktree", "prune"]);
+  },
+};
+
+export type WorkspaceOwnership = "owned" | "absent" | "other" | "unknown";
+
+/**
+ * 這個 workspace id 現在是不是索引記的檢出（Herdr 會重用 id，ISSUE-237）。
+ * 任何一個來源指到別的路徑就是 `other`；拿不到足夠資訊是 `unknown`。
+ */
+export async function workspaceOwnership(
+  port: WorktreePort,
+  workspaceId: string,
+  repoPath: string,
+  target: string,
+): Promise<WorkspaceOwnership> {
+  const found: string[] = [];
+  try {
+    for (const entry of await listWorktrees(port, repoPath))
+      if (entry.openWorkspaceId === workspaceId) found.push(entry.path);
+  } catch {
+    /* repo 不在或 Herdr 拒絕：只看 workspace.list */
+  }
+  const listed = await listWorkspaces(port);
+  const workspace = listed?.find((item) => item.workspace_id === workspaceId);
+  const checkout =
+    text(workspace?.worktree?.checkout_path) ?? text(workspace?.cwd);
+  if (checkout) found.push(checkout);
+  if (found.some((item) => !samePath(item, target))) return "other";
+  if (listed && !workspace) return found.length ? "unknown" : "absent";
+  return listed && found.length ? "owned" : "unknown";
+}
+
+const SHELLS = new Set(["sh", "bash", "zsh", "fish", "dash", "ksh", "csh", "tcsh", "nu"]);
+
+async function readLocalProcesses(): Promise<string> {
+  const { stdout } = await execFileAsync(
+    "/bin/ps",
+    ["-Aww", "-o", "pid=,ppid=,tty=,comm="],
+    { timeout: 3000, maxBuffer: 4 * 1024 * 1024 },
+  );
+  return stdout;
+}
+
+function shellsHaveNoJobs(output: string, shells: number[]): boolean {
+  const processes = new Map<number, { parent: number; tty: string; name: string }>();
+  for (const line of output.trim().split("\n")) {
+    const match = /^\s*(\d+)\s+(\d+)\s+(\S+)\s+(.+)$/.exec(line);
+    if (!match) return false;
+    const [, pid, parent, tty, command] = match;
+    processes.set(Number(pid), {
+      parent: Number(parent),
+      tty: tty!,
+      name: path.basename(command!).replace(/^-/, ""),
+    });
+  }
+  return shells.every((pid) => {
+    const shell = processes.get(pid);
+    if (!shell || /^\?+$/.test(shell.tty) || !SHELLS.has(shell.name))
+      return false;
+    // 背景／暫停的工作不在前景群組；也檢查同 tty 但父程序已變更的工作。
+    for (const [otherPid, process] of processes) {
+      if (otherPid !== pid && (process.parent === pid || process.tty === shell.tty))
+        return false;
+    }
+    return true;
+  });
+}
+
+/**
+ * 只有每個 pane 都是「沒有 Agent、前景只有 shell 本身，且沒有子程序或同 tty 的其他程序」才關閉 workspace；
+ * 讀不到或不確定就保留，回傳仍在的 pane id。
+ * pane 檢查要時間，關閉前再核對一次 id 仍屬於 `target`；不是就不關，以 `changed` 回報。
+ * Herdr 沒有條件式關閉，複核與 close 之間仍有極小的時間差。
+ */
+export async function closeIdleWorkspace(
+  port: WorktreePort,
+  workspaceId: string,
+  repoPath: string,
+  target: string,
+  readProcesses = readLocalProcesses,
+): Promise<{
+  closed: boolean;
+  panes: string[];
+  changed?: Exclude<WorkspaceOwnership, "owned">;
+}> {
+  let panes: string[] = [];
+  try {
+    const response = record(
+      await port.request("pane.list", { workspace_id: workspaceId }),
+    );
+    const items = (Array.isArray(response.panes) ? response.panes : [])
+      .map(record)
+      .filter((pane) => pane.workspace_id === workspaceId);
+    panes = items.map((pane) => text(pane.pane_id) ?? "?");
+    if (!items.length) return { closed: false, panes };
+    const shells: number[] = [];
+    for (const pane of items) {
+      const status = pane.agent_status;
+      if (pane.agent || !(status === undefined || status === "unknown"))
+        return { closed: false, panes };
+      const info = record(
+        record(
+          await port.request("pane.process_info", { pane_id: pane.pane_id }),
+        ).process_info,
+      );
+      const processes = Array.isArray(info.foreground_processes)
+        ? info.foreground_processes.map(record)
+        : [];
+      const shellPid = info.shell_pid;
+      const onlyShell =
+        typeof shellPid === "number" &&
+        Number.isSafeInteger(shellPid) &&
+        shellPid > 0 &&
+        processes.length > 0 &&
+        processes.every(
+          (item) =>
+            item.pid === shellPid &&
+            SHELLS.has(String(item.name).replace(/^-/, "")),
+        );
+      if (!onlyShell) return { closed: false, panes };
+      shells.push(shellPid);
+    }
+    if (!shellsHaveNoJobs(await readProcesses(), shells)) return { closed: false, panes };
+    const ownership = await workspaceOwnership(
+      port,
+      workspaceId,
+      repoPath,
+      target,
+    );
+    if (ownership !== "owned")
+      return { closed: false, panes, changed: ownership };
+    await port.request(
+      "workspace.close",
+      { workspace_id: workspaceId },
+      { retries: 0 },
+    );
+    return { closed: true, panes };
+  } catch {
+    return { closed: false, panes };
+  }
 }
 
 function parseVersion(value: unknown): [number, number, number] | undefined {

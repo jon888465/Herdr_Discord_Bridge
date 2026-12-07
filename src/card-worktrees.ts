@@ -89,9 +89,32 @@ function assertEntry(item: unknown, label: string): CardWorktree {
   };
 }
 
+/**
+ * 只有「路徑確定不存在」（ENOENT／ENOTDIR）才回 true；權限等其他錯誤照拋。
+ * 用 lstat：路徑上還有東西（含懸空的符號連結）就不算不存在。
+ */
+export function directoryMissing(target: string): boolean {
+  try {
+    fs.lstatSync(target);
+    return false;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ENOTDIR") return true;
+    throw error;
+  }
+}
+
+export interface StaleWorktree {
+  cardId: string;
+  path: string;
+}
+
 export class CardWorktreeStore {
   private worktrees: CardWorktree[] = [];
+  private readonly activeSnapshots = new WeakMap<CardWorktree, CardWorktree>();
   private repoWorkspaces: Record<string, string> = {};
+  /** 每個對話最後一次列出的舊紀錄（只在記憶體）；確認時只處理看過的項目。 */
+  private readonly listedStale = new Map<string, Set<string>>();
 
   constructor(private readonly file: string) {
     let text: string;
@@ -162,7 +185,10 @@ export class CardWorktreeStore {
     const found = this.worktrees.find(
       (entry) => entry.cardId === cardId && !entry.removedAt,
     );
-    return found ? structuredClone(found) : undefined;
+    if (!found) return undefined;
+    const snapshot = structuredClone(found);
+    this.activeSnapshots.set(snapshot, found);
+    return snapshot;
   }
 
   /** 卡片最近的 worktree 紀錄：作用中的優先，否則是最後一筆（可能已清理）。 */
@@ -201,23 +227,72 @@ export class CardWorktreeStore {
     this.save();
   }
 
-  markRemoved(cardId: string, at: string): void {
+  /** 只更新 active() 當時取得的那筆，即使新紀錄的欄位值完全相同。 */
+  markRemoved(snapshot: CardWorktree, at: string): void {
     if (!validTime(at)) throw new Error("invalid time");
-    const entry = this.worktrees.find(
-      (item) => item.cardId === cardId && !item.removedAt,
-    );
-    if (!entry) throw new Error(`no active worktree for ${cardId}`);
-    entry.removedAt = at;
-    this.save();
+    const entry = this.activeSnapshots.get(snapshot);
+    if (!entry) throw new Error("unknown worktree snapshot");
+    if (entry.removedAt) {
+      if (this.worktrees.some((item) => item.cardId === entry.cardId && !item.removedAt))
+        throw new Error(`卡片 ${entry.cardId} 已有新的 worktree，保留其紀錄`);
+      return;
+    }
+    this.saveRemovals([entry], at);
   }
 
-  private save(): void {
+  /** 列出「沒有 removedAt 且目錄確定不存在」的項目；不寫入。無法確認的另外列出，永不標記。 */
+  listStale(viewer: string): { stale: StaleWorktree[]; unknown: StaleWorktree[] } {
+    const stale: CardWorktree[] = [];
+    const unknown: CardWorktree[] = [];
+    for (const entry of this.worktrees) {
+      if (entry.removedAt) continue;
+      try {
+        if (directoryMissing(entry.path)) stale.push(entry);
+      } catch {
+        unknown.push(entry);
+      }
+    }
+    this.listedStale.set(viewer, new Set(stale.map(entryKey)));
+    const brief = ({ cardId, path }: CardWorktree) => ({ cardId, path });
+    return { stale: stale.map(brief), unknown: unknown.map(brief) };
+  }
+
+  /** 把同一個對話上次列出、且目錄仍確定不存在的項目標成已移除。只改索引。 */
+  confirmStale(viewer: string, at: string): StaleWorktree[] {
+    if (!validTime(at)) throw new Error("invalid time");
+    const listed = this.listedStale.get(viewer);
+    if (!listed)
+      throw new Error(
+        "沒有可確認的清單（尚未列出，或 bridge 已重啟）；請先下 `card cleanup --stale` 看過清單",
+      );
+    const marked = this.worktrees.filter((entry) => {
+      if (entry.removedAt || !listed.has(entryKey(entry))) return false;
+      try {
+        return directoryMissing(entry.path);
+      } catch {
+        return false;
+      }
+    });
+    if (marked.length) this.saveRemovals(marked, at);
+    this.listedStale.delete(viewer);
+    return marked.map(({ cardId, path }) => ({ cardId, path }));
+  }
+
+  private saveRemovals(entries: CardWorktree[], at: string): void {
+    const marked = new Set(entries);
+    this.save(this.worktrees.map((entry) =>
+      marked.has(entry) ? { ...entry, removedAt: at } : entry,
+    ));
+    for (const entry of entries) entry.removedAt = at;
+  }
+
+  private save(worktrees = this.worktrees): void {
     const directory = path.dirname(this.file);
     fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
     const temp = `${this.file}.${randomUUID()}.tmp`;
     const body: FileShape = {
       version: 1,
-      worktrees: this.worktrees,
+      worktrees,
       ...(Object.keys(this.repoWorkspaces).length ? { repoWorkspaces: this.repoWorkspaces } : {}),
     };
     try {
@@ -230,6 +305,10 @@ export class CardWorktreeStore {
       fs.rmSync(temp, { force: true });
     }
   }
+}
+
+function entryKey(entry: CardWorktree): string {
+  return JSON.stringify([entry.cardId, entry.path, entry.createdAt]);
 }
 
 const shared = new Map<string, CardWorktreeStore>();

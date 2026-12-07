@@ -9,7 +9,10 @@ import {
   type CleanupDeps,
   type PrepareDeps,
 } from "../src/card-worktree-flow.js";
-import type { CardWorktree } from "../src/card-worktrees.js";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { CardWorktreeStore, type CardWorktree } from "../src/card-worktrees.js";
 import type { AgentRecord } from "../src/types.js";
 
 const CARD = "REQ-20261103-one";
@@ -227,6 +230,22 @@ test("if recording the index fails the worktree is reported instead of being los
   );
 });
 
+const ownWorkspace = {
+  workspace_id: "w9",
+  worktree: { checkout_path: created.worktree.path, is_linked_worktree: true },
+};
+const unused = async (): Promise<never> => {
+  throw new Error("git was not expected");
+};
+/** 目錄存在且乾淨、走 Herdr 路徑時，git 只做唯讀檢查。 */
+const presentGit: CleanupDeps["git"] = {
+  directoryMissing: () => false,
+  isRegistered: unused,
+  isDirty: async () => false,
+  remove: unused,
+  prune: unused,
+};
+
 function cleanupSetup(
   reply: (method: string) => unknown,
   active: CardWorktree | null = {
@@ -243,13 +262,17 @@ function cleanupSetup(
   const deps: CleanupDeps = {
     port: {
       async request<T>(method: string, params?: Record<string, unknown>) {
+        if (method === "workspace.list")
+          return { workspaces: [ownWorkspace] } as T;
+        if (method === "worktree.list") return { worktrees: [] } as T;
         log.push(`${method}:${JSON.stringify(params)}`);
         return (await reply(method)) as T;
       },
     },
+    git: presentGit,
     worktrees: {
       active: () => active ?? undefined,
-      markRemoved: (id) => log.push(`markRemoved:${id}`),
+      markRemoved: (entry) => log.push(`markRemoved:${entry.cardId}`),
     },
     deauthorize: (id) => log.push(`deauthorize:${id}`),
     now: () => "2026-11-03T09:00:00Z",
@@ -510,12 +533,13 @@ test("ISSUE-221: prepare 把 bridge 開的 repo 主 workspace 記起來；cleanu
       port: {
         request: async <T>(method: string, params?: Record<string, unknown>) => {
           requests.push({ method, params });
-          if (method === "workspace.list") return { workspaces: [{ workspace_id: "w8", pane_count: 1, agent_status: "unknown", worktree: { is_linked_worktree: false, repo_root: "/Users/example/git_wk/repo" } }] } as T;
+          if (method === "workspace.list") return { workspaces: [{ workspace_id: "w9", worktree: { checkout_path: entry.path } }, { workspace_id: "w8", pane_count: 1, agent_status: "unknown", worktree: { is_linked_worktree: false, repo_root: "/Users/example/git_wk/repo" } }] } as T;
           if (method === "workspace.close") closed.push(String(params?.workspace_id));
           return { path: entry.path } as T;
         },
       },
       worktrees: { active: () => entry, markRemoved: () => {}, releaseRepoWorkspace: () => "w8" },
+      git: presentGit,
       deauthorize: () => {},
       now: () => "2026-11-03T09:00:00Z",
     },
@@ -523,4 +547,288 @@ test("ISSUE-221: prepare 把 bridge 開的 repo 主 workspace 記起來；cleanu
   );
   assert.equal(result.removed, true);
   assert.deepEqual(closed, ["w8"]);
+});
+
+// ISSUE-237：現場不完整時的收尾。
+const REPO = "/Users/example/git_wk/repo";
+const WT = created.worktree.path;
+const shellPane = { pane_id: "w9:p1", workspace_id: "w9", agent_status: "unknown" };
+const idleShell = { shell_pid: 10, foreground_processes: [{ pid: 10, name: "zsh" }] };
+
+function scene(
+  options: {
+    missing?: boolean;
+    registered?: boolean;
+    stillRegistered?: boolean;
+    dirty?: boolean;
+    removeError?: string;
+    workspaces?: unknown[] | "error";
+    worktrees?: unknown[];
+    panes?: unknown[];
+    process?: unknown;
+    ps?: string;
+  } = {},
+) {
+  const log: string[] = [];
+  let registered = options.registered ?? true;
+  const { deps: base } = cleanupSetup(() => ({}));
+  const deps: CleanupDeps = {
+    ...base,
+    readProcesses: async () => options.ps ?? "10 1 pts/1 zsh\n",
+    port: {
+      async request<T>(method: string, params?: Record<string, unknown>) {
+        if (method === "workspace.list") {
+          if (options.workspaces === "error") throw new Error("down");
+          return { workspaces: options.workspaces ?? [] } as T;
+        }
+        if (method === "worktree.list")
+          return { worktrees: options.worktrees ?? [] } as T;
+        if (method === "pane.list")
+          return { panes: options.panes ?? [shellPane] } as T;
+        if (method === "pane.process_info")
+          return { process_info: options.process ?? idleShell } as T;
+        log.push(`${method}:${JSON.stringify(params)}`);
+        return {} as T;
+      },
+      cleanupWorkspaceTrust: (_id, cwd) => log.push(`trust:${cwd}`),
+    },
+    git: {
+      directoryMissing: () => options.missing ?? false,
+      isRegistered: async () => registered,
+      isDirty: async () => options.dirty ?? false,
+      remove: async (repo, target) => {
+        if (options.removeError) throw new Error(options.removeError);
+        log.push(`git.remove:${repo}:${target}`);
+      },
+      prune: async (repo) => {
+        registered = options.stillRegistered ?? false;
+        log.push(`git.prune:${repo}`);
+      },
+    },
+    worktrees: {
+      active: base.worktrees.active,
+      markRemoved: (entry) => log.push(`markRemoved:${entry.cardId}`),
+      releaseRepoWorkspace: (repo) => {
+        log.push(`release:${repo}`);
+        return undefined;
+      },
+    },
+    deauthorize: (id) => log.push(`deauthorize:${id}`),
+  };
+  return { deps, log };
+}
+const done = [`markRemoved:${CARD}`, `trust:${WT}`, "deauthorize:w9", `release:${REPO}`];
+const info = { workspaceId: "w9", path: WT, branch: `card/${CARD}`, repoPath: REPO };
+
+test("ISSUE-237: workspace 不存在且乾淨 → 以 git 移除並記已移除", async () => {
+  const { deps, log } = scene();
+  assert.deepEqual(await cleanupCardWorktree(deps, CARD), {
+    removed: true,
+    via: "git",
+    ...info,
+  });
+  assert.deepEqual(log, [`git.remove:${REPO}:${WT}`, ...done]);
+});
+
+test("ISSUE-237: workspace 不存在且有未提交或未追蹤檔案 → 保留", async () => {
+  const { deps, log } = scene({ dirty: true });
+  assert.deepEqual(await cleanupCardWorktree(deps, CARD), {
+    removed: false,
+    reason: "dirty_worktree",
+    ...info,
+  });
+  assert.deepEqual(log, []);
+});
+
+test("ISSUE-237: git 移除的其他錯誤（locked、repo 不存在）照拋，不改紀錄", async () => {
+  const { deps, log } = scene({ removeError: "locked" });
+  await assert.rejects(cleanupCardWorktree(deps, CARD), /locked/);
+  assert.deepEqual(log, []);
+});
+
+test("ISSUE-237: workspace id 對應別的路徑 → 不呼叫 worktree.remove、不撤銷它的授權", async () => {
+  for (const options of [
+    { workspaces: [{ workspace_id: "w9", worktree: { checkout_path: "/Users/example/other" } }] },
+    { workspaces: [{ workspace_id: "w9", cwd: "/Users/example/other" }] },
+    {
+      workspaces: [ownWorkspace],
+      worktrees: [{ path: "/Users/example/other", open_workspace_id: "w9" }],
+    },
+  ]) {
+    const { deps, log } = scene(options);
+    assert.equal((await cleanupCardWorktree(deps, CARD)).removed, true);
+    assert.deepEqual(log, [
+      `git.remove:${REPO}:${WT}`,
+      `markRemoved:${CARD}`,
+      `trust:${WT}`,
+      `release:${REPO}`,
+    ]);
+  }
+});
+
+test("ISSUE-237: 無法確認 workspace 對應的路徑 → 走 git", async () => {
+  for (const workspaces of ["error" as const, [{ workspace_id: "w9" }]]) {
+    const { deps, log } = scene({ workspaces });
+    await cleanupCardWorktree(deps, CARD);
+    assert.equal(log[0], `git.remove:${REPO}:${WT}`);
+    assert.equal(log.some((line) => /^(worktree\.|deauthorize)/.test(line)), false);
+  }
+});
+
+test("ISSUE-237: worktree.list 的 open_workspace_id 指到索引路徑 → 走 Herdr", async () => {
+  const { deps, log } = scene({
+    workspaces: [{ workspace_id: "w9" }],
+    worktrees: [{ path: WT, open_workspace_id: "w9" }],
+  });
+  await cleanupCardWorktree(deps, CARD);
+  assert.equal(log[0], 'worktree.remove:{"workspace_id":"w9"}');
+});
+
+test("ISSUE-237: 目錄不存在 → 只 prune 並更新紀錄", async () => {
+  const { deps, log } = scene({ missing: true });
+  assert.deepEqual(await cleanupCardWorktree(deps, CARD), {
+    removed: true,
+    via: "missing",
+    ...info,
+  });
+  assert.deepEqual(log, [`git.prune:${REPO}`, ...done]);
+
+  const unregistered = scene({ missing: true, registered: false });
+  await cleanupCardWorktree(unregistered.deps, CARD);
+  assert.deepEqual(unregistered.log, [...done]);
+});
+
+test("ISSUE-237: prune 後仍登記（例如 locked）→ 拋出、不改紀錄", async () => {
+  const { deps, log } = scene({ missing: true, stillRegistered: true });
+  await assert.rejects(cleanupCardWorktree(deps, CARD), /仍登記/);
+  assert.deepEqual(log, [`git.prune:${REPO}`]);
+});
+
+test("ISSUE-237: 目錄不存在、workspace 只剩空 shell → 關閉", async () => {
+  const { deps, log } = scene({ missing: true, workspaces: [ownWorkspace] });
+  const result = await cleanupCardWorktree(deps, CARD);
+  assert.equal(result.removed && result.workspace, "closed");
+  assert.deepEqual(log, [
+    `git.prune:${REPO}`,
+    'workspace.close:{"workspace_id":"w9"}',
+    ...done,
+  ]);
+});
+
+test("ISSUE-237: 目錄不存在、有 Agent、執行中的程式或無法確認的 pane → 不關並列出", async () => {
+  for (const options of [
+    { panes: [{ ...shellPane, agent: "claude", agent_status: "idle" }] },
+    { process: { shell_pid: 10, foreground_processes: [{ pid: 11, name: "vim" }] } },
+    { process: { shell_pid: 10, foreground_processes: [{ pid: 10, name: "node" }] } },
+    { process: {} },
+    { ps: "11 1 pts/1 zsh" },
+    { ps: "10 1 ?? zsh" },
+    { ps: "malformed process table" },
+  ]) {
+    const { deps, log } = scene({ missing: true, workspaces: [ownWorkspace], ...options });
+    const result = await cleanupCardWorktree(deps, CARD);
+    assert.equal(result.removed && result.workspace, "kept");
+    assert.deepEqual(result.removed && result.panes, ["w9:p1"]);
+    assert.equal(log.some((line) => line.startsWith("workspace.close")), false);
+  }
+});
+
+test("ISSUE-237: 目錄不存在、workspace id 已被重用 → 完全不碰", async () => {
+  const { deps, log } = scene({
+    missing: true,
+    workspaces: [{ workspace_id: "w9", worktree: { checkout_path: "/Users/example/other" } }],
+  });
+  await cleanupCardWorktree(deps, CARD);
+  assert.deepEqual(log, [`git.prune:${REPO}`, `markRemoved:${CARD}`, `trust:${WT}`, `release:${REPO}`]);
+});
+
+test("ISSUE-237: 關閉前複核到 workspace id 換了路徑、查詢失敗或已消失 → 不呼叫 workspace.close", async () => {
+  const reused = { workspace_id: "w9", worktree: { checkout_path: "/Users/example/other" } };
+  for (const [second, workspace, deauthorized] of [
+    [[reused], undefined, false],
+    ["error", "unverified", false],
+    [[], undefined, true],
+  ] as const) {
+    const { deps, log } = scene({ missing: true });
+    const request = deps.port.request.bind(deps.port);
+    let queries = 0;
+    deps.port.request = async <T>(method: string, params?: Record<string, unknown>) => {
+      if (method !== "workspace.list") return request<T>(method, params);
+      if (queries++ === 0) return { workspaces: [ownWorkspace] } as T;
+      if (second === "error") throw new Error("down");
+      return { workspaces: second } as T;
+    };
+    const result = await cleanupCardWorktree(deps, CARD);
+    assert.equal(queries, 2);
+    assert.equal(result.removed && result.workspace, workspace);
+    assert.equal(result.removed && result.panes, undefined);
+    assert.equal(log.some((line) => line.startsWith("workspace.close")), false);
+    assert.equal(log.includes("deauthorize:w9"), deauthorized);
+  }
+});
+
+test("ISSUE-237: workspace 屬於本卡但工作樹有未追蹤檔案 → 不呼叫 worktree.remove", async () => {
+  const { deps, log } = scene({ workspaces: [ownWorkspace], dirty: true });
+  assert.deepEqual(await cleanupCardWorktree(deps, CARD), {
+    removed: false,
+    reason: "dirty_worktree",
+    ...info,
+  });
+  assert.deepEqual(log, []);
+});
+
+test("ISSUE-237: dirty 檢查失敗 → 拋出、不呼叫 worktree.remove", async () => {
+  const { deps, log } = scene({ workspaces: [ownWorkspace] });
+  deps.git.isDirty = async () => {
+    throw new Error("status failed");
+  };
+  await assert.rejects(cleanupCardWorktree(deps, CARD), /status failed/);
+  assert.deepEqual(log, []);
+});
+
+test("cleanup cannot mark a replacement worktree removed after stale confirmation", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "card-cleanup-race-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const store = new CardWorktreeStore(path.join(root, "index.json"));
+  const { deps, log } = scene({ missing: true });
+  const original = {
+    cardId: CARD,
+    path: path.join(root, "checkout"),
+    repoPath: root,
+    workspaceId: "w9",
+    sourceWorkspaceId: "w3",
+    branch: `card/${CARD}`,
+  };
+  store.record(original, deps.now());
+  deps.worktrees = store;
+  deps.git.prune = async () => {
+    store.listStale("thread-a");
+    store.confirmStale("thread-a", deps.now());
+    fs.mkdirSync(original.path);
+    store.record(original, deps.now());
+    deps.git.isRegistered = async () => false;
+  };
+
+  await assert.rejects(cleanupCardWorktree(deps, CARD), /新的 worktree/);
+  assert.equal(store.active(CARD)?.path, original.path);
+  assert.deepEqual(log, []);
+});
+
+test("an idle foreground shell with background or stopped jobs keeps the workspace open", async () => {
+  for (const job of [
+    "11 10 pts/1 sleep",
+    "11 10 pts/1 vim",
+    "11 10 ? sleep",
+    "11 1 pts/1 sleep",
+  ]) {
+    const { deps, log } = scene({
+      missing: true,
+      workspaces: [ownWorkspace],
+      ps: `10 1 pts/1 zsh\n${job}\n`,
+    });
+    const result = await cleanupCardWorktree(deps, CARD);
+    assert.equal(result.removed && result.workspace, "kept");
+    assert.deepEqual(result.removed && result.panes, ["w9:p1"]);
+    assert.equal(log.some((line) => line.startsWith("workspace.close")), false);
+  }
 });

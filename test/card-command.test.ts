@@ -2447,3 +2447,49 @@ test("role ledger rejection does not affect card assign or add warnings to its r
   assert.doesNotMatch(reply, /PRIVATE|角色|警告/);
   assert.deepEqual(errors, [["Role ledger write rejected"]]);
 });
+
+test("ISSUE-237: 目錄已不存在與 git 移除的回覆", async () => {
+  const missing = setup({
+    cleanupWorktree: async () => ({
+      ...cleanedUp,
+      via: "missing" as const,
+      workspace: "kept" as const,
+      panes: ["w9:p1"],
+    }),
+  });
+  const reply = await missing.run("cleanup", "REQ-20261102-work");
+  assert.match(reply, /目錄已不存在，只更新紀錄/);
+  assert.match(reply, /w9:p1/);
+  assert.doesNotMatch(reply, /已移除 worktree/);
+
+  const byGit = setup({
+    cleanupWorktree: async () => ({ ...cleanedUp, via: "git" as const }),
+  });
+  assert.match(await byGit.run("cleanup", "REQ-20261102-work"), /已移除 worktree.*git/);
+});
+
+test("ISSUE-237: card cleanup --stale 只列出，--confirm 才寫入", async () => {
+  const calls: string[] = [];
+  const entry = { cardId: "REQ-20261102-work", path: preparedWorktree.path };
+  const { run } = setup({
+    staleWorktrees: {
+      list: (key) => {
+        calls.push(`list:${key}`);
+        return { stale: [entry], unknown: [] };
+      },
+      confirm: (key) => {
+        calls.push(`confirm:${key}`);
+        return [entry];
+      },
+    },
+  });
+  const listed = await run("cleanup", "--stale");
+  assert.match(listed, /1 筆/);
+  assert.match(listed, /REQ-20261102-work/);
+  assert.match(listed, /card cleanup --stale --confirm/);
+  assert.equal(calls.length, 1);
+  assert.match(await run("cleanup", "--stale", "--confirm"), /已標記 1 筆/);
+  assert.equal(calls.length, 2);
+  await assert.rejects(run("cleanup", "--stale", "x"), /usage/);
+  await assert.rejects(run("cleanup", "--confirm"), /不是合法的卡片 id|usage/);
+});

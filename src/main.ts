@@ -79,7 +79,7 @@ import {
 import { agentOrigin, recordAgentOrigin } from "./agent-origin.js";
 import { readLocalCardFile, runCardCommand } from "./card-command.js";
 import { sharedCardAssignments } from "./card-assignments.js";
-import { sharedCardWorktrees } from "./card-worktrees.js";
+import { sharedCardWorktrees, type CardWorktreeStore } from "./card-worktrees.js";
 import {
   cleanupCardWorktree,
   prepareCardWorktree,
@@ -95,7 +95,12 @@ import {
 } from "./agent-launch.js";
 import { CardStore } from "./card-store.js";
 import { LEDGER_MAX_FILE_BYTES } from "./card.js";
-import { closeAutopickLead, recordCleanupOnCard } from "./card-cleanup.js";
+import {
+  closeAutopickLead,
+  describeRemoval,
+  recordCleanupOnCard,
+} from "./card-cleanup.js";
+import { gitWorktreePort } from "./worktree.js";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { missingCardMessage, syncCards, taskSourceFrom } from "./card-sync.js";
@@ -1331,6 +1336,7 @@ export async function handleCommand(
             {
               port: runtime.herdr,
               worktrees: lazyCardWorktrees(),
+              git: gitWorktreePort,
               deauthorize: (id) =>
                 revokeBridgeWorkspace(runtime.config.allowedWorkspaceIds, id),
               now: nowSeconds,
@@ -1346,6 +1352,10 @@ export async function handleCommand(
             result.removed,
           );
           return result;
+        },
+        staleWorktrees: {
+          list: (viewer) => lazyCardWorktrees().listStale(viewer),
+          confirm: (viewer, at) => lazyCardWorktrees().confirmStale(viewer, at),
         },
         taskInfo: (taskId) => {
           try {
@@ -3266,6 +3276,7 @@ function startPullRequestSync(
       {
         port: herdr,
         worktrees,
+        git: gitWorktreePort,
         deauthorize: (id) => revokeBridgeWorkspace(allowedWorkspaceIds, id),
         now: nowSeconds,
       },
@@ -3279,7 +3290,9 @@ function startPullRequestSync(
     const note = recording.logError ?? recording.projectError;
     const suffix = note ? `\n⚠️ 卡片記錄失敗：${note}` : "";
     return result.removed
-      ? `已自動清理 worktree ${result.path}（分支 ${result.branch} 保留；來源 repo 的 workspace 不會被關閉）。${suffix}`
+      ? result.via
+        ? `自動清理：${describeRemoval(result).join("")}分支 ${result.branch} 保留。${suffix}`
+        : `已自動清理 worktree ${result.path}（分支 ${result.branch} 保留；來源 repo 的 workspace 不會被關閉）。${suffix}`
       : `worktree ${result.path} 有未提交的修改，已保留（bridge 永不強制移除）；處理後請 \`card cleanup ${pr.cardId}\`。${suffix}`;
   };
   let running = false;
@@ -3355,11 +3368,15 @@ function lazyCardWorktrees() {
       input: Parameters<ReturnType<typeof open>["record"]>[0],
       at: string,
     ) => open().record(input, at),
-    markRemoved: (cardId: string, at: string) => open().markRemoved(cardId, at),
+    markRemoved: (...args: Parameters<CardWorktreeStore["markRemoved"]>) =>
+      open().markRemoved(...args),
     markRepoWorkspace: (repoPath: string, workspaceId: string) =>
       open().markRepoWorkspace(repoPath, workspaceId),
     releaseRepoWorkspace: (repoPath: string) =>
       open().releaseRepoWorkspace(repoPath),
+    listStale: (viewer: string) => open().listStale(viewer),
+    confirmStale: (viewer: string, at: string) =>
+      open().confirmStale(viewer, at),
   };
 }
 
@@ -5136,7 +5153,7 @@ function helpText(prefix: string): string {
     `\`${prefix} team ask [--coding] <prompt>\` — 建立持久化任務，由 Lead 動態分工；--coding 才啟用本機 Git 驗收`,
     `\`${prefix} team questions <task-id>\` / \`${prefix} team reply <task-id> <question-id> <answer>\` — 指定問題回答`,
     `\`${prefix} team status [task-id]\` / \`${prefix} team cancel <task-id>\` — 查看／取消任務`,
-    `\`${prefix} card list [status]\` / \`${prefix} card show <id>\` — 查看營運卡片；\`card import\`（附上 .md 檔）匯入為 draft；\`card assign <id> [--coding]\` 把 ready 的卡片交給目前 workspace 的 Team（同 \`team ask\`）；任務還在跑卻刪了卡片時用 \`card recreate <id>\` 重建；\`card assign <id> --worktree\` 在隔離的 worktree 做，完成後 \`card cleanup <id>\` 清掉；\`card policy [專案]\` 查看專案政策（唯讀）；\`card pr <id>\` 把 done 卡片的分支 push 並開 PR（需專案政策 L1 以上）；\`card review <id> [--agent <種類>]\` 對開著的 PR 開新 pane 讓另一個 Agent 做獨立 review（結果寫進卡片，用完關閉 pane）；\`card fix <id> [--agent <種類>]\` 把 review 的 open findings 交給新開 pane 的新作者修一圈（不 push；總上限 3 次 review）；\`card loop <id> [--agent <種類>] [--fix-agent <種類>]\` 自動跑 review → fix → push → review 直到通過或需要人（bridge 自己 push 這張卡的分支到既有 PR），\`card loop stop <id>\` 要求停止；\`card merge <id> [--method squash|merge|rebase]\` 合併卡片開著的 PR（只有專案政策 L2、review 通過且 head 一致、CI 全綠、沒有敏感路徑才會合併，不成立就列出原因）`,
+    `\`${prefix} card list [status]\` / \`${prefix} card show <id>\` — 查看營運卡片；\`card import\`（附上 .md 檔）匯入為 draft；\`card assign <id> [--coding]\` 把 ready 的卡片交給目前 workspace 的 Team（同 \`team ask\`）；任務還在跑卻刪了卡片時用 \`card recreate <id>\` 重建；\`card assign <id> --worktree\` 在隔離的 worktree 做，完成後 \`card cleanup <id>\` 清掉（\`card cleanup --stale\` 整理目錄已不存在的舊紀錄）；\`card policy [專案]\` 查看專案政策（唯讀）；\`card pr <id>\` 把 done 卡片的分支 push 並開 PR（需專案政策 L1 以上）；\`card review <id> [--agent <種類>]\` 對開著的 PR 開新 pane 讓另一個 Agent 做獨立 review（結果寫進卡片，用完關閉 pane）；\`card fix <id> [--agent <種類>]\` 把 review 的 open findings 交給新開 pane 的新作者修一圈（不 push；總上限 3 次 review）；\`card loop <id> [--agent <種類>] [--fix-agent <種類>]\` 自動跑 review → fix → push → review 直到通過或需要人（bridge 自己 push 這張卡的分支到既有 PR），\`card loop stop <id>\` 要求停止；\`card merge <id> [--method squash|merge|rebase]\` 合併卡片開著的 PR（只有專案政策 L2、review 通過且 head 一致、CI 全綠、沒有敏感路徑才會合併，不成立就列出原因）`,
     `\`${prefix} usage [pane-or-profile-id]\` — 被動讀取 CLI usage；unknown 顯示原因`,
     `\`${prefix} quota report <pane> <available|limited|exhausted|unknown> <budget-group> [valid-seconds]\` — 明確額度回報；quota status 查詢`,
     `\`${prefix} failover arm <source> <candidate1,candidate2> <goal>\` → \`failover run <id> confirm-source-stopped\` — 確認停止後自動選擇候選並驗證切換；status/cancel 可查詢／取消`,
@@ -5199,6 +5216,7 @@ function consoleHelpText(): string {
     "card assign <id> [--coding] — 把 ready 的卡片交給目前 workspace 的 Team（同 team ask）",
     "card assign <id> --worktree [--coding] — 先在目前 Agent 所在 repo 建立隔離 worktree（分支 card/<id>）並啟動同種 Agent，再指派",
     "card cleanup <id> — 移除卡片的 worktree（有未提交修改就保留；不刪分支、不強制）",
+    "card cleanup --stale [--confirm] — 列出目錄已不存在的 worktree 紀錄；--confirm 才標成已移除（只改索引）",
     "card commit <id> — `--coding` 任務 ready-to-integrate 後，把通過 review 與驗證的版本 commit 到卡片的分支（只提交已驗證的檔案、驗證後被改動就拒絕；不 push）",
     "card pr <id> — 把 done 卡片的分支 push 並開 PR（專案政策要 L1 以上；之後每分鐘檢查 CI 與 merge）",
     "card attach-pr <id> <PR 編號或網址> — 把人工接手開的既有 PR 登記到卡片（只讀 GitHub；head 分支需為 card/<id>）",
