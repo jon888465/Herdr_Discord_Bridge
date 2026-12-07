@@ -345,10 +345,16 @@ test("ISSUE-240 fetches a missing base once, then measures without touching the 
     "remote.origin.fetch",
     "refs/heads/main:refs/remotes/origin/extra",
   );
+  git("config", "fetch.prune", "true");
+  git("config", "fetch.recurseSubmodules", "true");
+  git("config", "fetch.writeCommitGraph", "true");
+  git("update-ref", "refs/remotes/origin/stale", version.headSha);
+  const fetchHead = join(cwd, ".git", "FETCH_HEAD");
+  writeFileSync(fetchHead, "previous fetch\n");
   const state = () => [
     git("rev-parse", "HEAD"),
-    git("show-ref", "--heads"),
     git("status", "--porcelain"),
+    readFileSync(fetchHead, "utf8"),
   ];
   const before = state();
   const refs = () =>
@@ -369,6 +375,20 @@ test("ISSUE-240 fetches a missing base once, then measures without touching the 
   assert.equal(budgets.length, 1);
   assert.ok(budgets[0] > 0 && budgets[0] <= 20_000);
   assert.deepEqual(state(), before);
+  assert.throws(
+    () =>
+      readFileSync(
+        join(
+          cwd,
+          ".git",
+          "objects",
+          "info",
+          "commit-graphs",
+          "commit-graph-chain",
+        ),
+      ),
+    { code: "ENOENT" },
+  );
   assert.equal(git("rev-parse", "origin/main").trim(), base);
   assert.equal(
     refs(),
@@ -521,6 +541,11 @@ test("ISSUE-240 the fetch refspec holds only the validated base, never forced", 
         "fetch",
         "--no-tags",
         "--refmap=",
+        "--no-prune",
+        "--no-write-fetch-head",
+        "--no-recurse-submodules",
+        "--no-auto-maintenance",
+        "--no-write-commit-graph",
         "origin",
         "refs/heads/release/stable:refs/remotes/origin/release/stable",
       ],

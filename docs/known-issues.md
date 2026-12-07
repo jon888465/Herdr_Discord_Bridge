@@ -13,7 +13,7 @@
 **根因（2026-12-07 讀碼確認）：**預檢的 base 是用 `gh api …/git/ref/heads/<base>` 取得的**遠端**分支最新 SHA（有開著的 PR 用其 base 分支，否則用預設分支）；量測只讀來源 repo 的本機物件庫，缺該 commit 就直接丟 `missing_base`，沒有嘗試取得。
 
 **修正（2026-12-07，行為契約見 `SPEC.md`）：**
-- `src/github.ts`：`cardPullRequestBase` 同時回傳 base 分支名稱與 SHA；`fetchRemoteBaseBranch` 驗證名稱後執行 `git fetch --no-tags origin refs/heads/<base>:refs/remotes/origin/<base>`（無 `--force`、無 `+`）。
+- `src/github.ts`：`cardPullRequestBase` 同時回傳 base 分支名稱與 SHA；`fetchRemoteBaseBranch` 驗證名稱後執行 `git fetch --no-tags --refmap= --no-prune --no-write-fetch-head --no-recurse-submodules --no-auto-maintenance --no-write-commit-graph origin refs/heads/<base>:refs/remotes/origin/<base>`（無 `--force`、無 `+`）。空的 `--refmap=` 忽略 origin 的額外抓取映射；保留 `FETCH_HEAD`，停用 prune、子模組抓取、自動維護及 commit-graph 寫入。
 - `src/card-delivery-precheck.ts`：缺 base 時呼叫一次 fetch 後重檢；失敗、逾時或仍缺少記 `missing_base`。原本每個 Git 指令各 20 秒，改為整次量測（含 fetch）共用 20 秒。
 - `src/main.ts`：`precheckDelivery` 對卡片 worktree 的 `repoPath` 傳入上述 fetch。
 
@@ -22,6 +22,8 @@
 **測試（2026-12-07，本機 macOS）：**`npm run typecheck` 通過；`npm run lint` 通過（307 個 TypeScript 檔）；`npm test` 2555 項，2554 通過、0 失敗、1 略過。新測試在 `test/card-delivery-precheck.test.ts`，用暫存 Git repo／clone 與假的 exec；實作前 build 失敗（缺匯出與參數）。
 
 **Review finding f1（2026-12-07，已修正）：**原本逾時只停止等待，沒有取消 fetch。現在 `Exec`／`fetchRemoteBaseBranch` 接受 `signal`，預算用完先 abort 再回報逾時。測試驗證 callback 收到的 signal 已 aborted，並用暫存 repo 加上卡住的 `remote.origin.uploadpack` 確認實際的 `git fetch` 行程在預算內被終止（含「只靠 signal、不帶 exec 逾時」一例）；`node --test dist/test/card-delivery-precheck.test.js` 19 項全過。
+
+**Review F3／F4（2026-12-07，本機 macOS）：**修正前，暫存 repo 測試重現 `FETCH_HEAD` 被覆寫。修正後，`node --test dist/test/card-delivery-precheck.test.js` 19 項全過，確認保留 `FETCH_HEAD` 與其他 ref、不寫入 commit-graph，且仍可量測。假的 exec 確認 fetch 停用子模組抓取與自動維護。 `npm run typecheck`、`npm run lint` 通過，`npm test` 共 2555 項，2554 通過、0 失敗、1 略過。
 
 **未驗證／下一步：**部署後觀察下一次「合併其他 PR 後未 fetch」的情況是否沒有 `missing_base`；`main.ts` 的接線沒有自動化測試。未發生前保持待驗收。
 

@@ -230,7 +230,7 @@ export async function cardPullRequestBaseHead(
 
 /**
  * 只更新 `origin/<base>` 追蹤分支以取得缺少的物件（ISSUE-240）：
- * 不強制、不帶 tag，不動工作樹與本機分支。
+ * 保留工作樹、本機分支與 FETCH_HEAD，停用子模組抓取及維護。
  */
 export async function fetchRemoteBaseBranch(
   exec: Exec,
@@ -250,6 +250,11 @@ export async function fetchRemoteBaseBranch(
       "fetch",
       "--no-tags",
       "--refmap=",
+      "--no-prune",
+      "--no-write-fetch-head",
+      "--no-recurse-submodules",
+      "--no-auto-maintenance",
+      "--no-write-commit-graph",
       "origin",
       `refs/heads/${base}:refs/remotes/origin/${base}`,
     ],
