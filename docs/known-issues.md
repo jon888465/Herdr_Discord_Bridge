@@ -2,7 +2,9 @@
 
 ## ISSUE-237：卡片 worktree 的 workspace 已被關閉時，`card cleanup` 直接失敗
 
-2026-12-03。狀態：**待調查**（現象 1 次，修正方向未定）。
+2026-12-03；更新 2026-12-07。狀態：**已修正、待驗收**。
+
+**後續重現與範圍（2026-12-07）：**workspace 已關閉共 3 次（12-03、12-07）；另一種現象是 workspace 還在、worktree 目錄已不存在，回 `worktree_remove_failed … is not a working tree`，共 2 次（12-06、12-07）。索引裡另有 37 筆目錄早已不存在、沒有 `removedAt` 的舊紀錄（卡片所載數字，本次沒有讀取真實索引核對）。
 
 **使用者可見症狀：**沙盒卡 `REQ-20261203-s3a1-review-live` 驗收時，手動關閉卡片 worktree workspace 裡最後一個 pane，Herdr 隨之關閉整個 workspace。之後在 bridge console 執行 `card cleanup REQ-20261203-s3a1-review-live`，回 `herdr worktree.remove: workspace_not_found workspace w6B not found`，什麼都沒有清：worktree 目錄、bridge 的 worktree 索引（仍記為作用中）與卡片的 worktree 狀態都沒變。
 
@@ -10,9 +12,15 @@
 
 **已確認事實：**cleanup 走 Herdr 的 `worktree.remove`，以 workspace 為入口；workspace 消失後這條路徑沒有替代方式。這次以 `git worktree remove`（不強制）手動移除乾淨的 worktree，分支保留，卡片記在 `## 決議`。
 
-**未確認：**是否改成 workspace 不存在時退回 git 層的移除，以及 agy／codex trust 的撤銷在這條路徑是否也要補做。
+**根因（讀碼確認）：**`cleanupCardWorktree` 只有 Herdr `worktree.remove`（以 workspace id 為入口）一條路徑，workspace 或目錄不在時直接拋錯，索引永遠停在作用中；它也沒有核對這個 id 現在是否仍是同一個檢出（Herdr 會重用 id，見 ISSUE-218）。
 
-**未驗證項目與下一步：**尚無修正。下一步：決定方向後補失敗測試（workspace 不存在、工作樹乾淨／不乾淨兩種），再用沙盒卡實機驗收。
+**修正（2026-12-07，行為契約見 `SPEC.md`）：**移除前核對 workspace 對應的路徑；不符或不存在改走不強制的 git 移除；目錄不存在只 prune 與更新紀錄，必要時關閉只剩空 shell 的 workspace；成功路徑沿用 trust 撤銷與 ISSUE-221；新增 `card cleanup --stale [--confirm]` 整理舊紀錄。實作時以真實 git 測試發現：`status.showUntrackedFiles=no` 時不加 `--force` 的 `git worktree remove` 也會刪掉未追蹤檔案，因此移除指令固定覆寫為 `all`。
+
+**review 後修正（2026-12-07，f1、f2）：**(f1) 關閉空 workspace 前，在 pane／process 檢查之後再核對 id 仍屬於索引路徑，不是就不關、不宣稱已關閉；id 已指到別的路徑或無法確認時也不撤銷授權。(f2) 目錄存在時，呼叫 `worktree.remove` 之前也先做同一個 git dirty 檢查（含未追蹤檔案），不再只依賴 Herdr 的判斷；dirty 就保留，檢查失敗就不移除。核對與 close／remove 之間仍有極小時間差（Herdr 沒有條件式操作）。
+
+**測試（2026-12-07，本機 macOS）：**`npm run typecheck`、`npm run lint` 通過；`npm test` 2484 項：2483 pass、0 fail、1 skip（含 review 後新增的 3 項；三項在修正前均失敗）；`git diff --check` 通過。含暫存 repo 的真實 git 測試（乾淨、未追蹤檔案、目錄消失後 prune）。
+
+**未驗證項目與下一步：**bridge 未重啟／部署，執行中的 bridge 仍是舊行為。實機待做：(1) 沙盒卡關閉 workspace 後 `card cleanup` 成功一次；(2) 部署後 `card cleanup --stale` 看清單、確認一次並記錄筆數。另未實機確認：目錄已刪、workspace 還開著時 Herdr 是否仍回報其 `checkout_path`（拿不到時一律保留不關），以及 `pane.process_info` 的空 shell 判斷。
 
 ## ISSUE-236：coding 任務的驗收閘門永久保留舊版本的「唯讀期間版本漂移」，之後的版本即使 review 與 verify 都通過也無法完成
 

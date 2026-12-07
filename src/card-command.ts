@@ -21,7 +21,8 @@ import {
   isCardId,
 } from "./card.js";
 import type { CardAssignment } from "./card-assignments.js";
-import { recordCleanupOnCard } from "./card-cleanup.js";
+import type { StaleWorktree } from "./card-worktrees.js";
+import { describeRemoval, recordCleanupOnCard } from "./card-cleanup.js";
 import { levelFor, type LoadedPolicy } from "./policy.js";
 import type { Card } from "./card.js";
 import type { CommitOutcome } from "./card-commit.js";
@@ -169,10 +170,15 @@ export interface CardCommandDeps {
   prepareWorktree: (card: Card) => Promise<PreparedWorktree>;
   /** `card cleanup`：移除卡片的 worktree（永不強制）；髒檢出回報保留。 */
   cleanupWorktree: (cardId: string) => Promise<CleanupResult>;
+  /** `card cleanup --stale`：整理目錄已不存在的索引項目（只改索引）。 */
+  staleWorktrees?: {
+    list(viewer: string): { stale: StaleWorktree[]; unknown: StaleWorktree[] };
+    confirm(viewer: string, at: string): StaleWorktree[];
+  };
 }
 
 const USAGE =
-  "usage: card list [status] | card show <id> | card import [--slug <名稱>] [<本機路徑，僅 console>]（Discord 請附上 .md 檔） | card assign <id> [--coding] [--worktree] | card commit <id> | card cleanup <id> | card policy [專案] | card pr <id> | card attach-pr <id> <PR 編號或網址> | card review <id> [--agent <種類>] | card fix <id> [--agent <種類>] | card loop <id> [--agent <種類>] [--fix-agent <種類>] [--merge] | card loop stop <id> | card merge <id> [--method squash|merge|rebase] | card recreate <id>（從任務紀錄重建被刪除的卡片）";
+  "usage: card list [status] | card show <id> | card import [--slug <名稱>] [<本機路徑，僅 console>]（Discord 請附上 .md 檔） | card assign <id> [--coding] [--worktree] | card commit <id> | card cleanup <id> | card cleanup --stale [--confirm] | card policy [專案] | card pr <id> | card attach-pr <id> <PR 編號或網址> | card review <id> [--agent <種類>] | card fix <id> [--agent <種類>] | card loop <id> [--agent <種類>] [--fix-agent <種類>] [--merge] | card loop stop <id> | card merge <id> [--method squash|merge|rebase] | card recreate <id>（從任務紀錄重建被刪除的卡片）";
 const MAX_LIST_LINES = 30;
 const MAX_LIST_ERRORS = 5;
 const TITLE_CHARS = 50;
@@ -1300,7 +1306,9 @@ async function cleanupCard(
   args: string[],
   deps: CardCommandDeps,
 ): Promise<string> {
-  if (args.length !== 1) throw new Error("usage: card cleanup <id>");
+  if (args[0] === "--stale") return cleanupStale(args.slice(1), deps);
+  if (args.length !== 1)
+    throw new Error("usage: card cleanup <id> | card cleanup --stale [--confirm]");
   const id = args[0];
   if (!isCardId(id)) throw new Error(`${id} 不是合法的卡片 id`);
   // ISSUE-070：最新任務還在跑，移除 worktree 會連 Agent 的 pane 一起拿掉。
@@ -1322,7 +1330,7 @@ async function cleanupCard(
   );
   if (result.removed) {
     lines.push(
-      `已移除 worktree ${result.path}（workspace ${result.workspaceId}）。`,
+      ...describeRemoval(result),
       `分支 ${result.branch} 仍保留（不自動刪分支）；來源 repo 的 workspace 也不會被關閉。`,
       "如果這個 thread 的路由還指向已移除的 workspace，請用 `wk use <workspace>` 切回。",
     );
@@ -1337,6 +1345,37 @@ async function cleanupCard(
   if (recording.projectError)
     lines.push(`⚠️ 卡片的 worktree 狀態更新失敗：${recording.projectError}`);
   return lines.join("\n");
+}
+
+/** 目錄已不存在的舊索引項目：先列出，同一個對話加 `--confirm` 才寫入。 */
+function cleanupStale(args: string[], deps: CardCommandDeps): string {
+  const confirm = args.length === 1 && args[0] === "--confirm";
+  if (args.length && !confirm)
+    throw new Error("usage: card cleanup --stale [--confirm]");
+  const stale = deps.staleWorktrees;
+  if (!stale) throw new Error("這裡不支援舊紀錄整理");
+  const viewer = deps.notifyThread ?? deps.source;
+  const line = (entry: StaleWorktree) => `- ${entry.cardId}：${entry.path}`;
+  if (confirm) {
+    const marked = stale.confirm(viewer, deps.now());
+    return [
+      `已標記 ${marked.length} 筆為已移除（只改索引）。`,
+      ...marked.map(line),
+    ].join("\n");
+  }
+  const { stale: found, unknown } = stale.list(viewer);
+  return [
+    found.length
+      ? `目錄已不存在、仍記為作用中的 worktree 紀錄共 ${found.length} 筆（尚未寫入）：`
+      : "沒有目錄已不存在的作用中 worktree 紀錄。",
+    ...found.map(line),
+    ...(found.length
+      ? ["確認後執行 `card cleanup --stale --confirm`（只改索引，不碰 git、Herdr、檔案與卡片）。"]
+      : []),
+    ...(unknown.length
+      ? [`另有 ${unknown.length} 筆無法確認目錄是否存在（不會標記）：`, ...unknown.map(line)]
+      : []),
+  ].join("\n");
 }
 
 /** 卡片被刪除、任務還在跑時，由人決定要重建（ADR-0002 階段 2c，Q6）。 */

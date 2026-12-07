@@ -4,15 +4,18 @@
 // 準備：驗證 → 建立 worktree → **先記進索引** → 授權 → 啟動同種 Agent → 切換路由。
 // 索引先於 Agent 啟動，所以 Agent 啟動失敗時 worktree 仍找得到、`card cleanup` 清得掉；
 // 路由最後才切，Agent 沒起來就不會把對話導到一個沒有 Agent 的 workspace。
-// 清理：永不強制；髒檢出保留；成功才改索引與授權。
+// 清理：永不強制；髒檢出保留；成功才改索引與授權。workspace 或目錄已不存在時改走 git（ISSUE-237）。
 
 import { createHash } from "node:crypto";
 import {
   branchForCard,
   checkWorktreeSupport,
   closeBridgeRepoWorkspace,
+  closeIdleWorkspace,
   createWorktree,
   removeWorktree,
+  workspaceOwnership,
+  type GitWorktreePort,
   type WorktreePort,
 } from "./worktree.js";
 import type { CardWorktreeStore } from "./card-worktrees.js";
@@ -188,6 +191,7 @@ export function agentNameForCard(cardId: string): string {
 export interface CleanupDeps {
   port: WorktreePort & { cleanupWorkspaceTrust?(cardId: string, cwd: string): void };
   worktrees: Pick<CardWorktreeStore, "active" | "markRemoved"> & Partial<Pick<CardWorktreeStore, "releaseRepoWorkspace">>;
+  git: GitWorktreePort;
   deauthorize(workspaceId: string): void;
   now(): string;
 }
@@ -199,6 +203,11 @@ export type CleanupResult =
       path: string;
       branch: string;
       repoPath: string;
+      /** 沒有走 Herdr 的 `worktree.remove` 時才有：以 git 移除，或目錄本來就不存在。 */
+      via?: "git" | "missing";
+      /** `missing` 且 workspace 仍開著時的處理；`panes` 是保留下來的 pane。 */
+      workspace?: "closed" | "kept" | "unverified";
+      panes?: string[];
     }
   | {
       removed: false;
@@ -209,7 +218,12 @@ export type CleanupResult =
       repoPath: string;
     };
 
-/** 移除卡片的 worktree：永不強制；有未提交修改就保留，分支一律保留。 */
+/**
+ * 移除卡片的 worktree：永不強制；有未提交修改就保留，分支一律保留。
+ * 目錄還在時先用 git 確認沒有未提交或未追蹤檔案，不依賴 Herdr 的判斷。
+ * 只有確認 workspace id 仍對應索引的路徑才用 Herdr 移除；目錄還在但無法確認就用 git；
+ * 目錄已不存在只清 git 登記與紀錄（ISSUE-237）。
+ */
 export async function cleanupCardWorktree(
   deps: CleanupDeps,
   cardId: string,
@@ -222,11 +236,60 @@ export async function cleanupCardWorktree(
     branch: entry.branch,
     repoPath: entry.repoPath,
   };
-  const result = await removeWorktree(deps.port, entry.workspaceId);
-  if (!result.ok) return { removed: false, reason: result.reason, ...info };
+  const missing = deps.git.directoryMissing(entry.path);
+  const dirty = { removed: false, reason: "dirty_worktree", ...info } as const;
+  // 兩條移除路徑共用；放在身分核對之前，核對與移除之間不再夾著耗時的 git。
+  if (!missing && (await deps.git.isDirty(entry.path))) return dirty;
+  let ownership = await workspaceOwnership(
+    deps.port,
+    entry.workspaceId,
+    entry.repoPath,
+    entry.path,
+  );
+  let outcome: Pick<
+    Extract<CleanupResult, { removed: true }>,
+    "via" | "workspace" | "panes"
+  > = {};
+  if (missing) {
+    if (await deps.git.isRegistered(entry.repoPath, entry.path)) {
+      await deps.git.prune(entry.repoPath);
+      if (await deps.git.isRegistered(entry.repoPath, entry.path))
+        throw new Error(
+          `git 仍登記 ${entry.path}（可能已 lock），保留紀錄；請處理後再下 \`card cleanup ${cardId}\``,
+        );
+    }
+    outcome = { via: "missing" };
+    if (ownership === "owned") {
+      const closing = await closeIdleWorkspace(
+        deps.port,
+        entry.workspaceId,
+        entry.repoPath,
+        entry.path,
+      );
+      if (closing.changed) ownership = closing.changed;
+      else {
+        outcome.workspace = closing.closed ? "closed" : "kept";
+        if (!closing.closed) outcome.panes = closing.panes;
+      }
+    }
+    if (ownership === "unknown") outcome.workspace = "unverified";
+  } else if (ownership === "owned") {
+    if (!(await removeWorktree(deps.port, entry.workspaceId)).ok) return dirty;
+  } else {
+    try {
+      await deps.git.remove(entry.repoPath, entry.path);
+    } catch (error) {
+      // 檢查之後才出現的修改：git 會拒絕；重新判斷，不解析錯誤文字。
+      if (await deps.git.isDirty(entry.path).catch(() => false)) return dirty;
+      throw error;
+    }
+    outcome = { via: "git" };
+  }
   deps.port.cleanupWorkspaceTrust?.(cardId, entry.path);
   deps.worktrees.markRemoved(cardId, deps.now());
-  deps.deauthorize(entry.workspaceId);
+  // id 已被別的檢出重用或無法確認時，不撤銷可能正在使用中的授權。
+  if (ownership === "owned" || ownership === "absent")
+    deps.deauthorize(entry.workspaceId);
   // ISSUE-221：這個 repo 最後一個 worktree 清掉後，關掉 bridge 當初讓 Herdr 開出來的主 workspace（使用者自己開的不碰）。
   try {
     const repoWorkspace = deps.worktrees.releaseRepoWorkspace?.(entry.repoPath);
@@ -234,5 +297,5 @@ export async function cleanupCardWorktree(
   } catch {
     /* 清理的附帶步驟，失敗不影響 worktree 的清理結果 */
   }
-  return { removed: true, ...info };
+  return { removed: true, ...info, ...outcome };
 }

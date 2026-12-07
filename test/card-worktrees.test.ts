@@ -1,3 +1,4 @@
+import { directoryMissing } from "../src/card-worktrees.js";
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -179,4 +180,62 @@ test("ISSUE-221: bridge 開的 repo 主 workspace 標記：還有作用中的 wo
   assert.equal(new CardWorktreeStore(f).releaseRepoWorkspace(repo), undefined, "標記已清除並寫回檔案");
   // 沒標記過（使用者自己開的主 workspace）永遠不交出。
   assert.equal(new CardWorktreeStore(f).releaseRepoWorkspace("/Users/example/git_wk/other"), undefined);
+});
+
+test("ISSUE-237: 舊紀錄整理先列出，確認後只標記列過且目錄仍不存在的項目", (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "wt-stale-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const file = path.join(root, "card-worktrees.json");
+  const store = new CardWorktreeStore(file);
+  const add = (name: string, workspaceId: string) => {
+    const target = path.join(root, name);
+    fs.mkdirSync(target);
+    store.record(
+      {
+        cardId: `REQ-20261207-${name}`,
+        workspaceId,
+        sourceWorkspaceId: "w1",
+        path: target,
+        repoPath: root,
+        branch: `card/${name}`,
+      },
+      "2026-12-07T00:00:00Z",
+    );
+    return target;
+  };
+  const gone = add("gone", "w2");
+  const back = add("back", "w3");
+  add("live", "w4");
+  const later = add("later", "w5");
+  const at = "2026-12-07T01:00:00Z";
+  assert.throws(() => store.confirmStale("thread-a", at), /--stale/);
+  fs.rmSync(gone, { recursive: true });
+  fs.rmSync(back, { recursive: true });
+  const before = fs.readFileSync(file, "utf8");
+  assert.deepEqual(
+    store.listStale("thread-a").stale.map((e) => e.cardId),
+    ["REQ-20261207-gone", "REQ-20261207-back"],
+  );
+  assert.equal(fs.readFileSync(file, "utf8"), before);
+  // 別的 thread 沒列過清單，不能確認。
+  assert.throws(() => store.confirmStale("thread-b", at), /--stale/);
+  fs.mkdirSync(back);
+  fs.rmSync(later, { recursive: true });
+  assert.deepEqual(
+    store.confirmStale("thread-a", at).map((e) => e.cardId),
+    ["REQ-20261207-gone"],
+  );
+  const reloaded = new CardWorktreeStore(file);
+  assert.deepEqual(
+    reloaded.list().map((e) => e.removedAt),
+    [at, undefined, undefined, undefined],
+  );
+  assert.throws(() => store.confirmStale("thread-a", at), /--stale/);
+});
+
+test("ISSUE-237: 權限等 stat 錯誤不算目錄不存在", (t) => {
+  t.mock.method(fs, "lstatSync", () => {
+    throw Object.assign(new Error("denied"), { code: "EACCES" });
+  });
+  assert.throws(() => directoryMissing("/Users/example/x"), /denied/);
 });

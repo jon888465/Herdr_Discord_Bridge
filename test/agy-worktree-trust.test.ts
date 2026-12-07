@@ -224,6 +224,7 @@ test("text outside the array and escaped existing entries remain byte-for-byte u
 import { startAgentInPane } from "../src/agent-start.js";
 import { runAgentStart } from "../src/agent-launch.js";
 import { cleanupCardWorktree } from "../src/card-worktree-flow.js";
+import { gitWorktreePort } from "../src/worktree.js";
 import { HerdrClient, HerdrError } from "../src/herdr.js";
 import type { AgentRecord } from "../src/types.js";
 
@@ -357,12 +358,19 @@ test("card cleanup removes owned trust only after successful worktree removal", 
   const result = await cleanupCardWorktree(
     {
       port: {
-        async request<T>() {
+        async request<T>(method: string) {
+          if (method === "workspace.list")
+            return {
+              workspaces: [
+                { workspace_id: entry.workspaceId, worktree: { checkout_path: entry.path } },
+              ],
+            } as T;
           return { type: "worktree_removed", forced: false } as T;
         },
         cleanupWorkspaceTrust: (id, cwd) => f.trust.cleanup(id, cwd),
       },
       worktrees: { active: () => entry, markRemoved: () => {} },
+      git: { ...gitWorktreePort, isDirty: async () => false },
       deauthorize: () => {},
       now: () => "2026-11-07T00:00:00Z",
     },
@@ -656,8 +664,8 @@ test("removal failure keeps trust and ownership", async () => {
   const f = fixture();
   f.trust.beforeLaunch("agy", "w1:p1", f.cwd);
   const entry = JSON.parse(fs.readFileSync(path.join(f.state, "card-worktrees.json"), "utf8")).worktrees[0];
-  const port = { request: async () => { throw new HerdrError("worktree.remove", "dirty_worktree_requires_force", "dirty"); }, cleanupWorkspaceTrust: (id: string, cwd: string) => f.trust.cleanup(id, cwd) };
-  const deps = { port, worktrees: { active: () => entry, markRemoved: () => {} }, deauthorize: () => {}, now: () => "" };
+  const port = { request: async (method: string) => { if (method === "workspace.list") return { workspaces: [{ workspace_id: entry.workspaceId, worktree: { checkout_path: entry.path } }] }; throw new HerdrError("worktree.remove", "dirty_worktree_requires_force", "dirty"); }, cleanupWorkspaceTrust: (id: string, cwd: string) => f.trust.cleanup(id, cwd) };
+  const deps = { port, git: { ...gitWorktreePort, isDirty: async () => false }, worktrees: { active: () => entry, markRemoved: () => {} }, deauthorize: () => {}, now: () => "" };
   assert.equal((await cleanupCardWorktree(deps as never, "REQ-20261107-test")).removed, false);
   assert.deepEqual(f.read().trustedWorkspaces, ["/user/original", f.cwd]);
   assert.equal(JSON.parse(fs.readFileSync(path.join(f.state, "agy-worktree-trust.json"), "utf8")).length, 1);

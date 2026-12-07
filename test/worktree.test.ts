@@ -1,3 +1,8 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { execFileSync } from "node:child_process";
+import { gitWorktreePort } from "../src/worktree.js";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { HerdrError } from "../src/herdr.js";
@@ -370,4 +375,42 @@ test("ISSUE-221: closeBridgeRepoWorkspace 只關仍是空的單一 pane 主 work
     throw new Error("workspace_group_close_required");
   });
   assert.equal(await closeBridgeRepoWorkspace(refusing, "w8", REPO), "kept");
+});
+
+test("ISSUE-237: git port（真實 git）移除乾淨 worktree、保留分支；未追蹤檔案時拒絕；目錄消失後 prune", async (t) => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "wt-git-")));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const repo = path.join(root, "repo");
+  const run = (...args: string[]) =>
+    execFileSync("git", ["-C", repo, ...args], { encoding: "utf8" });
+  execFileSync("git", ["init", "-q", repo]);
+  run("-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "--allow-empty", "-m", "init");
+  const add = (name: string) => {
+    const target = path.join(root, name);
+    run("worktree", "add", "-q", "-b", name, target);
+    return target;
+  };
+
+  const clean = add("clean");
+  assert.equal(gitWorktreePort.directoryMissing(clean), false);
+  assert.equal(await gitWorktreePort.isRegistered(repo, clean), true);
+  assert.equal(await gitWorktreePort.isDirty(clean), false);
+  await gitWorktreePort.remove(repo, clean);
+  assert.equal(gitWorktreePort.directoryMissing(clean), true);
+  assert.match(run("branch", "--list", "clean"), /clean/);
+
+  const dirty = add("dirty");
+  run("config", "status.showUntrackedFiles", "no");
+  fs.writeFileSync(path.join(dirty, "new.txt"), "x");
+  assert.equal(await gitWorktreePort.isDirty(dirty), true);
+  await assert.rejects(gitWorktreePort.remove(repo, dirty));
+  assert.equal(fs.existsSync(path.join(dirty, "new.txt")), true);
+
+  const gone = add("gone");
+  fs.rmSync(gone, { recursive: true });
+  assert.equal(await gitWorktreePort.isRegistered(repo, gone), true);
+  await gitWorktreePort.prune(repo);
+  assert.equal(await gitWorktreePort.isRegistered(repo, gone), false);
+
+  await assert.rejects(gitWorktreePort.isRegistered(path.join(root, "nope"), gone));
 });

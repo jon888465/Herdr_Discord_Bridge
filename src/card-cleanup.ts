@@ -55,6 +55,28 @@ export function recordCleanupOnCard(
   };
 }
 
+/** 成功收尾的第一段說明（`card cleanup` 與 merge 後的自動清理共用）。 */
+export function describeRemoval(
+  result: Extract<CleanupResult, { removed: true }>,
+): string[] {
+  if (result.via !== "missing")
+    return [
+      `已移除 worktree ${result.path}（workspace ${result.workspaceId}${result.via === "git" ? "；workspace 不存在或無法確認，改用 git 移除" : ""}）。`,
+    ];
+  const lines = [
+    `worktree ${result.path} 的目錄已不存在，只更新紀錄（沒有移除任何檔案）。`,
+  ];
+  if (result.workspace === "closed")
+    lines.push(`已關閉只剩空 shell 的 workspace ${result.workspaceId}。`);
+  else if (result.workspace === "kept")
+    lines.push(
+      `workspace ${result.workspaceId} 沒有關閉（有 Agent、使用中的 pane 或無法確認）：${result.panes?.join("、") || "pane 清單讀取失敗"}。`,
+    );
+  else if (result.workspace === "unverified")
+    lines.push(`無法確認 workspace ${result.workspaceId} 的現況，沒有關閉。`);
+  return lines;
+}
+
 /** Only a persisted Lead identity and a current matching label authorize closing. */
 export async function closeAutopickLead(
   store: CardStore | undefined,
