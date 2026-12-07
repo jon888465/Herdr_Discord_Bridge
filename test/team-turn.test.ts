@@ -9,6 +9,8 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { CardStore } from "../src/card-store.js";
+import { cardReportResendRecorder } from "../src/main.js";
 import { HerdrError } from "../src/herdr.js";
 import { hookEvents } from "../src/hook-events.js";
 import { isTurnDeadlineError, runTeamTurn } from "../src/team-turn.js";
@@ -1151,6 +1153,121 @@ test("ISSUE-238 blocked and abort while waiting for the resend follow the existi
   );
 });
 
+for (const atomic of [false, true]) {
+  test(`ISSUE-238 checks the tracked session before each resend dispatch (atomic=${atomic})`, async () => {
+    const registered = { ...base, agent_session: session("original") };
+    const replacement = { ...base, agent_session: session("replacement") };
+    const { port, prompts } = resendPort(emptyThenFilled, registered);
+    let live = registered;
+    const read = port.readAgent;
+    port.readAgent = async (...args) => {
+      const output = await read(...args);
+      if (prompts.length === 1) live = replacement;
+      return output;
+    };
+    port.waitAgent = async () => live;
+    if (atomic) {
+      port.promptAgentAndWait = async (target, text) => {
+        await port.promptAgent(target, text);
+        return live;
+      };
+    }
+    await assert.rejects(
+      runTeamTurn(base, "verify", port, 2_000, 20),
+      /Agent identity changed/,
+    );
+    assert.equal(prompts.length, 1);
+  });
+}
+
+test("ISSUE-238 checks the session again after a rejected resend dispatch", async () => {
+  const agent = { ...base, agent_session: session("original") };
+  const { port, prompts } = resendPort(emptyThenFilled, agent);
+  let live = agent;
+  let attempts = 0;
+  port.waitAgent = async () => live;
+  port.promptAgentAndWait = async (target, prompt) => {
+    if (++attempts === 2) {
+      live = { ...agent, agent_session: session("replacement") };
+      throw new HerdrError("agent.prompt", "agent_not_ready", "not ready");
+    }
+    await port.promptAgent(target, prompt);
+    return live;
+  };
+  await assert.rejects(
+    runTeamTurn(agent, "verify", port, 2_000, 20, {
+      promptRetry: { clock: retryClock() },
+    }),
+    /Agent identity changed/,
+  );
+  assert.equal(attempts, 2);
+  assert.equal(prompts.length, 1);
+});
+
+for (const change of [
+  { terminal_id: "replacement" },
+  { agent_session: session("replacement") },
+]) {
+  test(`ISSUE-238 rejects a changed ${Object.keys(change)[0]} even when the atomic resend settles blocked`, async () => {
+    const agent = { ...base, agent_session: session("original") };
+    const { port, prompts } = resendPort(emptyThenFilled, agent);
+    port.promptAgentAndWait = async (target, text) => {
+      await port.promptAgent(target, text);
+      return prompts.length === 1
+        ? agent
+        : { ...agent, ...change, agent_status: "blocked" };
+    };
+    await assert.rejects(
+      runTeamTurn(agent, "verify", port, 2_000, 20),
+      /Agent identity changed/,
+    );
+    assert.equal(prompts.length, 2);
+  });
+}
+
+test("ISSUE-238 does not dispatch when recording uses up the remaining budget", async () => {
+  const clock = retryClock();
+  const { port, prompts } = resendPort(emptyThenFilled);
+  port.promptAgentAndWait = async (target, text) => {
+    await port.promptAgent(target, text);
+    return base;
+  };
+  await assert.rejects(
+    runTeamTurn(base, "verify", port, 100, 20, {
+      promptRetry: { clock },
+      onReportResend: () => clock.sleep(100),
+    }),
+    /no time left to resend/,
+  );
+  assert.equal(prompts.length, 1);
+});
+
+for (const late of ["wait", "read", "hook grace"] as const) {
+  test(`ISSUE-238 rejects a complete resend after the original deadline during ${late}`, async () => {
+    const clock = retryClock();
+    const { port, prompts } = resendPort(emptyThenFilled);
+    const wait = port.waitAgent;
+    port.waitAgent = async (...args) => {
+      if (prompts.length === 2 && late === "wait") await clock.sleep(100);
+      return wait(...args);
+    };
+    const read = port.readAgent;
+    port.readAgent = async (...args) => {
+      if (prompts.length === 2 && late === "read") await clock.sleep(100);
+      return read(...args);
+    };
+    await assert.rejects(
+      runTeamTurn(base, "verify", port, 100, 20, {
+        promptRetry: { clock },
+        ...(late === "hook grace" ? { hookFinal: () => undefined } : {}),
+      }),
+      (error: Error) =>
+        isTurnDeadlineError(error) && RESENT.test(error.message),
+    );
+    assert.equal(prompts.length, 2);
+  });
+}
+
 test("ISSUE-238 the resend only gets what is left of the original deadline", async (t) => {
   t.mock.method(console, "warn", () => {});
   const clock = retryClock();
@@ -1237,16 +1354,51 @@ test("ISSUE-238 an undeliverable resend says so", async () => {
   );
 });
 
-test("ISSUE-238 card review and fix turns record the resend in the card ledger", async () => {
-  const { readFileSync } = await import("node:fs");
-  const source = readFileSync(
-    new URL("../../src/main.ts", import.meta.url),
-    "utf8",
-  );
-  for (const phase of ["fix", "review"])
-    assert.ok(
-      source.includes(
-        `recordCardReportResend(card.id, "${phase}", options.round)`,
-      ),
+for (const phase of ["review", "fix"] as const) {
+  test(`ISSUE-238 card ${phase} records one readable resend event across dispatch retries`, async (t) => {
+    const root = mkdtempSync(join(tmpdir(), "card-resend-"));
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    const id = "REQ-20261207-report-resend";
+    writeFileSync(
+      join(root, `${id}.md`),
+      `---
+id: ${id}
+type: requirement
+status: draft
+title: Report resend
+version: 1
+created: 2026-12-07
+updated: 2026-12-07
+---
+
+# Report resend
+`,
     );
-});
+    const { port, prompts } = resendPort(emptyThenFilled);
+    const send = port.promptAgent;
+    let calls = 0;
+    port.promptAgent = async (target, prompt) => {
+      if (++calls === 2)
+        throw new HerdrError("agent.prompt", "agent_not_ready", "not ready");
+      await send(target, prompt);
+    };
+    const turn = await runTeamTurn(base, "verify", port, 2_000, 20, {
+      promptRetry: { clock: retryClock() },
+      onReportResend: cardReportResendRecorder(id, phase, 2, root),
+    });
+    assert.equal(turn.text, "resent report");
+    assert.equal(calls, 3);
+    assertResendPrompt(prompts);
+    const log = new CardStore(root).readLog(id);
+    assert.ok(log.ok);
+    assert.deepEqual(
+      log.entries.map(({ event, text }) => ({ event, text })),
+      [
+        {
+          event: "report_resend_requested",
+          text: `已要求重送報告：phase=${phase}，第 2 輪`,
+        },
+      ],
+    );
+  });
+}

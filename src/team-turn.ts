@@ -158,6 +158,38 @@ async function runAttempt(
     new Error(
       `Agent ${agent.pane_id} completed without a report${resend ? ` (${RESEND_NOTE})` : ""}`,
     );
+  const identityChanged = () =>
+    new Error(`Agent identity changed while waiting for ${agent.pane_id}`);
+  const validateIdentity = (
+    current: AgentRecord | undefined,
+    allowFirstSession: boolean,
+  ): AgentRecord => {
+    if (
+      !current ||
+      current.pane_id !== agent.pane_id ||
+      current.terminal_id !== agent.terminal_id ||
+      current.workspace_id !== agent.workspace_id ||
+      current.agent !== agent.agent
+    )
+      throw identityChanged();
+    if (!sameAgentSession(current.agent_session, turn.expectedSession)) {
+      if (
+        !allowFirstSession ||
+        hasAgentSession(turn.expectedSession) ||
+        !hasAgentSession(current.agent_session)
+      )
+        throw identityChanged();
+      turn.expectedSession = current.agent_session;
+    }
+    return current;
+  };
+  const checkReportBudget = () => {
+    check();
+    if (resend && clock.now() >= deadline)
+      throw new Error(
+        `Timed out waiting for current response from ${agent.pane_id}; no verified completion`,
+      );
+  };
   const emptyFrame = (): typeof EMPTY_FRAME => {
     if (resend) throw noReport();
     return EMPTY_FRAME;
@@ -224,6 +256,16 @@ async function runAttempt(
     const match = await findCodexRolloutByNonce(nonce, since);
     return match ? { kind: "id" as const, value: match.value } : undefined;
   };
+  const complete = async (
+    text: string,
+    terminal: boolean,
+  ): Promise<TeamTurnResult> => {
+    await context?.beforeComplete?.();
+    checkReportBudget();
+    const session = await observedSession();
+    if (resend) checkReportBudget();
+    return { state: "done", text, terminal, session };
+  };
   // ISSUE-089：codex 的回覆比 pane 可視高度長時，Herdr 的終端讀取只剩最後幾列，框會遺失；
   // rollout 檔有完整、未換行的最終訊息。沒有已知 session 時用 nonce 找到 rollout。
   let rolloutTriedAt = 0;
@@ -278,10 +320,28 @@ async function runAttempt(
     if (attemptCheck) await attemptCheck;
     check();
     if (clock.now() >= deadline) throw expiredBeforeDispatch();
-    if (resend && !turn.resendRequested) {
-      turn.resendRequested = true;
-      await context?.onReportResend?.();
+    let dispatchTimeout = lastNotReady
+      ? Math.max(1, deadline - clock.now())
+      : timeoutMs;
+    if (resend) {
+      if (!turn.resendRequested) await context?.onReportResend?.();
       check();
+      const remaining = deadline - clock.now();
+      if (remaining <= 0) throw expiredBeforeDispatch();
+      // Read the current identity without waiting for a particular lifecycle state.
+      const live = await abortable(
+        herdr.waitAgent(
+          agent.pane_id,
+          ["idle", "done", "blocked", "unknown", "working"],
+          remaining,
+        ),
+        signal,
+      );
+      check();
+      validateIdentity(live, false);
+      dispatchTimeout = deadline - clock.now();
+      if (dispatchTimeout <= 0) throw expiredBeforeDispatch();
+      turn.resendRequested = true;
     }
     try {
       promptSettled = herdr.promptAgentAndWait
@@ -290,9 +350,7 @@ async function runAttempt(
             prompt,
             // ISSUE-124：沒有重試過就維持回合上限 timeoutMs（契約是「等待上限＝timeoutMs」，不因為
             // 算出 deadline 之後過了幾毫秒而變成 timeoutMs-1）；重試之後才改用共享預算的剩餘時間。
-            lastNotReady || resend
-              ? Math.max(1, deadline - clock.now())
-              : timeoutMs,
+            dispatchTimeout,
           )
         : (await herdr.promptAgent(agent.pane_id, prompt), undefined);
       break;
@@ -315,7 +373,7 @@ async function runAttempt(
     }
   }
   check();
-  if (!onBlocked && promptSettled && promptSettled.agent_status === "blocked")
+  if (!resend && !onBlocked && promptSettled?.agent_status === "blocked")
     return {
       state: "blocked",
       text: "Agent is blocked; no completed report for this request",
@@ -340,28 +398,8 @@ async function runAttempt(
         ),
         signal,
       );
-    check();
-    if (
-      !current ||
-      current.pane_id !== agent.pane_id ||
-      current.terminal_id !== agent.terminal_id ||
-      current.workspace_id !== agent.workspace_id ||
-      current.agent !== agent.agent
-    )
-      throw new Error(
-        `Agent identity changed while waiting for ${agent.pane_id}`,
-      );
-    if (!sameAgentSession(current.agent_session, turn.expectedSession)) {
-      if (
-        !hasAgentSession(turn.expectedSession) &&
-        hasAgentSession(current.agent_session)
-      )
-        turn.expectedSession = current.agent_session;
-      else
-        throw new Error(
-          `Agent identity changed while waiting for ${agent.pane_id}`,
-        );
-    }
+    checkReportBudget();
+    current = validateIdentity(current, true);
     lastStatus = current.agent_status;
     lastRecord = current;
     if (lastStatus === "blocked" && onBlocked) {
@@ -404,36 +442,24 @@ async function runAttempt(
       } catch {
         transcript = undefined;
       }
+      checkReportBudget();
       if (transcript?.turn.completed) {
         const framed = extractFrame(transcript.turn.final, begin, end);
         if (framed === "") return emptyFrame();
         const text = framed ?? (resend ? "" : transcript.turn.final.trim());
         if (!text) throw noReport();
-        await context?.beforeComplete?.();
-        check();
-        return {
-          state: "done",
-          text,
-          terminal: false,
-          session: await observedSession(),
-        };
+        return complete(text, false);
       }
     }
     if (["idle", "done"].includes(lastStatus) && !transcript?.turn.completed) {
       const fromHook = hookFrame(current);
+      checkReportBudget();
       if (fromHook !== undefined) {
         if (!fromHook.text) {
           if (fromHook.paired) return emptyFrame();
           throw noReport();
         }
-        await context?.beforeComplete?.();
-        check();
-        return {
-          state: "done",
-          text: fromHook.text,
-          terminal: false,
-          session: await observedSession(),
-        };
+        return complete(fromHook.text, false);
       }
     }
     // An available structured turn that is still pending is authoritative.
@@ -446,7 +472,7 @@ async function runAttempt(
         } catch {
           continue;
         }
-        check();
+        checkReportBudget();
         if (output === baseline.get(source)) continue;
         const text = extractFrame(
           normalizeTerminalResponse(agent.agent, output),
@@ -467,25 +493,10 @@ async function runAttempt(
               check();
               fromHook = hookFrame(current);
             }
-            if (fromHook?.text.trim()) {
-              await context.beforeComplete?.();
-              check();
-              return {
-                state: "done",
-                text: fromHook.text,
-                terminal: false,
-                session: await observedSession(),
-              };
-            }
+            checkReportBudget();
+            if (fromHook?.text.trim()) return complete(fromHook.text, false);
           }
-          await context?.beforeComplete?.();
-          check();
-          return {
-            state: "done",
-            text,
-            terminal: true,
-            session: await observedSession(),
-          };
+          return complete(text, true);
         }
       }
     }
