@@ -1,7 +1,8 @@
 // 取得 review 用的 PR 材料（追蹤清單 F5 階段 3b）：head sha、動到的檔案清單、diff。全部唯讀（gh pr view／api），
 // 不 merge、不留言、不改任何東西。目的是讓 reviewer 看到的內容和「這個 head sha」精確對得上：
 // - 只 review 開著的 PR；
-// - 先讀 PR 的 base 與 head，以這兩個 commit 取得檔案清單與 diff，再讀一次 PR 狀態；版本不同就整組重讀（ISSUE-239）；
+// - 以讀到的 base 與 head 取得固定版本的 diff，推送後的 review 也用這組 SHA 取檔案清單；
+// - 手動 review 沿用 PR 檔案端點，清單仍須與固定版本的 diff 一致，再核對 PR 狀態與版本（ISSUE-239）；
 // - 呼叫端剛推送過 commit 時帶「預期 head」：先等 PR 反映它，取得的 head 不是它就拒絕；
 // - diff 標頭列出的路徑必須和檔案清單完全一致，對不上就拒絕，不猜；
 // - 檔案數與 diff 大小有上限，超過就拒絕並說明要請 Lead 把需求重新切分（使用者 2026-11-04：diff 太大代表規劃切太大）。
@@ -10,6 +11,7 @@ import {
   GithubError,
   comparisonDiff,
   comparisonFiles,
+  pullRequestFiles,
   pullRequestState,
   type Exec,
   type GithubRepo,
@@ -141,10 +143,14 @@ async function readMaterial(
   exec: Exec,
   repo: GithubRepo,
   number: number,
+  expectedHead: string | undefined,
 ): Promise<ReviewMaterial | undefined> {
   const before = await openPullRequest(exec, repo, number);
 
-  const listed = await comparisonFiles(exec, repo, before);
+  const listed =
+    expectedHead === undefined
+      ? await pullRequestFiles(exec, repo, number)
+      : await comparisonFiles(exec, repo, before);
   if (!listed.complete)
     throw refuse(
       "PR 動到的檔案多到無法取得完整清單；請 Lead 把需求重新切分成較小的部分",
@@ -200,7 +206,7 @@ export async function fetchReviewMaterial(
   if (expected !== undefined)
     await waitForHead(exec, repo, number, expected, options);
   for (let attempt = 0; attempt < MAX_REVIEW_READ_ATTEMPTS; attempt++) {
-    const material = await readMaterial(exec, repo, number);
+    const material = await readMaterial(exec, repo, number, expected);
     if (!material) continue;
     if (expected !== undefined && material.headSha !== expected)
       throw refuse(

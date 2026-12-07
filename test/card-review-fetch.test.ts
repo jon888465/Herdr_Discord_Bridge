@@ -34,7 +34,7 @@ interface Plan {
   filesError?: Error;
 }
 
-const isFiles = (call: string) => call.includes(" --jq .files[]");
+const isFiles = (call: string) => call.includes(" --jq ");
 const isDiff = (call: string) => call.endsWith("Accept: application/vnd.github.diff");
 
 function fake(plan: Plan = {}) {
@@ -98,7 +98,7 @@ test("every call is read-only and targets the PR or its comparison", async () =>
   const { exec, calls } = fake();
   await fetchReviewMaterial(exec, repo, 42);
   for (const call of calls) {
-    assert.match(call, /^gh (pr view 42 |api repos\/)/, call);
+    assert.match(call, /^gh (pr view 42 |api (?:--paginate )?repos\/)/, call);
     assert.ok(call.includes("jon888465/Herdr_Discord_Bridge"), call);
     assert.equal(/ (-X|--method|--input|-f|-F|--field)\b/.test(call), false, call);
   }
@@ -330,9 +330,18 @@ test("the files and diff are requested by the same fixed base and head SHAs", as
   }
 });
 
+test("manual review uses the paginated PR file list and a fixed comparison diff", async () => {
+  const { exec, calls } = fake();
+  await fetchReviewMaterial(exec, repo, 42);
+  const reads = calls.filter((call) => !call.startsWith("gh pr view"));
+  assert.equal(reads.length, 2);
+  assert.match(reads[0], /^gh api --paginate repos\/[^ ]+\/pulls\/42\/files --jq /);
+  assert.ok(reads[1].includes(`/compare/${BASE}...${HEAD}`));
+});
+
 test("a base change with a stable head discards the first comparison", async () => {
-  const { exec, calls } = fake({ bases: [BASE, NEXT_BASE, NEXT_BASE, NEXT_BASE] });
-  const material = await fetchReviewMaterial(exec, repo, 42);
+  const { exec, calls } = fake({ bases: [BASE, BASE, NEXT_BASE, NEXT_BASE, NEXT_BASE] });
+  const material = await fetchReviewMaterial(exec, repo, 42, { expectedHead: HEAD, ...fakeClock() });
   assert.equal(material.headSha, HEAD);
   const reads = calls.filter((call) => call.includes("/compare/"));
   assert.equal(reads.length, 4);

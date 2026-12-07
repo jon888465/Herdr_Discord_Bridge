@@ -13,17 +13,19 @@
 **未確認：**GitHub 的 PR 資料在推送後延遲更新（第一次讀到舊 head、第二次讀到新 head）。這符合症狀，但讀碼無法確認時序，當次也沒有記錄兩次讀到的 head 與時間差。
 
 **修正（2026-12-07，行為契約見 `SPEC.md`）：**
-- push 步驟回傳推送的 head，經 loop、`reviewStep`、`reviewPullRequest`、`reviewCardPullRequest`、`fetchMaterial` 傳到 `fetchReviewMaterial` 當預期 head；先每 3 秒查一次、最多等 60 秒，取得的 head 不是預期值就不 review。
-- 讀取期間 head 改變時整組重讀，最多 3 次；其他拒絕不重試。
-- 範圍：`src/card-review-fetch.ts`、`src/card-loop.ts`、`src/card-command.ts`、`src/card-review-wiring.ts`、`src/main.ts`。review 字數上限、輪數上限、CI 等待未改。
+- push 以驗證過的 commit SHA 為來源 ref，並回傳該 SHA。loop 經 `reviewStep`、`reviewPullRequest`、`reviewCardPullRequest`、`fetchMaterial` 把它交給 `fetchReviewMaterial` 當預期 head。每 3 秒查一次、最多等 60 秒，包含查詢時間。每次查詢使用單調時鐘算出的剩餘時間作為 timeout，取得的 head 不是預期值就不 review。
+- 推送後的 review 用同一組固定 base/head SHA 呼叫 Compare API 取檔案清單與 diff。手動 review 和沒有預期 head 的 loop review 沿用分頁 PR 檔案端點，避免 Compare JSON 附帶的 commit 資料增加取清單的負擔，並與固定 SHA 的 Compare diff 核對路徑。材料核對完成後再讀 PR 狀態，base 或 head 有變就整組重讀，最多 3 次。其他拒絕不重試。
+- 範圍：`src/card-review-fetch.ts`、`src/card-loop.ts`、`src/card-command.ts`、`src/card-review-wiring.ts`、`src/main.ts`、`src/card-pr-flow.ts`、`src/github.ts`。review 字數上限、輪數上限、CI 等待未改。
 
-**限制：**head 若在讀檔案清單與讀 diff 之間改變，造成兩者對不上，仍以「diff 與檔案清單對不上」直接拒絕，不重讀。
+**限制：**推送後的 review 以固定 SHA 取得清單與 diff，PR 在兩次請求之間更新已不會造成跨 head 的材料錯配。沒有預期 head 時，PR 檔案清單仍取自當下的 PR，若路徑與固定版本 diff 對不上，會直接拒絕。兩條路徑都會拒絕不完整的清單。
 
 **測試（2026-12-07，本機 macOS）：**`npm run typecheck` 通過；`npm run lint` 通過（307 個 TypeScript 檔）；`npm test` 2538 項，2537 通過、0 失敗、1 略過。新測試放在 `test/card-review-fetch.test.ts`、`test/card-loop.test.ts`、`test/card-review-wiring.test.ts`、`test/card-review-command.test.ts`，用假的 exec 與假時鐘；原本「讀取期間改變一次就拒絕」的舊測試已移除，由重讀成功與持續改變兩個測試取代。上述數字是補接線測試之前的結果。
 
 **接線測試（2026-12-07 review 後補上，本機 macOS）：**原本寫在 `main.ts` 的 `fetchMaterial` 參數轉接移成 `src/card-review-fetch.ts` 的 `reviewMaterialFetcher(exec)`，`main.ts` 直接使用，行為不變。`test/card-review-fetch.test.ts` 用假的 exec 與假時鐘驗證傳入的預期 head 有生效；暫時讓轉接丟掉 options 時，該測試失敗（19 項中 1 項）。還原後 `npm run typecheck` 通過；`npm run lint` 通過（307 個 TypeScript 檔）；`npm test` 2539 項，2538 通過、0 失敗、1 略過。
 
-**仍未覆蓋：**`main.ts` 把 `reviewMaterialFetcher(defaultExec)` 放進 review 依賴的那一行只有型別檢查，沒有測試執行 `main.ts` 的組裝；真實 `gh`、預設的計時等待（`Date.now`／`setTimeout`）也沒有測試。
+**本輪驗證（2026-12-07，本機 macOS）：**新增的手動清單來源回歸測試在修正前失敗，修正後通過。`npm run typecheck` 與 `npm run lint` 通過（lint 檢查 307 個 TypeScript 檔）。`npm test` 含 build 通過，共 2544 項，2543 通過、0 失敗、1 略過。涵蓋固定 SHA push refspec、loop 傳遞預期 head、固定 base/head 的 Compare 請求、base 改變後重讀、將慢查詢納入等待期限，以及手動分頁清單與固定 diff 的組合。
+
+**仍未覆蓋：**`main.ts` 把 `reviewMaterialFetcher(defaultExec)` 放進 review 依賴的那一行只有型別檢查，沒有測試執行 `main.ts` 的組裝；真實 `gh`、預設的計時等待（`performance.now`／`setTimeout`）也沒有測試。
 
 **未驗證：**實機行為。部署後要有一次 `card loop` 經過 fixer 推送且沒有停在 review，才能驗收；執行中的 bridge 尚未重啟。
 
