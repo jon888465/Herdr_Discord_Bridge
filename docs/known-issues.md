@@ -1,8 +1,22 @@
 # Known Issues
 
+## ISSUE-238：codex verify 把 `codingResult` 寫在回覆標記外，bridge 判「沒有報告」讓 task 失敗
+
+2026-12-07。狀態：**待調查**（1 次，修正方向未定）。
+
+**使用者可見症狀：**卡 `REQ-20261207-issue237-cleanup-fallback` 的 autopick task 中，`verify-237b`（本機 codex gpt-6-luna）實際跑完四項檢查且都 exit 0，bridge 卻記 `Agent … completed without a report`，該指派失敗；驗收閘門因「目前版本沒有成功的 verify」讓整個 task 失敗、autopick 停下，即使 implement、review（複審 pass）都已完成。
+
+**已確認事實（讀 codex 的 rollout）：**最後一則回覆依序是說明文字與表格、`{"codingResult":{"kind":"verify",…}}` 一行，**然後**才是 `BRIDGE_BEGIN_<nonce>` 與緊接的 `BRIDGE_END_<nonce>`，兩個標記之間是空的。bridge 只取標記之間的內容，所以視為沒有報告。這和 ISSUE-188（缺開頭標記）是不同的格式錯誤。
+
+**預期行為：**合格的 verify 結果不應因標記位置被丟棄；或至少讓 Lead／使用者知道「有結果但格式不符」，而不是當成沒有報告。
+
+**未確認：**是否放寬為「標記之間為空、且標記前緊鄰一段可解析的 `codingResult` JSON 時採用它」（需防止誤取提示回顯或舊回覆），或改成在提示中更明確要求、遇到時自動要求重送一次。發生頻率（目前 1 次）。
+
+**處理：**本次改為手動接手（重跑檢查後 commit、開 PR #438）。**下一步：**再發生時保留 rollout 與 hook 訊息；決定修正方向後補測試。
+
 ## ISSUE-237：卡片 worktree 的 workspace 已被關閉時，`card cleanup` 直接失敗
 
-2026-12-03；更新 2026-12-07。狀態：**已修正、待驗收**。
+2026-12-03；更新 2026-12-07。狀態：**已驗收（部分）**：目錄已不存在的單卡清理與 `--stale` 整理各 1 個實機樣本；「workspace 已關閉、目錄還在」的 git 移除路徑與空 shell workspace 自動關閉尚無實機樣本。
 
 **後續重現與範圍（2026-12-07）：**workspace 已關閉共 3 次（12-03、12-07）；另一種現象是 workspace 還在、worktree 目錄已不存在，回 `worktree_remove_failed … is not a working tree`，共 2 次（12-06、12-07）。索引裡另有 37 筆目錄早已不存在、沒有 `removedAt` 的舊紀錄（卡片所載數字，本次沒有讀取真實索引核對）。
 
@@ -14,7 +28,7 @@
 
 **根因（讀碼確認）：**`cleanupCardWorktree` 只有 Herdr `worktree.remove`（以 workspace id 為入口）一條路徑，workspace 或目錄不在時直接拋錯，索引永遠停在作用中；它也沒有核對這個 id 現在是否仍是同一個檢出（Herdr 會重用 id，見 ISSUE-218）。
 
-**2026-12-06 相關現象（worktree 目錄已不存在）：**PR #435（卡 `REQ-20261203-remote-lead-s3a2`）merge 後，bridge 的自動清理回 `herdr worktree.remove: worktree_remove_failed fatal: '<worktree 路徑>' is not a working tree`，要求手動 `card cleanup`。查看時該 worktree 目錄已不存在、`git worktree list` 也沒有它，但 bridge 的 worktree 索引仍記為作用中。目錄是何時、被誰移除的**未確認**（不是這次驗收的操作）。這和 workspace 消失一樣，是「cleanup 只走 Herdr `worktree.remove` 一條路」在現場已不完整時直接失敗；修正時應一併處理「目錄已不存在 → 只更新索引與卡片狀態」。
+**2026-12-06 相關現象（worktree 目錄已不存在）：**PR #435（卡 `REQ-20261203-remote-lead-s3a2`）merge 後，bridge 的自動清理回 `herdr worktree.remove: worktree_remove_failed fatal: '<worktree 路徑>' is not a working tree`，要求手動 `card cleanup`。查看時該 worktree 目錄已不存在、`git worktree list` 也沒有它，但 bridge 的 worktree 索引仍記為作用中。目錄是何時、被誰移除的**未確認**（不是這次驗收的操作）。**2026-12-07 更正：已確認是 merge 時的 `gh pr merge --squash --delete-branch`**——在 main checkout 執行時，gh 刪除本機分支會連同檢出該分支的 worktree 目錄一起移除；PR #438 用同樣方式 merge 後重現（目錄與本機分支都消失，bridge 自動清理回同一錯誤）。卡片 PR 改為不加 `--delete-branch`，清理交給 bridge。這和 workspace 消失一樣，是「cleanup 只走 Herdr `worktree.remove` 一條路」在現場已不完整時直接失敗；修正時應一併處理「目錄已不存在 → 只更新索引與卡片狀態」。
 
 **修正（2026-12-07，行為契約見 `SPEC.md`）：**移除前核對 workspace 對應的路徑；不符或不存在改走不強制的 git 移除；目錄不存在只 prune 與更新紀錄，必要時關閉只剩空 shell 的 workspace；成功路徑沿用 trust 撤銷與 ISSUE-221；新增 `card cleanup --stale [--confirm]` 整理舊紀錄。實作時以真實 git 測試發現：`status.showUntrackedFiles=no` 時不加 `--force` 的 `git worktree remove` 也會刪掉未追蹤檔案，因此移除指令固定覆寫為 `all`。
 
@@ -24,7 +38,14 @@
 
 **PR 階段 review 第 1 輪修正（2026-12-07，PR #438，fixer codex gpt-6.2-sol）：**F1 關閉空 workspace 前另以 `ps` 確認 shell 沒有子程序或同 tty 的其他程序（背景、暫停中的工作），讀不到就不關；F2 舊紀錄整理先寫檔成功才更新記憶體；F3 標記已移除只更新當初取得的那筆紀錄，不會誤標同卡新建的 worktree。修正後 `npm test` 2487 項：2486 pass、0 fail、1 skip（2026-12-07，本機 macOS）。PR diff 超過 review 上限（80,000 字元），修正後的第 2 輪 review 沒有自動執行。
 
-**未驗證項目與下一步：**bridge 未重啟／部署，執行中的 bridge 仍是舊行為。實機待做：(1) 沙盒卡關閉 workspace 後 `card cleanup` 成功一次；(2) 部署後 `card cleanup --stale` 看清單、確認一次並記錄筆數。另未實機確認：目錄已刪、workspace 還開著時 Herdr 是否仍回報其 `checkout_path`（拿不到時一律保留不關），以及 `pane.process_info` 的空 shell 判斷。
+**PR 與 merge（2026-12-07）：**autopick task 中 implement、review、verify 都完成，但第二次 verify 的 codex 把 `codingResult` 寫在回覆標記外，task 判「沒有報告」失敗（ISSUE-238），改手動 commit 並開 PR #438、`card attach-pr` 後 `card loop --merge`：PR 階段 review 第 1 輪 changes_requested（F1–F3），本機 fixer（codex gpt-6.2-sol）修正 3 筆（這也是 s3a2 `card fix` 的第一個實機樣本，作者 pane 不在）；修正後 diff 82,795 字元超過 review 上限 80,000，第 2 輪 review 沒有自動執行，修正內容由人工讀過。PR 與 main 衝突（#437 也改了本 issue）時 GitHub 不觸發 pull_request CI，合入 main 解衝突後 CI 通過，手動 squash merge（`95ce8e3`）。
+
+**部署與實機驗收（2026-12-07，本機 macOS，bridge 含 `95ce8e3`，`scripts/run.sh -r` 重啟；main checkout 另有未提交的 coding 規劃提示修改，一併 build）：**
+- **目錄已不存在、workspace 還開著（1 個樣本，通過）：**本卡 worktree 目錄已被 `--delete-branch` 移除、workspace 仍在，`card cleanup REQ-20261207-issue237-cleanup-fallback` 回「目錄已不存在，只更新紀錄（沒有移除任何檔案）」，索引標成已移除；workspace 因仍有 Agent pane（Lead 與 verify 的舊 pane）而保留並列出 pane id，符合「有 Agent 就不關」。之後手動關閉該 workspace。
+- **`card cleanup --stale`（1 個樣本，通過）：**未確認時列出 40 筆「目錄已不存在、仍記為作用中」的紀錄、不寫入；以檔案系統獨立核對，40 筆目錄都不存在，未列入的 2 筆目錄確實還在。使用者確認後 `--stale --confirm` 回「已標記 40 筆為已移除（只改索引）」，作用中紀錄由 42 筆降為 2 筆（兩筆目錄仍在、有未提交修改的卡片）。寫入前的索引備份在本機暫存區。
+- **觀察：**`--stale` 只改索引，不會釋放 ISSUE-221 記錄的 repo 主 workspace（沙盒 repo 的主 workspace 紀錄仍在，workspace 由人工關閉）；是否應在最後一筆舊紀錄標記後一併釋放，未決定。
+
+**未驗證項目與下一步：**「workspace 已關閉、目錄還在且乾淨」時改走 `git worktree remove` 的路徑、dirty 時保留、workspace id 被重用時不呼叫 Herdr 移除、只剩空 shell 時自動關閉 workspace（含 `ps` 判斷背景工作），都還沒有實機樣本；下次沙盒卡收尾時驗。
 
 ## ISSUE-236：coding 任務的驗收閘門永久保留舊版本的「唯讀期間版本漂移」，之後的版本即使 review 與 verify 都通過也無法完成
 

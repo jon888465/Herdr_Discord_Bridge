@@ -800,7 +800,7 @@ Card 看板的 `project`（ISSUE-161，已實作，2026-11-16 實機驗收）：
   - **授權**：`allowedWorkspaceIds` 有設限時，只放行 bridge 自己建立並記錄的 worktree workspace，前提是來源 workspace 本來就被授權；bridge 重啟會依索引重新納入；清理時撤銷。沒設限就不動。
   - 一張卡同時只能有一個作用中的 worktree。
 - `card cleanup <id>`：移除該卡的 worktree。**卡片最新一個任務還沒結束（`planning`／`running`／`synthesizing`／`cancelling` 等）時拒絕**並說明（ISSUE-070，已驗收；`planning` 以外的非終態僅有單元測試）：移除 worktree 會連 Agent 的 pane 一起拿掉；`completed`／`failed`／`cancelled`，以及在等人處理的 `blocked`，都可以清理；沒有指派過任務的卡片不受影響；PR merge 後的自動清理不經過這個檢查。**永不強制**（強制會永久丟失未提交修改）：有未提交修改就保留、回覆說明並寫 `cleanup_pending`；成功寫 `cleanup_done`、撤銷授權。**分支一律保留**（Herdr 從不刪分支），**來源 repo 的 workspace 不會被關閉**（ISSUE-129 有持久化紀錄且核對標籤的 autopick Lead 除外；它可能是你自己開的；關閉需要 `close_group` 會連帶關掉其他 worktree workspace）。不會自動清理，也不會自動把路由切回原 workspace（回覆提醒用 `wk use`）。
-  - **現場不完整時的收尾（ISSUE-237，2026-12-07，已實作、待實機驗收；merge 後自動清理同一套規則）：**
+  - **現場不完整時的收尾（ISSUE-237，2026-12-07，已部署；「目錄已不存在」與 `--stale` 各 1 個實機樣本通過，git 移除路徑與空 shell 自動關閉尚待實機驗收；merge 後自動清理同一套規則）：**
     - 只有確認索引的 workspace id **目前**對應的檢出就是索引記的路徑（`worktree.list` 的 `open_workspace_id`，或 `workspace.list` 的 `worktree.checkout_path`／`cwd`，比對前解開 realpath，任何一個指到別的路徑即不符）才呼叫 `worktree.remove`。Herdr 會重用 workspace id。
     - 目錄還在時，不論走哪條移除路徑，都先以 `git status --porcelain --untracked-files=all`（不受 `status.showUntrackedFiles` 設定影響）判斷：有未提交或未追蹤檔案就保留，回 `dirty_worktree`（訊息與卡片紀錄不變），不呼叫任何移除、不改索引、不撤銷授權與 trust；檢查本身失敗就回報錯誤、不移除。Herdr 回 `dirty_worktree_requires_force` 也照樣保留。
     - 目錄還在，但 workspace 不存在、對應別的路徑或無法確認：不呼叫 `worktree.remove`，乾淨時改執行 `git -C <repo> worktree remove <path>`（固定 `status.showUntrackedFiles=all`、不加 `--force`、以參數陣列執行不經 shell）。locked、repo 不存在等其他錯誤照樣回報，索引不變。被忽略（ignored）的檔案會隨 worktree 移除，同 git 預設。
