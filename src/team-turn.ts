@@ -4,7 +4,7 @@ import { normalizeTerminalResponse } from "./cli-adapter.js";
 import type { Clock } from "./agent-start.js";
 import { HerdrError } from "./herdr.js";
 import { stripAnsi } from "./format.js";
-import { hookEvents } from "./hook-events.js";
+import { hookEvents, type HookEvent } from "./hook-events.js";
 import {
   CodexTranscript,
   findCodexRolloutByNonce,
@@ -136,6 +136,11 @@ interface TurnState {
   deadline: number;
   expectedSession: AgentRecord["agent_session"];
   resendRequested: boolean;
+  /**
+   * Herdr 沒有回報 session 時，空框那一回合的 Stop hook 事件帶的 session（review F12）。
+   * 有值時，重送回合要看到同一個 session 的**另一個**（較新的）Stop 事件才採用報告；不同就是身分改變。
+   */
+  hookStop?: HookEvent;
 }
 
 /** 一次「送出提示、等本次回覆框」；每次呼叫都有自己的 nonce、baseline、transcript 與 hook 起點。 */
@@ -192,6 +197,11 @@ async function runAttempt(
   };
   const emptyFrame = (): typeof EMPTY_FRAME => {
     if (resend) throw noReport();
+    // review F12：Herdr 沒有 session 時，記住空框這一回合 Stop hook 的 session，重送時拿來核對。
+    if (!hasAgentSession(turn.expectedSession)) {
+      const stop = hookEvents.stopForPane(agent.pane_id, since);
+      if (stop?.sessionId) turn.hookStop = stop;
+    }
     return EMPTY_FRAME;
   };
   const nonce = randomBytes(16).toString("hex");
@@ -256,14 +266,22 @@ async function runAttempt(
     const match = await findCodexRolloutByNonce(nonce, since);
     return match ? { kind: "id" as const, value: match.value } : undefined;
   };
+  // 呼叫前，報告已在期限內讀到（每次讀取後都有 checkReportBudget）；之後的收尾不再用期限
+  // 推翻已取得的報告（review F9）。回傳 undefined 表示還不能採用，繼續等。
   const complete = async (
     text: string,
     terminal: boolean,
-  ): Promise<TeamTurnResult> => {
+  ): Promise<TeamTurnResult | undefined> => {
+    if (resend && turn.hookStop) {
+      const stop = hookEvents.stopForPane(agent.pane_id, since);
+      // 同一毫秒內的舊事件也會通過 `since`；必須是空框之後的另一個 Stop 事件。
+      if (!stop?.sessionId || stop === turn.hookStop) return undefined;
+      if (stop.sessionId !== turn.hookStop.sessionId) throw identityChanged();
+    }
     await context?.beforeComplete?.();
-    checkReportBudget();
+    check();
     const session = await observedSession();
-    if (resend) checkReportBudget();
+    check();
     return { state: "done", text, terminal, session };
   };
   // ISSUE-089：codex 的回覆比 pane 可視高度長時，Herdr 的終端讀取只剩最後幾列，框會遺失；
@@ -326,7 +344,7 @@ async function runAttempt(
     if (attemptCheck) await attemptCheck;
     check();
     if (clock.now() >= deadline) throw expiredBeforeDispatch();
-    let dispatchTimeout = lastNotReady
+    const dispatchTimeout = lastNotReady
       ? Math.max(1, deadline - clock.now())
       : timeoutMs;
     if (resend) {
@@ -343,8 +361,7 @@ async function runAttempt(
       );
       check();
       const current = validateIdentity(live, false);
-      dispatchTimeout = deadline - clock.now();
-      if (dispatchTimeout <= 0) throw expiredBeforeDispatch();
+      if (deadline - clock.now() <= 0) throw expiredBeforeDispatch();
       if (current.agent_status === "unknown")
         throw new Error(`Agent ${agent.pane_id} ended in unknown`);
       if (current.agent_status === "blocked") {
@@ -359,15 +376,18 @@ async function runAttempt(
       }
     }
     try {
-      promptSettled = herdr.promptAgentAndWait
-        ? await herdr.promptAgentAndWait(
-            agent.pane_id,
-            prompt,
-            // ISSUE-124：沒有重試過就維持回合上限 timeoutMs（契約是「等待上限＝timeoutMs」，不因為
-            // 算出 deadline 之後過了幾毫秒而變成 timeoutMs-1）；重試之後才改用共享預算的剩餘時間。
-            dispatchTimeout,
-          )
-        : (await herdr.promptAgent(agent.pane_id, prompt), undefined);
+      // 重送只用「送出」RPC，不用 atomic 送出＋等待（review F10／F11）：送達後立刻記錄重送，
+      // 之後的等待走下面可中斷（abortable）的觀察迴圈。新 nonce 讓舊的 idle 與畫面不會被誤認。
+      promptSettled =
+        herdr.promptAgentAndWait && !resend
+          ? await herdr.promptAgentAndWait(
+              agent.pane_id,
+              prompt,
+              // ISSUE-124：沒有重試過就維持回合上限 timeoutMs（契約是「等待上限＝timeoutMs」，不因為
+              // 算出 deadline 之後過了幾毫秒而變成 timeoutMs-1）；重試之後才改用共享預算的剩餘時間。
+              dispatchTimeout,
+            )
+          : (await herdr.promptAgent(agent.pane_id, prompt), undefined);
       break;
     } catch (error) {
       if (isPromptStalled(error)) {
@@ -471,7 +491,8 @@ async function runAttempt(
         }
         const text = framed ?? (resend ? "" : transcript.turn.final.trim());
         if (!text) throw noReport();
-        return complete(text, false);
+        const done = await complete(text, false);
+        if (done) return done;
       }
     }
     if (["idle", "done"].includes(lastStatus) && !transcript?.turn.completed) {
@@ -482,7 +503,8 @@ async function runAttempt(
           if (fromHook.paired) return emptyFrame();
           throw noReport();
         }
-        return complete(fromHook.text, false);
+        const done = await complete(fromHook.text, false);
+        if (done) return done;
       }
     }
     // An available structured turn that is still pending is authoritative.
@@ -516,10 +538,16 @@ async function runAttempt(
               check();
               fromHook = hookFrame(current);
             }
-            checkReportBudget();
-            if (fromHook?.text.trim()) return complete(fromHook.text, false);
+            // 寬限上限就是截止時間；終端框已在期限內讀到，寬限用完不算逾時（review F9）。
+            check();
+            if (fromHook?.text.trim()) {
+              const done = await complete(fromHook.text, false);
+              if (done) return done;
+              continue;
+            }
           }
-          return complete(text, true);
+          const done = await complete(text, true);
+          if (done) return done;
         }
       }
     }

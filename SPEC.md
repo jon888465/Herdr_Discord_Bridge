@@ -718,7 +718,7 @@ Discord 傳入的附件目錄 `<cwd>/.herdr-discord-bridge/attachments/message-*
 - 回合報告契約：空框要求重送一次（ISSUE-238，2026-12-07，已修正、待實機驗收）：`runTeamTurn` 在回合已完成、`BRIDGE_BEGIN…END` **成對出現但中間是空的或只有空白**時（Codex rollout、hook 最後訊息、畫面三個來源一致），不立即失敗，改對同一個 Agent（同一 pane、同一 session）送一次簡短的重送提示，要求把完整報告放在新的一對標記之間。限制：
   - 每回合最多重送一次；重送用新的 nonce、畫面 baseline、transcript／rollout 查找與 hook 起點，`observeSession` 也用新的 nonce。提示照原格式先寫結尾標記再寫開頭標記。
   - 只接受新標記之間的內容：舊框、舊 hook 訊息、提示回顯、標記外的 `codingResult` JSON 都不採用；重送回合不套用 ISSUE-186 的缺開頭標記放寬，rollout 也不退回沒有框的全文。
-  - 沿用原回合的截止時間，不延長；abort、pane／terminal／workspace／Agent／session 核對、blocked／unknown 規則不變。送出前同樣執行 `beforePromptAttempt`，`agent_not_ready` 與 `agent_prompt_stalled` 的處理與首次派送相同；不再呼叫 `beforeDispatch`（`turn_dispatched` 不重複）。
+  - 沿用原回合的截止時間，不延長；abort、pane／terminal／workspace／Agent／session 核對、blocked／unknown 規則不變。送出前同樣執行 `beforePromptAttempt`，`agent_not_ready` 與 `agent_prompt_stalled` 的處理與首次派送相同；不再呼叫 `beforeDispatch`（`turn_dispatched` 不重複）。重送只用「送出」RPC（`promptAgent`），不用 atomic 送出＋等待：送達（或 `agent_prompt_stalled`）後立刻記錄重送，之後等待回覆走可中斷的觀察迴圈。Herdr 沒有回報 session 時，記下空框那一回合 Stop hook 的 session；重送回合要看到同一個 session、且在空框之後的另一個 Stop 事件才採用報告，不同就是身分改變，沒看到就繼續等到截止。報告在期限內讀到後，hook 寬限期、`beforeComplete` 與 session 查詢等收尾不再以期限推翻它（寬限上限仍是截止時間）。
   - 重送後仍是空框回 `Agent … completed without a report (report resend was already requested)`；等不到回覆時仍是原本的逾時錯誤（`isTurnDeadlineError` 照常辨識），訊息尾端加上同一句註記。送不出去回 `completed without a report; report resend prompt was not delivered …`；沒有剩餘時間則不送。
   - 紀錄：Team 任務寫 `report_resend_requested` 事件，task 的 `reportResends` 記時間、phase 與 assignment id（Lead 回合沒有 assignment id）；`card review`／`card fix` 在卡片流程紀錄寫 `report_resend_requested`（phase 與輪次）；handoff journal 寫同名事件。`team discuss` 與 console 直接提問會重送，但沒有持久紀錄。
   - 非空的框、缺開頭標記（ISSUE-186／188）、完全沒有框的行為不變。
