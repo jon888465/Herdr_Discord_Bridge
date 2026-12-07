@@ -1,6 +1,6 @@
 # 遠端 Lead：卡片指定 Lead 跑在遠端 machine
 
-需求卡 `REQ-20261127-remote-lead`（plugin 狀態目錄，不在 repo）。ISSUE-225。2026-12-02 更新：**第 1 階段已實作待驗收；第 2 階段已部署，2026-12-03 實機通過（readonly、遠端 codex Lead 與斷線不 fallback 手動斷線各 1 個樣本；agy 當遠端 Lead 尚未實機驗收；見 ISSUE-225、ISSUE-234、ISSUE-235）；第 3 階段一之一（s3a1）已部署，寫入沙盒實機 1 個樣本通過（作者 pane 關閉後 `card review` 仍可執行，見 ISSUE-225）；s3a2 已實作、待沙盒實機驗收（2026-12-03，見 ISSUE-225）；s3b、第 4 階段未開始。**本文所有「現況」來自讀碼，沒有實機驗證，標明「實測」的除外。
+需求卡 `REQ-20261127-remote-lead`（plugin 狀態目錄，不在 repo）。ISSUE-225。2026-12-07 更新：**第 1 階段已實作待驗收；第 2 階段已部署，2026-12-03 實機通過（readonly、遠端 codex Lead 與斷線不 fallback 手動斷線各 1 個樣本；agy 當遠端 Lead 尚未實機驗收；見 ISSUE-225、ISSUE-234、ISSUE-235）；第 3 階段一之一（s3a1）已部署，寫入沙盒實機 1 個樣本通過（作者 pane 關閉後 `card review` 仍可執行，見 ISSUE-225）；s3a2 已部署，寫入沙盒實機 1 個樣本通過（作者 pane 關閉後 L2 `card loop` 跑到停在 CI，2026-12-07；`card fix` 實機未驗，見 ISSUE-225）；s3b、第 4 階段未開始。**本文所有「現況」來自讀碼，沒有實機驗證，標明「實測」的除外。
 
 ## 1. 目標與非目標
 

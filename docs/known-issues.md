@@ -14,11 +14,15 @@
 
 **根因（讀碼確認）：**`cleanupCardWorktree` 只有 Herdr `worktree.remove`（以 workspace id 為入口）一條路徑，workspace 或目錄不在時直接拋錯，索引永遠停在作用中；它也沒有核對這個 id 現在是否仍是同一個檢出（Herdr 會重用 id，見 ISSUE-218）。
 
+**2026-12-06 相關現象（worktree 目錄已不存在）：**PR #435（卡 `REQ-20261203-remote-lead-s3a2`）merge 後，bridge 的自動清理回 `herdr worktree.remove: worktree_remove_failed fatal: '<worktree 路徑>' is not a working tree`，要求手動 `card cleanup`。查看時該 worktree 目錄已不存在、`git worktree list` 也沒有它，但 bridge 的 worktree 索引仍記為作用中。目錄是何時、被誰移除的**未確認**（不是這次驗收的操作）。這和 workspace 消失一樣，是「cleanup 只走 Herdr `worktree.remove` 一條路」在現場已不完整時直接失敗；修正時應一併處理「目錄已不存在 → 只更新索引與卡片狀態」。
+
 **修正（2026-12-07，行為契約見 `SPEC.md`）：**移除前核對 workspace 對應的路徑；不符或不存在改走不強制的 git 移除；目錄不存在只 prune 與更新紀錄，必要時關閉只剩空 shell 的 workspace；成功路徑沿用 trust 撤銷與 ISSUE-221；新增 `card cleanup --stale [--confirm]` 整理舊紀錄。實作時以真實 git 測試發現：`status.showUntrackedFiles=no` 時不加 `--force` 的 `git worktree remove` 也會刪掉未追蹤檔案，因此移除指令固定覆寫為 `all`。
 
 **review 後修正（2026-12-07，f1、f2）：**(f1) 關閉空 workspace 前，在 pane／process 檢查之後再核對 id 仍屬於索引路徑，不是就不關、不宣稱已關閉；id 已指到別的路徑或無法確認時也不撤銷授權。(f2) 目錄存在時，呼叫 `worktree.remove` 之前也先做同一個 git dirty 檢查（含未追蹤檔案），不再只依賴 Herdr 的判斷；dirty 就保留，檢查失敗就不移除。核對與 close／remove 之間仍有極小時間差（Herdr 沒有條件式操作）。
 
 **測試（2026-12-07，本機 macOS）：**`npm run typecheck`、`npm run lint` 通過；`npm test` 2484 項：2483 pass、0 fail、1 skip（含 review 後新增的 3 項；三項在修正前均失敗）；`git diff --check` 通過。含暫存 repo 的真實 git 測試（乾淨、未追蹤檔案、目錄消失後 prune）。
+
+**PR 階段 review 第 1 輪修正（2026-12-07，PR #438，fixer codex gpt-6.2-sol）：**F1 關閉空 workspace 前另以 `ps` 確認 shell 沒有子程序或同 tty 的其他程序（背景、暫停中的工作），讀不到就不關；F2 舊紀錄整理先寫檔成功才更新記憶體；F3 標記已移除只更新當初取得的那筆紀錄，不會誤標同卡新建的 worktree。修正後 `npm test` 2487 項：2486 pass、0 fail、1 skip（2026-12-07，本機 macOS）。PR diff 超過 review 上限（80,000 字元），修正後的第 2 輪 review 沒有自動執行。
 
 **未驗證項目與下一步：**bridge 未重啟／部署，執行中的 bridge 仍是舊行為。實機待做：(1) 沙盒卡關閉 workspace 後 `card cleanup` 成功一次；(2) 部署後 `card cleanup --stale` 看清單、確認一次並記錄筆數。另未實機確認：目錄已刪、workspace 還開著時 Herdr 是否仍回報其 `checkout_path`（拿不到時一律保留不關），以及 `pane.process_info` 的空 shell 判斷。
 
@@ -225,9 +229,16 @@
 
 ## ISSUE-225：卡片不能指定 Lead 跑在遠端 machine（readonly 第 2 階段已實作待驗收）
 
+**第 3 階段一之二（s3a2）實機驗收（2026-12-07，沙盒 `hdb-write-sandbox`；取代下段「尚未部署、實機未跑、樣本數 0」的說法）：已部署，實機 1 個樣本通過「關掉作者 pane 後 L2 卡 `card loop` 跑到停在 CI」，`card fix` 實機仍無樣本。**部署：#435 合入（`e254955`）後 2026-12-06 以 `scripts/run.sh -r` 重啟；當時 main checkout 另有一段未提交的 coding 規劃提示修改（`src/team-orchestration.ts`，不屬 s3a2），一併被 build 進執行中的 bridge。**做法：**沙盒卡先以 L1 autopick 跑到開 PR；task 結束時 implement Worker 的 pane 已自行關閉，再手動關掉 Lead pane（workspace 隨之消失），把沙盒政策暫改 L2，於 bridge console 手動執行 `card loop <卡> --merge`；驗完政策改回 L0（與備份逐字相同），沙盒 PR 關閉不合併。
+
+- **樣本 1（2026-12-06，卡 `REQ-20261206-s3a2-loop-live`，reviewer 用預設 codex gpt-6-luna）：部分。**作者 pane 都關閉後 loop 沒有被拒絕，兩輪 review 都在新的本機 workspace 執行（03:15、03:16 UTC），但都判 inconclusive（reviewer 稱只看 diff 無法確認是唯一變更、沒有執行驗收命令），loop 依「同一 head 連續 2 次 inconclusive」停下退回人工，沒有走到 fix 或 CI。與 s3a1 樣本同樣是這個 reviewer 判 inconclusive。
+- **樣本 2（2026-12-07，卡 `REQ-20261207-s3a2-loop-live2`，reviewer／fixer 指定 `local:codex:gpt-6.2-sol`）：通過。**autopick 01:11:43–01:13:38 UTC 完成到開 PR；關掉 Lead pane、改 L2 後 `card loop --merge`：reviewer 01:14:08 第 1 輪 pass，進入 CI 階段；沙盒 repo 沒有任何 CI（`gh pr checks` 回 no checks reported），bridge 把「沒有檢查」與進行中同樣看待（`src/card-pr-sync.ts`），等滿約 30 分鐘後 01:43:49 以「等 CI 逾時，沒有 merge」停下。
+- **過程觀察：**卡片 `roles` 指定 `gpt-6.1-sol` 被 autopick 以「不合法 model（須在同 kind 已開放 profile 的配置允許清單）」拒絕（`autopick_stopped`），屬預期的允許清單檢查，改用清單內的 model 後重跑。
+- **仍未驗證：**`card fix` 實機（兩個樣本都沒有 changes_requested）、遠端 fixer 實機、fix 路徑的 codex 探測回合、fixer 身分跨重啟後下一輪 review 的比對、有 CI 的 repo 跑到 CI 結果。沒有 CI 的 repo 要等滿逾時才停，是否改為立即停下未決定。
+
 **第 3 階段一之二（s3a2）最新進度（2026-12-03，卡 `REQ-20261203-remote-lead-s3a2`；取代下方狀態段與 s3a1 段中「s3a2 尚未開始」的說法）：已修正、待驗收。**原始碼與自動化測試完成，尚未部署、實機未跑。內容：(1) `card fix` 不依賴作者 pane、不再拒絕遠端 Lead，作者用 `roles.fixer`，未指定時用已記錄的 Lead 種類在本機 worktree 的新 workspace 啟動新 session（新增 `src/card-workspace.ts`）；(2) fix 成功後記錄 fixer 的種類、machine、session（新增 `src/card-fixers.ts`，`card-fixers.json`），下一輪 `card review` 的作者改用最後一個 fixer，reviewer 不可與 writer 或任何 fixer 同 session，fixer session 不明則拒絕；失敗的一圈不記，記錄失敗或 session 不明時回覆附警告；(3) 遠端 fixer 派工前，session 不明或與 writer／先前 fixer 相同就拒絕（codex 先送探測回合），拒絕時不送提示並清理遠端資源；(4) 遠端 reviewer 的 workspace 與 cwd 走遠端路徑，不對本機 Herdr 建 workspace；(5) 建 workspace 後拿不到 pane id 就關掉剛建的 workspace，清理失敗寫進錯誤或 `closeNote`；(6) 取消 `card-fix-wiring` 的遠端 Lead 拒絕。**行為變化：**本機 fixer 啟動時還沒有 session，回合結束後多讀一次 Agent 清單。**測試（2026-12-03，本機 macOS；新測試先因缺少模組與依賴而 typecheck 失敗，再實作）：**涵蓋驗收條件列的六項（含遠端 reviewer 成功派工、遠端 Lead 未指定 fixer）；本機 L1／L2 既有流程（`card fix`、`card loop`）測試全數通過。`npm run typecheck`、`npm run lint`、`npm test` 通過，結果見本段最後。**未驗證：**寫入沙盒關掉作者 pane 後，L2 卡 `card loop` 跑到停在 CI 一次，**尚未執行，樣本數 0**；`card fix` 實機、遠端 fixer 實機、fix 路徑的 codex 探測回合、fixer 身分跨重啟後下一輪 review 的比對皆無實機樣本；bridge 仍跑舊版。**驗證結果（2026-12-03，本機 macOS）：**`npm run typecheck` 通過；`npm run lint` 通過（307 個檔案）；`npm test` 2463 項，2462 pass、0 fail、1 skip。
 
-更新日期：2026-12-03。狀態：**第 2 階段已部署，實機通過（部分驗收）：readonly 卡、遠端 codex Lead、不指定 model／effort（1 個樣本）；「斷線不 fallback 本機」手動斷線各 1 個樣本（Lead 執行中、撿卡前）；agy 當遠端 Lead 尚未實機驗收，遠端斷線後的現場清理有缺口（ISSUE-235）；第 1 階段亦待實機驗收；第 3 階段一之一（s3a1）已部署，沙盒實機 1 個樣本通過「作者 pane 關閉後 `card review` 仍可執行」；s3a2、s3b、第 4 階段尚未開始。**設計 A 到 E 已確認。使用者要求卡片 `lead` 可以寫成 `agy-machine:agy:neon:medium`（遠端 machine 的 agy，model neon、effort medium）。需求卡 `REQ-20261127-remote-lead`（plugin 狀態目錄，不在 repo）。
+更新日期：2026-12-07。狀態：**第 2 階段已部署，實機通過（部分驗收）：readonly 卡、遠端 codex Lead、不指定 model／effort（1 個樣本）；「斷線不 fallback 本機」手動斷線各 1 個樣本（Lead 執行中、撿卡前）；agy 當遠端 Lead 尚未實機驗收，遠端斷線後的現場清理有缺口（ISSUE-235）；第 1 階段亦待實機驗收；第 3 階段一之一（s3a1）已部署，沙盒實機 1 個樣本通過「作者 pane 關閉後 `card review` 仍可執行」；第 3 階段一之二（s3a2）已部署，沙盒實機 1 個樣本通過「作者 pane 關閉後 L2 `card loop` 跑到停在 CI」（2026-12-07），`card fix` 實機未驗；s3b、第 4 階段尚未開始。**設計 A 到 E 已確認。使用者要求卡片 `lead` 可以寫成 `agy-machine:agy:neon:medium`（遠端 machine 的 agy，model neon、effort medium）。需求卡 `REQ-20261127-remote-lead`（plugin 狀態目錄，不在 repo）。
 
 **設計初稿時的現況（2026-11-27，非目前狀態）：**`lead` 欄位只接受種類（`claude`／`codex`／`agy`／`pi`），Lead 一律在本機啟動；`roles` 沒有 lead。第 1 階段加入解析與拒絕檢查，第 2 階段實作狀態見下文。**設計文件：**[docs/remote-lead.md](remote-lead.md)（仍待實機驗收）。
 
