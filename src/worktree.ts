@@ -402,8 +402,42 @@ export async function workspaceOwnership(
 
 const SHELLS = new Set(["sh", "bash", "zsh", "fish", "dash", "ksh", "csh", "tcsh", "nu"]);
 
+async function readLocalProcesses(): Promise<string> {
+  const { stdout } = await execFileAsync(
+    "/bin/ps",
+    ["-Aww", "-o", "pid=,ppid=,tty=,comm="],
+    { timeout: 3000, maxBuffer: 4 * 1024 * 1024 },
+  );
+  return stdout;
+}
+
+function shellsHaveNoJobs(output: string, shells: number[]): boolean {
+  const processes = new Map<number, { parent: number; tty: string; name: string }>();
+  for (const line of output.trim().split("\n")) {
+    const match = /^\s*(\d+)\s+(\d+)\s+(\S+)\s+(.+)$/.exec(line);
+    if (!match) return false;
+    const [, pid, parent, tty, command] = match;
+    processes.set(Number(pid), {
+      parent: Number(parent),
+      tty: tty!,
+      name: path.basename(command!).replace(/^-/, ""),
+    });
+  }
+  return shells.every((pid) => {
+    const shell = processes.get(pid);
+    if (!shell || /^\?+$/.test(shell.tty) || !SHELLS.has(shell.name))
+      return false;
+    // 背景／暫停的工作不在前景群組；也檢查同 tty 但父程序已變更的工作。
+    for (const [otherPid, process] of processes) {
+      if (otherPid !== pid && (process.parent === pid || process.tty === shell.tty))
+        return false;
+    }
+    return true;
+  });
+}
+
 /**
- * 只有每個 pane 都是「沒有 Agent、前景只有 shell 本身」才關閉 workspace；
+ * 只有每個 pane 都是「沒有 Agent、前景只有 shell 本身，且沒有子程序或同 tty 的其他程序」才關閉 workspace；
  * 讀不到或不確定就保留，回傳仍在的 pane id。
  * pane 檢查要時間，關閉前再核對一次 id 仍屬於 `target`；不是就不關，以 `changed` 回報。
  * Herdr 沒有條件式關閉，複核與 close 之間仍有極小的時間差。
@@ -413,6 +447,7 @@ export async function closeIdleWorkspace(
   workspaceId: string,
   repoPath: string,
   target: string,
+  readProcesses = readLocalProcesses,
 ): Promise<{
   closed: boolean;
   panes: string[];
@@ -428,6 +463,7 @@ export async function closeIdleWorkspace(
       .filter((pane) => pane.workspace_id === workspaceId);
     panes = items.map((pane) => text(pane.pane_id) ?? "?");
     if (!items.length) return { closed: false, panes };
+    const shells: number[] = [];
     for (const pane of items) {
       const status = pane.agent_status;
       if (pane.agent || !(status === undefined || status === "unknown"))
@@ -440,15 +476,21 @@ export async function closeIdleWorkspace(
       const processes = Array.isArray(info.foreground_processes)
         ? info.foreground_processes.map(record)
         : [];
+      const shellPid = info.shell_pid;
       const onlyShell =
+        typeof shellPid === "number" &&
+        Number.isSafeInteger(shellPid) &&
+        shellPid > 0 &&
         processes.length > 0 &&
         processes.every(
           (item) =>
-            item.pid === info.shell_pid &&
+            item.pid === shellPid &&
             SHELLS.has(String(item.name).replace(/^-/, "")),
         );
       if (!onlyShell) return { closed: false, panes };
+      shells.push(shellPid);
     }
+    if (!shellsHaveNoJobs(await readProcesses(), shells)) return { closed: false, panes };
     const ownership = await workspaceOwnership(
       port,
       workspaceId,

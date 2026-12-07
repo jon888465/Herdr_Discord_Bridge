@@ -192,6 +192,7 @@ export interface CleanupDeps {
   port: WorktreePort & { cleanupWorkspaceTrust?(cardId: string, cwd: string): void };
   worktrees: Pick<CardWorktreeStore, "active" | "markRemoved"> & Partial<Pick<CardWorktreeStore, "releaseRepoWorkspace">>;
   git: GitWorktreePort;
+  readProcesses?(): Promise<string>;
   deauthorize(workspaceId: string): void;
   now(): string;
 }
@@ -265,6 +266,7 @@ export async function cleanupCardWorktree(
         entry.workspaceId,
         entry.repoPath,
         entry.path,
+        deps.readProcesses,
       );
       if (closing.changed) ownership = closing.changed;
       else {
@@ -285,8 +287,8 @@ export async function cleanupCardWorktree(
     }
     outcome = { via: "git" };
   }
+  deps.worktrees.markRemoved(entry, deps.now());
   deps.port.cleanupWorkspaceTrust?.(cardId, entry.path);
-  deps.worktrees.markRemoved(cardId, deps.now());
   // id 已被別的檢出重用或無法確認時，不撤銷可能正在使用中的授權。
   if (ownership === "owned" || ownership === "absent")
     deps.deauthorize(entry.workspaceId);

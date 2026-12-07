@@ -90,7 +90,7 @@ test("markRemoved ends the worktree, frees the card for a new one, and keeps the
   const f = file();
   const store = new CardWorktreeStore(f);
   store.record(entry, T1);
-  store.markRemoved("REQ-20261103-one", T2);
+  store.markRemoved(store.active("REQ-20261103-one")!, T2);
   assert.equal(store.active("REQ-20261103-one"), undefined);
   assert.deepEqual(store.activeWorkspaceIds(), []);
   assert.equal(store.list()[0].removedAt, T2);
@@ -105,8 +105,8 @@ test("markRemoved ends the worktree, frees the card for a new one, and keeps the
     ],
   );
   assert.throws(
-    () => store.markRemoved("REQ-20261103-none", T2),
-    /no active worktree/,
+    () => store.markRemoved(store.latest(entry.cardId)!, T2),
+    /unknown worktree snapshot/,
   );
 });
 
@@ -155,7 +155,7 @@ test("latest prefers the active worktree, else the most recent removed one, else
   const store = new CardWorktreeStore(file());
   assert.equal(store.latest("REQ-20261103-one"), undefined);
   store.record(entry, T1);
-  store.markRemoved("REQ-20261103-one", T2);
+  store.markRemoved(store.active("REQ-20261103-one")!, T2);
   assert.equal(store.latest("REQ-20261103-one")?.workspaceId, "w9");
   assert.equal(store.latest("REQ-20261103-one")?.removedAt, T2);
   store.record({ ...entry, workspaceId: "w12" }, "2026-11-03T10:00:00Z");
@@ -171,9 +171,9 @@ test("ISSUE-221: bridge 開的 repo 主 workspace 標記：還有作用中的 wo
   store.record({ ...entry, cardId: "REQ-20261103-two", workspaceId: "w10", branch: "card/REQ-20261103-two", path: `${entry.path}-two` }, T1);
   store.markRepoWorkspace(repo, "w8");
   assert.equal(store.releaseRepoWorkspace(repo), undefined, "還有作用中的 worktree");
-  store.markRemoved(entry.cardId, T2);
+  store.markRemoved(store.active(entry.cardId)!, T2);
   assert.equal(new CardWorktreeStore(f).releaseRepoWorkspace(repo), undefined, "還剩一個，重載後標記仍在但不交出");
-  store.markRemoved("REQ-20261103-two", T2);
+  store.markRemoved(store.active("REQ-20261103-two")!, T2);
   const reloaded = new CardWorktreeStore(f);
   assert.equal(reloaded.releaseRepoWorkspace(repo), "w8");
   assert.equal(reloaded.releaseRepoWorkspace(repo), undefined, "只交出一次");
@@ -238,4 +238,25 @@ test("ISSUE-237: 權限等 stat 錯誤不算目錄不存在", (t) => {
     throw Object.assign(new Error("denied"), { code: "EACCES" });
   });
   assert.throws(() => directoryMissing("/Users/example/x"), /denied/);
+});
+
+test("stale confirmation can retry after an index write fails", (t) => {
+  const index = file();
+  const store = new CardWorktreeStore(index);
+  const missing = path.join(path.dirname(index), "missing");
+  store.record({ ...entry, path: missing }, T1);
+  store.listStale("thread-a");
+  const rename = t.mock.method(fs, "renameSync", () => {
+    throw new Error("index write failed");
+  });
+
+  assert.throws(() => store.confirmStale("thread-a", T2), /index write failed/);
+  assert.equal(store.active(entry.cardId)?.path, missing);
+  assert.equal(new CardWorktreeStore(index).active(entry.cardId)?.path, missing);
+
+  rename.mock.restore();
+  assert.deepEqual(store.confirmStale("thread-a", T2), [
+    { cardId: entry.cardId, path: missing },
+  ]);
+  assert.equal(new CardWorktreeStore(index).latest(entry.cardId)?.removedAt, T2);
 });

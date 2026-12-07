@@ -79,7 +79,7 @@ import {
 import { agentOrigin, recordAgentOrigin } from "./agent-origin.js";
 import { readLocalCardFile, runCardCommand } from "./card-command.js";
 import { sharedCardAssignments } from "./card-assignments.js";
-import { sharedCardWorktrees } from "./card-worktrees.js";
+import { sharedCardWorktrees, type CardWorktreeStore } from "./card-worktrees.js";
 import {
   cleanupCardWorktree,
   prepareCardWorktree,
@@ -3368,7 +3368,8 @@ function lazyCardWorktrees() {
       input: Parameters<ReturnType<typeof open>["record"]>[0],
       at: string,
     ) => open().record(input, at),
-    markRemoved: (cardId: string, at: string) => open().markRemoved(cardId, at),
+    markRemoved: (...args: Parameters<CardWorktreeStore["markRemoved"]>) =>
+      open().markRemoved(...args),
     markRepoWorkspace: (repoPath: string, workspaceId: string) =>
       open().markRepoWorkspace(repoPath, workspaceId),
     releaseRepoWorkspace: (repoPath: string) =>

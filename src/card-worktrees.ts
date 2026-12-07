@@ -111,6 +111,7 @@ export interface StaleWorktree {
 
 export class CardWorktreeStore {
   private worktrees: CardWorktree[] = [];
+  private readonly activeSnapshots = new WeakMap<CardWorktree, CardWorktree>();
   private repoWorkspaces: Record<string, string> = {};
   /** 每個對話最後一次列出的舊紀錄（只在記憶體）；確認時只處理看過的項目。 */
   private readonly listedStale = new Map<string, Set<string>>();
@@ -184,7 +185,10 @@ export class CardWorktreeStore {
     const found = this.worktrees.find(
       (entry) => entry.cardId === cardId && !entry.removedAt,
     );
-    return found ? structuredClone(found) : undefined;
+    if (!found) return undefined;
+    const snapshot = structuredClone(found);
+    this.activeSnapshots.set(snapshot, found);
+    return snapshot;
   }
 
   /** 卡片最近的 worktree 紀錄：作用中的優先，否則是最後一筆（可能已清理）。 */
@@ -223,14 +227,17 @@ export class CardWorktreeStore {
     this.save();
   }
 
-  markRemoved(cardId: string, at: string): void {
+  /** 只更新 active() 當時取得的那筆，即使新紀錄的欄位值完全相同。 */
+  markRemoved(snapshot: CardWorktree, at: string): void {
     if (!validTime(at)) throw new Error("invalid time");
-    const entry = this.worktrees.find(
-      (item) => item.cardId === cardId && !item.removedAt,
-    );
-    if (!entry) throw new Error(`no active worktree for ${cardId}`);
-    entry.removedAt = at;
-    this.save();
+    const entry = this.activeSnapshots.get(snapshot);
+    if (!entry) throw new Error("unknown worktree snapshot");
+    if (entry.removedAt) {
+      if (this.worktrees.some((item) => item.cardId === entry.cardId && !item.removedAt))
+        throw new Error(`卡片 ${entry.cardId} 已有新的 worktree，保留其紀錄`);
+      return;
+    }
+    this.saveRemovals([entry], at);
   }
 
   /** 列出「沒有 removedAt 且目錄確定不存在」的項目；不寫入。無法確認的另外列出，永不標記。 */
@@ -266,19 +273,26 @@ export class CardWorktreeStore {
         return false;
       }
     });
-    for (const entry of marked) entry.removedAt = at;
-    if (marked.length) this.save();
+    if (marked.length) this.saveRemovals(marked, at);
     this.listedStale.delete(viewer);
     return marked.map(({ cardId, path }) => ({ cardId, path }));
   }
 
-  private save(): void {
+  private saveRemovals(entries: CardWorktree[], at: string): void {
+    const marked = new Set(entries);
+    this.save(this.worktrees.map((entry) =>
+      marked.has(entry) ? { ...entry, removedAt: at } : entry,
+    ));
+    for (const entry of entries) entry.removedAt = at;
+  }
+
+  private save(worktrees = this.worktrees): void {
     const directory = path.dirname(this.file);
     fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
     const temp = `${this.file}.${randomUUID()}.tmp`;
     const body: FileShape = {
       version: 1,
-      worktrees: this.worktrees,
+      worktrees,
       ...(Object.keys(this.repoWorkspaces).length ? { repoWorkspaces: this.repoWorkspaces } : {}),
     };
     try {
