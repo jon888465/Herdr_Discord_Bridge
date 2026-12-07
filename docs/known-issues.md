@@ -263,6 +263,16 @@
 
 **設計初稿時的現況（2026-11-27，非目前狀態）：**`lead` 欄位只接受種類（`claude`／`codex`／`agy`／`pi`），Lead 一律在本機啟動；`roles` 沒有 lead。第 1 階段加入解析與拒絕檢查，第 2 階段實作狀態見下文。**設計文件：**[docs/remote-lead.md](remote-lead.md)（仍待實機驗收）。
 
+**第 1 階段拒絕路徑實機樣本（2026-12-02，本機 Herdr）：**將 `REQ-20261127-remote-lead` 設為 `ready` 並指定 `lead: agy-pod:agy`。05:47:29 UTC卡片記 `autopick_stopped`，原因為「machine 未開放遠端 Lead（agy-pod）」，沒有啟動遠端 Lead。隨後依使用者要求改為 `lead: local:agy`，六個 Worker／PR 角色仍指定 `codex-pod:codex`，卡片格式驗證通過。這筆樣本只涵蓋 machine 未開放的拒絕情境。
+
+**2026-12-02 本機實機補記：**改用 `lead: local:agy` 後，Bridge 在 05:49:30 UTC記 `autopick_picked`，但 `assign` 立刻失敗，沒有建 worktree。卡片原先整理歷史時缺少標準 `## 描述`，格式檢查雖通過，`buildAssignmentPrompt` 仍拒絕。已補標準描述與驗收條件，保留歷史，並以 `herdr-card-check --ledger` 和既有 build 的 `buildAssignmentPrompt` 驗證。當前 Bridge 已記住這個卡片 ID 的嘗試，原 ID 自動重試需重啟；未重新部署，尚未重派。
+
+**原卡重試（2026-12-02，UTC）：**依使用者授權，05:56 以 `scripts/run.sh --no-hooks` 使用現有 build 重啟 Bridge，確認 Discord Gateway 與 Herdr watcher 已就緒。補上標準段落的原卡成功重新撿取，在 `w64` 建立 worktree，05:58:19 由 `local:agy` 啟動 task `task-00aa0df3-33a2-4898-a95a-2bfb4918e3a9`。已驗證修正後的卡片進入派工流程。第 2 階段遠端 Lead 功能仍待該任務實作與驗收。
+
+**獨立重審（2026-12-02，提交 `7e42d1b`）：**原 Team 任務沒有單獨重跑該指派的入口，而正式 `card review` 需要既有 PR。比對 `codex-pod` 與本機快照的 commit、tree SHA 相同後，用新的 `gpt-6-luna` 唯讀 session 審查；第一次因遠端缺 bubblewrap 無法讀檔，改提供同一 diff 與相關程式後得到 `changes_requested`。本機用乾淨暫存檢出執行 `npm run typecheck`，確定 `src/autopick.ts:333` 的 `input.signal` 參考未宣告的 `input`（TS2552，exit 2）。同一錯誤會使例外路徑在到達遠端 Lead cleanup 前再拋錯。審查另提到 PR loop 的 cleanup 分支，但 Stage 2 唯讀流程在此之前返回；路由錯誤是否能以文字繞過 throw 尚無實證。重審是離線補充證據，原卡仍 `in_progress`、任務 `blocked`，未補記正式 verdict、未開 PR，沒有修改實作分支或重啟 Bridge。
+
+**修正與補審（2026-12-02）：**修正保留 autopick 原始錯誤，路由失敗後的清理例外會留下含 workspace ID 的 `cleanup_pending`，通知保留 worktree 流程拒絕標籤。遠端 Claude 的終端 fallback 回歸測試確認含未跳脫引號的計畫可以進入彙整回合；parser 啟用條件涵蓋所有遠端 Lead。最後一次獨立靜態補審在 `codex-pod` 得到 `pass`，範圍為提供的修正 diff 與呼叫端。 在隔離目錄重跑 `npm run check`（typecheck、build、完整測試）與 `npm run lint`，均通過；2026-12-02 共 2,413 項測試，2,412 通過、1 跳過、0 失敗。 修正留在原卡 worktree，未 commit、開 PR 或部署，原 Team 任務仍 blocked，補審結果未寫入正式閘門。
+
 **設計文件的主要發現（都是讀碼或唯讀查詢，沒有實機驗證）：**(1) 遠端角色已有可重用的機制（快照、遠端 workspace、指紋、cleanup、hook 轉發）；(2) **〔第 3 階段前的歷史；s3a1 起 `card review` 不再拒絕，`card fix` 仍拒絕（s3a2）〕PR 階段的 `card review`／`card fix` 曾要求「作者在本機」、拒絕遠端 Lead**，必須先決定作者與 Lead 的切分；(3) Lead 回的是長 JSON 計畫，遠端沒有 hook 時走終端畫面，而 `parseAssignmentPlan` 沒有 ISSUE-212／224 的補救，**這是開放遠端 Lead 的前置條件**；(4) agy CLI 有 `--model` 與 `--effort`，`agy models` 的 id 帶 effort 後綴（例如 `gemini-4-neon-medium`），但 `cli-adapter` 的 `levelArgs` 目前沒有 agy；(5) `roles` 的 model 欄位可含冒號，使用者寫在 `roles` 的 `GPT-6.2-Astra:medium` 目前整段是 model 名稱，不是 model 加 effort。
 
 **使用者決定（2026-11-27，見文件 §7）：**`lead` 用四段、第四段是 effort（`roles` 的 effort 寫法另案）；PR 階段 review／fix 不再依賴作者 pane；先用任務開始時的快照；遠端 Lead 的 machine 必須有 hook（bridge 的 CLI hook 通道，`machines[].hookSocket`）；先做第 1 階段。**E 也已確認（2026-11-27）：**PR 階段的作者改成 implement 的 writer（與之後 fixer），不再用 Lead（文件已更正第一版對現況的描述——PR 階段目前是把 Lead 當作者代理）；實作在第 3 階段。
@@ -892,6 +902,10 @@
 ## ISSUE-186：team discuss 唯讀同儕討論與缺空格提示
 
 更新日期：2026-11-27。狀態：**重新開啟／待調查（agy 同儕不穩定地被標 `incomplete`：2026-11-23 05:15 UTC 又出現，根因未確認，見「agy 再度未完成」那則）；另有一種**不同機制**的現象（claude 漏寫開頭標記）根因已確認、已修正、待驗收，見最後一則；主路徑的 Discord 實機驗收（2026-11-23）與先前的修正歷史保留如下**。先前：已驗收（Discord thread 主路徑，範圍有限，見下方「Discord 實機驗收」）；再先前：已修正、待驗收。需求 REQ-20261120-team-discuss。
+
+**2026-12-02 遠端 Codex 回覆標記不符（本機 Herdr Bridge，`REQ-20261127-remote-lead`，task `task-00aa0df3-33a2-4898-a95a-2bfb4918e3a9`）：**`review-stage2` 派至 `codex-pod:w6:p1`，Bridge console 有該 pane 的 Stop hook（724 字元），Herdr 顯示 `done`，journal 仍為 `working`，尚未記 review artifact。終端最後一則回覆的 JSON 自報 `pass`，但 `BRIDGE_END` 的 nonce 比同一回覆的 `BRIDGE_BEGIN` 多一個字元。用現有 build 的 `extractFrame` 對實際終端片段離線重播，原始片段無法取框，僅將結尾標記改成預期值的對照可取到 JSON。這證實終端 fallback 無法收錄，尚未取得 Stop hook payload 原文以獨立核對它的標記。未放寬取框、未補寫 verdict、未重派；實作提交 `7e42d1b` 與 verify exit 0 已在原任務中。
+
+**後續（2026-12-02 07:19 UTC）：**`review-stage2` 等待 60 分 5 秒後逾時，journal 的 `task_failed` 保留 task 為 `blocked`，卡片記 `autopick_stopped`，原因為目前版本無通過的 review。實作、verify 已完成，沒有開 PR，原 worktree 保留。逾時診斷顯示 Stop hook 有一個正確的開頭標記、零個符合的結尾標記，`frame=false`，與先前的終端重播吻合。此輪未重派或補寫 verdict。
 
 - 症狀／根因：Discord 或 console 輸入 `team ask討論…` 時，切字保留了緊接的文字，Team dispatcher 落到通用 usage。一般 `team ask` 只用已配置的 Workers，單 Agent workspace 缺少獨立同儕討論與新 session 後備。ISSUE-185 是之前卡片指派的 Lead 就緒競態，與本指令實機驗收分開追蹤。
 - 修正／預期：`team discuss` 以本機 active Agent 彙整，優先使用 workspace 同儕，缺額由 Claude Sonnet、Codex、Agy 的新 session 補上。新增缺空格提示、額度與模型來源回報、獨立／匿名唯讀回合、工作樹指紋、workspace scope cancel 與 owned pane 清理。見 [SPEC](../SPEC.md#本機唯讀同儕討論)。
@@ -2249,7 +2263,9 @@ r1 在 w1 通過自動化檢查後發現六項缺口，前一輪測試未涵蓋�
 
 ## ISSUE-135：卡片事件通知的標題把「Lead 不在候選清單」說成「專案政策未滿足」
 
-更新日期：2026-11-10。狀態：**重新開啟（部分）**——#202 只處理了「Lead 不可用」與「敏感路徑」兩種原因，其他 `autopick_stopped` 原因的標題仍會被關鍵字誤標（見下方 2026-11-10 實機觀察）。先前狀態與觀察保留於下方歷史；根因現已由程式碼確認。
+更新日期：2026-12-02。狀態：**重新開啟（部分）**——#202 只處理了「Lead 不可用」與「敏感路徑」兩種原因，其他 `autopick_stopped` 原因的標題仍會被關鍵字誤標（見下方 2026-11-10 實機觀察）。先前狀態與觀察保留於下方歷史；根因現已由程式碼確認。
+
+**2026-12-02 敏感路徑實機樣本（PR #418）：**`REQ-20261110-sensitive-stop-live` 的獨立 review 通過，Ubuntu 和 macOS CI 均為 success。05:39:29 UTC執行中的 Bridge 正確擋下自動 merge 並記錄 `merge_blocked`、`loop_stopped` 和 `failed`。將實際 `failed` 事件輸入現有 build 的 `notificationReason`，結果為「敏感路徑未滿足」。同一輪已收到 `merge_blocked · 敏感路徑未滿足` 的實際通知。隨後也收到 `autopick_stopped · 敏感路徑未滿足`。亦收到 `loop_stopped · 敏感路徑未滿足`。三種事件的通知標題均正確，敏感路徑分類已實機驗收（1 個樣本）。其他停止原因分類繼續追蹤。
 
 **實機觀察（2026-11-10，本機 macOS，bridge 為 main `c020881`（#201、#202）merge 後重啟的程序；測試卡 `REQ-20261110-stop-reason-live`（`lead: codex`，在 `scripts/` 新增一行檔案，PR #203））：**卡片因 reviewer 連續 2 次 `inconclusive`（原因見 ISSUE-139）停下，卡片流程紀錄寫的實際原因是「失敗：autopick_stopped；原因：loop：同一個 head 的 review 連續 2 次 inconclusive（沒有可修的結論），退回人工處理」（01:06:24Z）；但 `notify` 對象收到的通知標題是「autopick_stopped · review 條件、版本條件未滿足」。**這與 #202 預期不符：**標題說的是「review 條件、版本條件未滿足」，實際原因是 review 沒有結論，與版本無關。同一次事件的 `loop_stopped` 通知標題是「review 條件未滿足」（沒有版本條件）。
 
@@ -2257,7 +2273,7 @@ r1 在 w1 通過自動化檢查後發現六項缺口，前一輪測試未涵蓋�
 
 **修正方向（尚未實作）：**不要再讓 `autopick_stopped` 的標題靠通用關鍵字猜；對 bridge 自己產生、文字固定的停止原因（review 連續 inconclusive、review 次數用完、loop 其他固定停止句）各給明確標籤，其餘未知原因回「流程未完成，原因已記錄於卡片」，不猜。`loop_stopped` 事件同理要檢查。要補測試：上面這句實際原因文字必須分類成「review 沒有結論」之類的標籤，且不含「版本條件」。
 
-**未驗證：**敏感路徑停止情境（#202 實際想修的）這次沒有走到，因為 review 先停在 inconclusive；要用驗收條件只含「diff 可驗證」內容的新測試卡才能驗到。
+**2026-11-10 當次未驗證：**敏感路徑停止情境（#202 實際想修的）這次沒有走到，因為 review 先停在 inconclusive；要用驗收條件只含「diff 可驗證」內容的新測試卡才能驗到。
 
 **使用者可見症狀：**測試卡 `REQ-20261109-lead-live-reject`（`lead: pi`，不在 `autopick_lead: claude, codex` 內）被拒絕時，卡片的事件原因正確寫「Lead『pi』不在政策候選清單內，不撿這張卡」，但 `notify` 對象收到的通知標題是「autopick_stopped · 專案政策未滿足」。這不是專案等級或專案選用的問題，標題會誤導使用者去查專案政策。
 
@@ -2297,7 +2313,9 @@ r1 在 w1 通過自動化檢查後發現六項缺口，前一輪測試未涵蓋�
 
 ## ISSUE-133：`autopick_stopped` 的原因只留 loop 輸出的前 200 字，真正的停止原因被截掉，通知因此誤導
 
-更新日期：2026-11-10。狀態：已修正、待驗收（部分實機證據，見下）。先前重現與根因證據保留於下方歷史。
+更新日期：2026-12-02。狀態：已驗收（敏感路徑停手原因，1 個實機樣本）。先前重現與根因證據保留於下方歷史。
+
+**敏感路徑實機驗收（2026-12-02，本機 macOS，Bridge 沿用 2026-11-30 build）：**`REQ-20261110-sensitive-stop-live` 的 PR #418 只新增 `scripts/card-run-sensitive-stop-live.txt`。獨立 review 通過，Ubuntu／macOS CI 成功（run `46818203800`）。05:39:29 UTCBridge 攔下自動合併，卡片 `failed`／`autopick_stopped` 的原因完整寫明敏感檔案路徑與須人工合併，與 `merge_blocked`／`loop_stopped` 一致。使用者授權後在 05:39:43 UTC 手動 squash merge，GitHub 確認 commit `4b689d1`。本次未修改、建置或重啟 Bridge。通知標題與送達狀態見 ISSUE-135。
 
 **實機部分驗證（2026-11-10，本機 macOS，bridge 為 main `c020881`（#201、#202）merge 後重啟的程序；測試卡 `REQ-20261110-stop-reason-live`（`lead: codex`，在 `scripts/` 新增一行檔案，PR #203））：**卡片事件 `failed`／`autopick_stopped` 的原因文字是實際的停止原因（「loop：同一個 head 的 review 連續 2 次 inconclusive（沒有可修的結論），退回人工處理」，01:06:24Z），不是整段 loop 輸出或被截斷的前段；這部分符合 #202 的預期。**仍沒有驗到的：**敏感路徑造成的停止（原本觸發本 issue 的情境）；通知標題的誤標另見 ISSUE-135（重新開啟）。
 
@@ -3219,7 +3237,7 @@ Team Task 複雜性：同一個 1:1:N 任務可能同時有多個 Agent／Assign
 
 ## ISSUE-017：跨 CLI quota 交接缺少可攜流程
 
-更新日期：2026-10-01。狀態：已修正、待驗收。
+更新日期：2026-11-30。狀態：已驗收（本機 agy → Codex 的手動 skill 接手，一個樣本）。
 
 症狀／需求：來源 Agent 接近 quota 上限或已不能回答時，希望由其他 CLI 復原指定 session，包含 AGY。現有 bridge handoff 只有近期有界 terminal output，不保證保留原始目標、決策及未完成工作。
 
@@ -3240,9 +3258,11 @@ Team Task 複雜性：同一個 1:1:N 任務可能同時有多個 Agent／Assign
 
 標準 apply_patch 讀取既有文件受環境 bwrap namespace 錯誤阻擋，改用已授權 shell 的檔案更新完成；非 skill 執行測試失敗。比較時另確認本機 console effectiveTarget 優先 workspace active target，故文件要求 handoff 後以 current 核對，不將 dispatch 成功等同所有介面已切換；本輪不更動 routing。
 
-未驗證：所有真實跨 CLI session 接手、AGY 原生歷史可讀性、CLI 自動 discovery、來源耗盡時與並行 writer 的實際操作。沒有重跑 Bridge build／unit tests；無原始碼修改、未重啟／部署，執行中 bridge 未驗證，舊訊息不補送。未全域安裝、未 commit／push。
+**實機接手（2026-11-30，本機 macOS 26.5 arm64，HEAD `3d33789`）：**Codex 依使用者指定的 agy conversation ID 讀取本機可讀 JSONL，核對可見訊息、交接封包、HEAD、既有 diff 與 source pane 閒置狀態，寫入 receipt 後續跑一項 Pi 實測。所讀記錄含截斷欄位，排除隱藏內容。Pi 測試受 LM Studio Metal OOM 阻擋，交接流程已完成。
 
-下一步：依 docs/session-handoff.md 驗收矩陣記錄實際 CLI 版本／ID／工作樹與接手結果；尚未有全 CLI 原生相容或 live 接手成功證據。
+未驗證：其他方向及 CLI、CLI 自動 discovery、來源耗盡時與並行 writer 的實際操作。沒有重跑 Bridge build／unit tests；無原始碼修改、未重啟／部署，執行中 bridge 未驗證，舊訊息不補送。未全域安裝、未 commit／push。
+
+下一步：依 docs/session-handoff.md 驗收矩陣補其他方向、來源耗盡與並行 writer 情境。
 
 ### 2026-10-01 補上 Grok Build adapter
 
@@ -6151,6 +6171,8 @@ H2 自動撿卡 L2 進度（2026-11-06）：四次嘗試各停在不同環節—
 **實機驗收（2026-11-06）：**修正（PR #134，`495969f`）合併並於 07:57:34Z 重啟 bridge 後，task `task-e9cb8674-b86c-42b0-b639-544054c2632f` 在三個診斷完成後，08:03:56Z 的第二回合（writer `impl-agy-pool`）計畫通過 `plan_validated` 並完成實作與 review。修正前 task `task-4cf4eab3-0449-4dd3-af75-d4c2c26a39fd` 的同一步因 `references unknown finding d2-optin-roster` 失敗。注意：我沒有逐項檢查該計畫的 `artifactRefs`，只確認計畫通過了引擎驗證。
 
 ## ISSUE-106：coding 計畫驗證失敗沒有回饋 Lead 重排，直接令 task 失敗
+
+**2026-12-06 補記（已修正、待驗收）：**沙盒已完成實作後，Lead 連續三次回傳帶多餘右大括號的雙指派計畫。原始 frame 重播 3/3 重現解析拒絕；離線修正括號後 3/3 可解析。Coding 規劃提示新增合法的雙指派範例及括號指引，保留原解析與驗收閘門。Build、lint 與相關測試 12/12 通過；新版提示的獨立 Lead CLI 重測一次成功解析兩個正確指派。**部署（2026-12-07 更正）：**這份修改當時只在 main checkout 未提交，但 2026-12-06 與 12-07 以 `scripts/run.sh -r` 部署時一併 build，之後執行中的 bridge 已含新提示；其間的 autopick（s3a2 沙盒驗收卡、ISSUE-237 修正卡）規劃都成功解析，但不是針對本問題的驗收。正式派工仍待沙盒驗收。
 
 更新日期：2026-11-06。狀態：已修正、待驗收（原始碼與自動化檢查完成；**尚未實機驗證、尚未重啟或部署 bridge**）。
 
