@@ -143,7 +143,7 @@ test("branchFacts reports the head, how many commits are ahead of the base, and 
         "/r",
         "rev-list",
         "--count",
-        "03364e63f79f..refs/heads/card/REQ-20261103-ab",
+        "03364e63f79f..0123456789abcdef0123456789abcdef01234567",
       ],
       ["-C", "/w", "status", "--porcelain"],
     ],
@@ -190,9 +190,13 @@ test("branchFacts refuses a branch or base that does not look right before runni
   assert.equal(exec.calls.length, 0);
 });
 
-test("pushBranch pushes exactly the card branch to origin, never forced", async () => {
+test("pushBranch pushes the verified SHA to the card branch on origin, never forced", async () => {
   const exec = fakeExec(() => "");
-  await pushBranch(exec, { repoPath: "/r", branch: "card/REQ-20261103-ab" });
+  await pushBranch(exec, {
+    repoPath: "/r",
+    branch: "card/REQ-20261103-ab",
+    headSha: "0123456789abcdef0123456789abcdef01234567",
+  });
   assert.deepEqual(exec.calls, [
     {
       file: "git",
@@ -201,7 +205,7 @@ test("pushBranch pushes exactly the card branch to origin, never forced", async 
         "/r",
         "push",
         "origin",
-        "refs/heads/card/REQ-20261103-ab:refs/heads/card/REQ-20261103-ab",
+        "0123456789abcdef0123456789abcdef01234567:refs/heads/card/REQ-20261103-ab",
       ],
       cwd: undefined,
     },
@@ -224,7 +228,11 @@ test("pushBranch only accepts card/ branches", async () => {
     "-f",
   ])
     await assert.rejects(
-      pushBranch(exec, { repoPath: "/r", branch }),
+      pushBranch(exec, {
+        repoPath: "/r",
+        branch,
+        headSha: "0123456789abcdef0123456789abcdef01234567",
+      }),
       GithubError,
       branch,
     );
@@ -237,7 +245,11 @@ test("a rejected push becomes a GithubError with the git message and without sec
     failure(`! [rejected] card/x -> card/x (non-fast-forward) token ${token}`),
   );
   await assert.rejects(
-    pushBranch(exec, { repoPath: "/r", branch: "card/REQ-20261103-ab" }),
+    pushBranch(exec, {
+      repoPath: "/r",
+      branch: "card/REQ-20261103-ab",
+      headSha: "0123456789abcdef0123456789abcdef01234567",
+    }),
     (error: unknown) =>
       error instanceof GithubError &&
       error.code === "push_failed" &&

@@ -1,18 +1,19 @@
-// 取得 review 用的 PR 材料（追蹤清單 F5 階段 3b）：head sha、動到的檔案清單、diff。全部唯讀（gh pr view／api／diff），
+// 取得 review 用的 PR 材料（追蹤清單 F5 階段 3b）：head sha、動到的檔案清單、diff。全部唯讀（gh pr view／api），
 // 不 merge、不留言、不改任何東西。目的是讓 reviewer 看到的內容和「這個 head sha」精確對得上：
 // - 只 review 開著的 PR；
-// - 先讀 head、再讀檔案清單與 diff、最後再讀一次 head，兩次不同就整組重讀，到上限仍不同才拒絕（ISSUE-239）；
+// - 先讀 PR 的 base 與 head，以這兩個 commit 取得檔案清單與 diff，再讀一次 PR 狀態；版本不同就整組重讀（ISSUE-239）；
 // - 呼叫端剛推送過 commit 時帶「預期 head」：先等 PR 反映它，取得的 head 不是它就拒絕；
 // - diff 標頭列出的路徑必須和檔案清單完全一致，對不上就拒絕，不猜；
 // - 檔案數與 diff 大小有上限，超過就拒絕並說明要請 Lead 把需求重新切分（使用者 2026-11-04：diff 太大代表規劃切太大）。
 
 import {
   GithubError,
-  pullRequestDiff,
-  pullRequestFiles,
+  comparisonDiff,
+  comparisonFiles,
   pullRequestState,
   type Exec,
   type GithubRepo,
+  type PullRequestState,
 } from "./github.js";
 export const MAX_REVIEW_FILES = 20;
 /** ISSUE-111 raised this limit from 60,000 to 80,000. */
@@ -84,17 +85,17 @@ const shown = (paths: string[]): string =>
     ? `${paths.slice(0, SHOWN).join("、")} 等 ${paths.length} 個`
     : paths.join("、");
 
-async function openHead(
+async function openPullRequest(
   exec: Exec,
   repo: GithubRepo,
   number: number,
-): Promise<string> {
+): Promise<PullRequestState> {
   const current = await pullRequestState(exec, repo, number);
   if (current.state !== "OPEN")
     throw refuse(
       `PR #${number} 已${current.state === "MERGED" ? " merge" : "關閉"}，不是開著的 PR，不需要 review`,
     );
-  return current.headSha;
+  return current;
 }
 
 async function waitForHead(
@@ -104,32 +105,46 @@ async function waitForHead(
   expected: string,
   options: ReviewFetchOptions,
 ): Promise<void> {
-  const now = options.now ?? Date.now;
+  const now = options.now ?? (() => performance.now());
   const sleep =
     options.sleep ??
     ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
   const deadline = now() + EXPECTED_HEAD_WAIT_MS;
-  for (;;) {
-    const head = await openHead(exec, repo, number);
-    if (head === expected) return;
-    const left = deadline - now();
-    if (left <= 0)
-      throw refuse(
-        `PR 尚未反映剛推送的 commit（等了 ${EXPECTED_HEAD_WAIT_MS / 1000} 秒；預期 head ${expected.slice(0, 12)}，PR 目前是 ${head.slice(0, 12)}）；請稍後重新執行`,
-      );
-    await sleep(Math.min(EXPECTED_HEAD_POLL_MS, left));
+  const timedOut = () =>
+    refuse(
+      `PR 尚未反映剛推送的 commit（等了 ${EXPECTED_HEAD_WAIT_MS / 1000} 秒；預期 head ${expected.slice(0, 12)}）；請稍後重新執行`,
+    );
+  const boundedExec: Exec = (file, args) => {
+    const remaining = deadline - now();
+    if (remaining <= 0) throw timedOut();
+    return exec(file, args, { timeoutMs: Math.ceil(remaining) });
+  };
+
+  while (now() < deadline) {
+    let current: PullRequestState;
+    try {
+      current = await openPullRequest(boundedExec, repo, number);
+    } catch (error) {
+      if (now() >= deadline) throw timedOut();
+      throw error;
+    }
+    const remaining = deadline - now();
+    if (remaining <= 0) break;
+    if (current.headSha === expected) return;
+    await sleep(Math.min(EXPECTED_HEAD_POLL_MS, remaining));
   }
+  throw timedOut();
 }
 
-/** 一組完整的讀取（head → 檔案清單 → diff → head）；head 在中途改變回 `undefined`。 */
+/** 一組完整的讀取；base 或 head 在中途改變回 `undefined`。 */
 async function readMaterial(
   exec: Exec,
   repo: GithubRepo,
   number: number,
 ): Promise<ReviewMaterial | undefined> {
-  const before = await openHead(exec, repo, number);
+  const before = await openPullRequest(exec, repo, number);
 
-  const listed = await pullRequestFiles(exec, repo, number);
+  const listed = await comparisonFiles(exec, repo, before);
   if (!listed.complete)
     throw refuse(
       "PR 動到的檔案多到無法取得完整清單；請 Lead 把需求重新切分成較小的部分",
@@ -141,7 +156,7 @@ async function readMaterial(
 
   let diff: string;
   try {
-    diff = await pullRequestDiff(exec, repo, number);
+    diff = await comparisonDiff(exec, repo, before);
   } catch (error) {
     if (error instanceof GithubError && /maxBuffer/i.test(error.message))
       throw refuse(
@@ -169,9 +184,10 @@ async function readMaterial(
       `PR 的 diff 與檔案清單對不上${missing.length ? `：diff 裡沒有 ${shown(missing)}` : ""}${extra.length ? `${missing.length ? "；" : "："}diff 多出 ${shown(extra)}` : ""}`,
     );
 
-  const after = await pullRequestState(exec, repo, number);
-  if (after.headSha !== before) return undefined;
-  return { headSha: before, files, diff };
+  const after = await openPullRequest(exec, repo, number);
+  if (after.headSha !== before.headSha || after.baseSha !== before.baseSha)
+    return undefined;
+  return { headSha: before.headSha, files, diff };
 }
 
 export async function fetchReviewMaterial(

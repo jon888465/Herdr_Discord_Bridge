@@ -12,6 +12,8 @@ import { MAX_REVIEW_DIFF_CHARS, MAX_REVIEW_FILES } from "../src/card-review.js";
 
 const repo = { owner: "jon888465", repo: "Herdr_Discord_Bridge" };
 const HEAD = "0123456789abcdef0123456789abcdef01234567";
+const BASE = "b".repeat(40);
+const NEXT_BASE = "c".repeat(40);
 const OTHER = "fedcba9876543210fedcba9876543210fedcba98";
 
 const diffOf = (...paths: string[]): string =>
@@ -24,30 +26,38 @@ const diffOf = (...paths: string[]): string =>
 
 interface Plan {
   state?: string;
+  states?: string[];
+  bases?: string[];
   heads?: string[];
   files?: string;
   diff?: string | Error;
   filesError?: Error;
 }
 
+const isFiles = (call: string) => call.includes(" --jq .files[]");
+const isDiff = (call: string) => call.endsWith("Accept: application/vnd.github.diff");
+
 function fake(plan: Plan = {}) {
   const calls: string[] = [];
   const heads = [...(plan.heads ?? [HEAD, HEAD])];
+  const states = [...(plan.states ?? [])];
+  const bases = [...(plan.bases ?? [])];
   const exec: Exec = async (file, args) => {
     const joined = `${file} ${args.join(" ")}`;
     calls.push(joined);
     if (joined.startsWith("gh pr view"))
       return {
         stdout: JSON.stringify({
-          state: plan.state ?? "OPEN",
+          state: states.shift() ?? plan.state ?? "OPEN",
+          baseRefOid: bases.shift() ?? BASE,
           headRefOid: heads.shift() ?? HEAD,
         }),
       };
-    if (joined.includes("/files")) {
+    if (isFiles(joined)) {
       if (plan.filesError) throw plan.filesError;
       return { stdout: plan.files ?? "src/a.ts\ntest/a.test.ts\n" };
     }
-    if (joined.startsWith("gh pr diff")) {
+    if (isDiff(joined)) {
       if (plan.diff instanceof Error) throw plan.diff;
       return { stdout: plan.diff ?? diffOf("src/a.ts", "test/a.test.ts") };
     }
@@ -77,18 +87,18 @@ test("it returns the head sha, the changed files and the diff of an open PR, rea
   const order = calls.map((call) =>
     call.startsWith("gh pr view")
       ? "view"
-      : call.includes("/files")
+      : isFiles(call)
         ? "files"
         : "diff",
   );
   assert.deepEqual(order, ["view", "files", "diff", "view"]);
 });
 
-test("every call is read-only and targets the one PR", async () => {
+test("every call is read-only and targets the PR or its comparison", async () => {
   const { exec, calls } = fake();
   await fetchReviewMaterial(exec, repo, 42);
   for (const call of calls) {
-    assert.match(call, /^gh (pr view|pr diff|api --paginate) /, call);
+    assert.match(call, /^gh (pr view 42 |api repos\/)/, call);
     assert.ok(call.includes("jon888465/Herdr_Discord_Bridge"), call);
     assert.equal(/ (-X|--method|--input|-f|-F|--field)\b/.test(call), false, call);
   }
@@ -106,7 +116,7 @@ test("too many files are refused before the diff is fetched, and the reason says
     fetchReviewMaterial(exec, repo, 42),
     (error: unknown) => error instanceof GithubError && /切分/.test(error.message),
   );
-  assert.equal(calls.some((call) => call.startsWith("gh pr diff")), false);
+  assert.equal(calls.some(isDiff), false);
 });
 
 test("a diff over the size limit or over gh's output buffer is refused as too large", async () => {
@@ -178,7 +188,7 @@ function fakeClock() {
 const views = (calls: string[]) =>
   calls.filter((call) => call.startsWith("gh pr view")).length;
 const diffs = (calls: string[]) =>
-  calls.filter((call) => call.startsWith("gh pr diff")).length;
+  calls.filter(isDiff).length;
 
 test("with an expected head it waits while the PR still shows the old head, then reads that head", async () => {
   const { exec, calls } = fake({ heads: [OTHER, OTHER, HEAD, HEAD, HEAD] });
@@ -204,6 +214,7 @@ test("waiting for the expected head times out with its own message and reads no 
   );
   assert.equal(clock.now(), EXPECTED_HEAD_WAIT_MS);
   assert.equal(calls.length, views(calls), "only the head was read");
+  assert.equal(views(calls), EXPECTED_HEAD_WAIT_MS / EXPECTED_HEAD_POLL_MS);
 });
 
 test("a closed or merged PR is refused at once, without waiting for the expected head", async () => {
@@ -225,7 +236,7 @@ test("a head that changes once during a read makes it redo the whole set, using 
   const base = fake({ heads });
   const exec: Exec = async (file, args, options) => {
     const result = await base.exec(file, args, options);
-    if (args[0] === "pr" && args[1] === "diff")
+    if (isDiff(args.join(" ")))
       return { stdout: `${result.stdout}+attempt ${++diffReads}\n` };
     return result;
   };
@@ -234,7 +245,7 @@ test("a head that changes once during a read makes it redo the whole set, using 
   assert.match(material.diff, /\+attempt 2\n$/);
   assert.equal(material.diff.includes("attempt 1"), false);
   assert.equal(views(base.calls), 4);
-  assert.equal(base.calls.filter((c) => c.includes("/files")).length, 2);
+  assert.equal(base.calls.filter(isFiles).length, 2);
 });
 
 test("a head that keeps changing is refused after the attempt limit with the original message", async () => {
@@ -277,9 +288,9 @@ test("other refusals are not retried", async () => {
     [{ diff: 'diff --git "a/x y" "b/x y"\n' }, /無法解析/],
     [{ filesError: Object.assign(new Error("boom"), { stderr: "HTTP 404" }) }, /./],
   ];
-  // 清單不完整：GitHub 的檔案 API 最多回 3000 筆。
+  // 清單不完整：GitHub 的 compare API 最多回 300 筆。
   plans.push([
-    { files: Array.from({ length: 3000 }, (_, i) => `f${i}`).join("\n") },
+    { files: Array.from({ length: 300 }, (_, i) => `f${i}`).join("\n") },
     /完整清單/,
   ]);
   for (const [plan, reason] of plans) {
@@ -290,7 +301,7 @@ test("other refusals are not retried", async () => {
       reason,
     );
     assert.deepEqual(clock.sleeps, []);
-    assert.ok(calls.filter((c) => c.includes("/files")).length <= 1, String(reason));
+    assert.ok(calls.filter(isFiles).length <= 1, String(reason));
     assert.ok(diffs(calls) <= 1, String(reason));
   }
 });
@@ -307,4 +318,59 @@ test("the fetcher used by main.ts forwards the expected head", async () => {
     reviewMaterialFetcher(other.exec, fakeClock())(repo, 42, HEAD),
     /不是剛推送的 commit/,
   );
+});
+
+test("the files and diff are requested by the same fixed base and head SHAs", async () => {
+  const { exec, calls } = fake();
+  await fetchReviewMaterial(exec, repo, 42, { expectedHead: HEAD, ...fakeClock() });
+  const reads = calls.filter((call) => !call.startsWith("gh pr view"));
+  assert.equal(reads.length, 2);
+  for (const read of reads) {
+    assert.ok(read.includes(`/compare/${BASE}...${HEAD}`), read);
+  }
+});
+
+test("a base change with a stable head discards the first comparison", async () => {
+  const { exec, calls } = fake({ bases: [BASE, NEXT_BASE, NEXT_BASE, NEXT_BASE] });
+  const material = await fetchReviewMaterial(exec, repo, 42);
+  assert.equal(material.headSha, HEAD);
+  const reads = calls.filter((call) => call.includes("/compare/"));
+  assert.equal(reads.length, 4);
+  assert.ok(
+    reads.slice(0, 2).every((call) => call.includes(`/compare/${BASE}...${HEAD}`)),
+  );
+  assert.ok(
+    reads.slice(2).every((call) => call.includes(`/compare/${NEXT_BASE}...${HEAD}`)),
+  );
+});
+
+test("an unchanged head is refused when the PR closes or merges during the read", async () => {
+  for (const state of ["CLOSED", "MERGED"]) {
+    const { exec, calls } = fake({ states: ["OPEN", state] });
+    await assert.rejects(fetchReviewMaterial(exec, repo, 42), /不是開著的 PR/);
+    assert.equal(views(calls), 2);
+  }
+});
+
+test("a slow poll is bounded by the remaining time and cannot succeed at the deadline", async () => {
+  for (const fails of [false, true]) {
+    const base = fake({ heads: [OTHER, HEAD] });
+    const clock = fakeClock();
+    const budgets: Array<number | undefined> = [];
+    const exec: Exec = async (file, args, options) => {
+      budgets.push(options?.timeoutMs);
+      await clock.sleep(
+        budgets.length === 1
+          ? EXPECTED_HEAD_WAIT_MS - EXPECTED_HEAD_POLL_MS - 10
+          : 10,
+      );
+      if (fails && budgets.length === 2) throw new Error("query timed out");
+      return base.exec(file, args, options);
+    };
+    await assert.rejects(
+      fetchReviewMaterial(exec, repo, 42, { expectedHead: HEAD, ...clock }),
+      /PR 尚未反映剛推送的 commit/,
+    );
+    assert.deepEqual(budgets, [EXPECTED_HEAD_WAIT_MS, 10]);
+  }
 });
