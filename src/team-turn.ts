@@ -24,7 +24,7 @@ export interface TeamTurnContext {
   /** Revalidate before every actual RPC attempt, including agent_not_ready retries. */
   beforePromptAttempt?: () => void | Promise<void>;
   beforeComplete?: () => Promise<void>;
-  /** ISSUE-238：即將要求 Agent 重送報告（每回合最多一次），供呼叫端記錄。 */
+  /** ISSUE-238：已要求 Agent 重送報告（每回合最多一次），供呼叫端記錄。 */
   onReportResend?: () => void | Promise<void>;
   /**
    * 該 Agent 在 `since`（毫秒時間戳）之後由 CLI hook 回報的完整最終訊息；沒有（或 hook 未啟用）
@@ -269,6 +269,12 @@ async function runAttempt(
   // ISSUE-089：codex 的回覆比 pane 可視高度長時，Herdr 的終端讀取只剩最後幾列，框會遺失；
   // rollout 檔有完整、未換行的最終訊息。沒有已知 session 時用 nonce 找到 rollout。
   let rolloutTriedAt = 0;
+  let rolloutSession: { kind: "id"; value: string } | undefined;
+  const blockedResult: TeamTurnResult = {
+    state: "blocked",
+    text: "Agent is blocked; no completed report for this request",
+    terminal: false,
+  };
   // `paired`：兩個標記都在（只有這種空框會要求重送）。重送回合只認新標記之間的內容。
   const hookFrame = (
     current: AgentRecord,
@@ -324,24 +330,33 @@ async function runAttempt(
       ? Math.max(1, deadline - clock.now())
       : timeoutMs;
     if (resend) {
-      if (!turn.resendRequested) await context?.onReportResend?.();
-      check();
       const remaining = deadline - clock.now();
       if (remaining <= 0) throw expiredBeforeDispatch();
-      // Read the current identity without waiting for a particular lifecycle state.
+      // Wait for a settled lifecycle and recheck identity before dispatch.
       const live = await abortable(
         herdr.waitAgent(
           agent.pane_id,
-          ["idle", "done", "blocked", "unknown", "working"],
+          ["idle", "done", "blocked", "unknown"],
           remaining,
         ),
         signal,
       );
       check();
-      validateIdentity(live, false);
+      const current = validateIdentity(live, false);
       dispatchTimeout = deadline - clock.now();
       if (dispatchTimeout <= 0) throw expiredBeforeDispatch();
-      turn.resendRequested = true;
+      if (current.agent_status === "unknown")
+        throw new Error(`Agent ${agent.pane_id} ended in unknown`);
+      if (current.agent_status === "blocked") {
+        if (!onBlocked) return blockedResult;
+        await onBlocked(current);
+        check();
+        await abortable(
+          clock.sleep(Math.min(100, Math.max(0, deadline - clock.now()))),
+          signal,
+        );
+        continue;
+      }
     }
     try {
       promptSettled = herdr.promptAgentAndWait
@@ -372,13 +387,13 @@ async function runAttempt(
       await abortable(clock.sleep(Math.min(interval, remaining)), signal);
     }
   }
+  if (resend) {
+    turn.resendRequested = true;
+    await context?.onReportResend?.();
+  }
   check();
   if (!resend && !onBlocked && promptSettled?.agent_status === "blocked")
-    return {
-      state: "blocked",
-      text: "Agent is blocked; no completed report for this request",
-      terminal: false,
-    };
+    return blockedResult;
   // 這是本次 Lead／Worker turn 的 report 等待期限；逾時不得以舊 terminal 輸出結案。
   let lastStatus = promptStalled ? "prompt_stalled" : "pending";
   // agent.prompt(wait=...) already waited for this request. Reusing its
@@ -412,12 +427,7 @@ async function runAttempt(
       );
       continue;
     }
-    if (lastStatus === "blocked")
-      return {
-        state: "blocked",
-        text: "Agent is blocked; no completed report for this request",
-        terminal: false,
-      };
+    if (lastStatus === "blocked") return blockedResult;
     if (lastStatus === "unknown")
       throw new Error(`Agent ${agent.pane_id} ended in unknown`);
 
@@ -431,7 +441,10 @@ async function runAttempt(
       rolloutTriedAt = Date.now();
       try {
         const match = await findCodexRolloutByNonce(nonce, since);
-        if (match) transcript = CodexTranscript.fromRollout(match, prompt);
+        if (match) {
+          transcript = CodexTranscript.fromRollout(match, prompt);
+          rolloutSession = { kind: "id", value: match.value };
+        }
       } catch {
         /* 找不到就維持原本的終端讀取 */
       }
@@ -445,7 +458,17 @@ async function runAttempt(
       checkReportBudget();
       if (transcript?.turn.completed) {
         const framed = extractFrame(transcript.turn.final, begin, end);
-        if (framed === "") return emptyFrame();
+        if (framed === "") {
+          // The nonce identifies the completed session even if Herdr has yet
+          // to register it. Require the live record to confirm it before sending.
+          if (
+            !resend &&
+            !hasAgentSession(turn.expectedSession) &&
+            rolloutSession
+          )
+            turn.expectedSession = rolloutSession;
+          return emptyFrame();
+        }
         const text = framed ?? (resend ? "" : transcript.turn.final.trim());
         if (!text) throw noReport();
         return complete(text, false);
