@@ -36,7 +36,7 @@
 
 ## ISSUE-237：卡片 worktree 的 workspace 已被關閉時，`card cleanup` 直接失敗
 
-2026-12-03；更新 2026-12-07。狀態：**已驗收（部分）**：目錄已不存在的單卡清理與 `--stale` 整理各 1 個實機樣本；「workspace 已關閉、目錄還在」的 git 移除路徑與空 shell workspace 自動關閉尚無實機樣本。
+2026-12-03；更新 2026-12-07。狀態：**已驗收（部分）**：目錄已不存在的單卡清理、`--stale` 整理、「workspace 已關閉、目錄還在」的 git 移除與 dirty 保留各 1 個實機樣本；workspace id 被重用時的保護、只剩空 shell 時自動關閉 workspace、Herdr 路徑前的 dirty 檢查尚無實機樣本。
 
 **後續重現與範圍（2026-12-07）：**workspace 已關閉共 3 次（12-03、12-07）；另一種現象是 workspace 還在、worktree 目錄已不存在，回 `worktree_remove_failed … is not a working tree`，共 2 次（12-06、12-07）。索引裡另有 37 筆目錄早已不存在、沒有 `removedAt` 的舊紀錄（卡片所載數字，本次沒有讀取真實索引核對）。
 
@@ -65,7 +65,9 @@
 - **`card cleanup --stale`（1 個樣本，通過）：**未確認時列出 40 筆「目錄已不存在、仍記為作用中」的紀錄、不寫入；以檔案系統獨立核對，40 筆目錄都不存在，未列入的 2 筆目錄確實還在。使用者確認後 `--stale --confirm` 回「已標記 40 筆為已移除（只改索引）」，作用中紀錄由 42 筆降為 2 筆（兩筆目錄仍在、有未提交修改的卡片）。寫入前的索引備份在本機暫存區。
 - **觀察：**`--stale` 只改索引，不會釋放 ISSUE-221 記錄的 repo 主 workspace（沙盒 repo 的主 workspace 紀錄仍在，workspace 由人工關閉）；是否應在最後一筆舊紀錄標記後一併釋放，未決定。
 
-**未驗證項目與下一步：**「workspace 已關閉、目錄還在且乾淨」時改走 `git worktree remove` 的路徑、dirty 時保留、workspace id 被重用時不呼叫 Herdr 移除、只剩空 shell 時自動關閉 workspace（含 `ps` 判斷背景工作），都還沒有實機樣本；下次沙盒卡收尾時驗。
+**workspace 已關閉、目錄還在（2026-12-07，沙盒卡 `REQ-20261207-cleanup-git-live`，政策暫改 L1、驗完改回 L0）：**autopick 跑到開 PR #13 後關閉 Lead pane（workspace 隨之消失）。(1) **dirty 保留（1 個樣本，通過）：**在工作樹放一個未追蹤檔案後 `card cleanup`，03:50:30 UTC 記 `cleanup_pending`（dirty_worktree），回覆「有未提交的修改，已保留」，檔案原封不動。(2) **git 移除（1 個樣本，通過）：**刪掉該檔案再執行，03:50:46 UTC 記 `cleanup_done`，回覆「workspace 不存在或無法確認，改用 git 移除」；目錄與 git 的 worktree 登記都已移除、分支保留、索引標成已移除，沙盒 repo 的主 workspace 依 ISSUE-221 一併關閉。
+
+**未驗證項目與下一步：**workspace id 被重用時不呼叫 Herdr 移除、只剩空 shell 時自動關閉 workspace（含 `ps` 判斷背景工作）、目錄存在且 workspace 屬於該檢出時在 Herdr 移除前的 dirty 檢查，都還沒有實機樣本；之後碰到時補記。
 
 ## ISSUE-236：coding 任務的驗收閘門永久保留舊版本的「唯讀期間版本漂移」，之後的版本即使 review 與 verify 都通過也無法完成
 
@@ -6192,7 +6194,7 @@ H2 自動撿卡 L2 進度（2026-11-06）：四次嘗試各停在不同環節—
 
 ## ISSUE-106：coding 計畫驗證失敗沒有回饋 Lead 重排，直接令 task 失敗
 
-**2026-12-06 補記（已修正、待驗收）：**沙盒已完成實作後，Lead 連續三次回傳帶多餘右大括號的雙指派計畫。原始 frame 重播 3/3 重現解析拒絕；離線修正括號後 3/3 可解析。Coding 規劃提示新增合法的雙指派範例及括號指引，保留原解析與驗收閘門。Build、lint 與相關測試 12/12 通過；新版提示的獨立 Lead CLI 重測一次成功解析兩個正確指派。**部署（2026-12-07 更正）：**這份修改當時只在 main checkout 未提交，但 2026-12-06 與 12-07 以 `scripts/run.sh -r` 部署時一併 build，之後執行中的 bridge 已含新提示；其間的 autopick（s3a2 沙盒驗收卡、ISSUE-237 修正卡）規劃都成功解析，但不是針對本問題的驗收。正式派工仍待沙盒驗收。
+**2026-12-06 補記（已修正、待驗收）：**沙盒已完成實作後，Lead 連續三次回傳帶多餘右大括號的雙指派計畫。原始 frame 重播 3/3 重現解析拒絕；離線修正括號後 3/3 可解析。Coding 規劃提示新增合法的雙指派範例及括號指引，保留原解析與驗收閘門。Build、lint 與相關測試 12/12 通過；新版提示的獨立 Lead CLI 重測一次成功解析兩個正確指派。**部署（2026-12-07 更正）：**這份修改當時只在 main checkout 未提交，但 2026-12-06 與 12-07 以 `scripts/run.sh -r` 部署時一併 build，之後執行中的 bridge 已含新提示；其間的 autopick（s3a2 沙盒驗收卡、ISSUE-237 修正卡）規劃都成功解析，但不是針對本問題的驗收。**沙盒樣本（2026-12-07，卡 `REQ-20261207-cleanup-git-live`，本機 claude Lead）：**3 次規劃（含 review＋verify 雙指派）都一次通過驗證（`plan_validated` 3 次、沒有 `plan_rejected`），1 個樣本；這次沒有重現多餘右大括號，不能單憑一次證明問題消失，持續觀察。
 
 更新日期：2026-11-06。狀態：已修正、待驗收（原始碼與自動化檢查完成；**尚未實機驗證、尚未重啟或部署 bridge**）。
 
