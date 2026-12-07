@@ -12,7 +12,10 @@ import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { commitVerifiedVersion } from "../src/card-commit.js";
 import type { Card } from "../src/card.js";
-import { measureDelivery } from "../src/card-delivery-precheck.js";
+import {
+  DeliveryPrecheckError,
+  measureDelivery,
+} from "../src/card-delivery-precheck.js";
 import { fetchReviewMaterial } from "../src/card-review-fetch.js";
 import { reviewLimitError } from "../src/card-review-fetch.js";
 import {
@@ -22,6 +25,8 @@ import {
 import {
   cardPullRequestBaseHead,
   defaultExec,
+  fetchRemoteBaseBranch,
+  GithubError,
   type Exec,
 } from "../src/github.js";
 
@@ -306,3 +311,204 @@ for (const existing of [false, true]) {
     );
   });
 }
+
+/** A source clone whose origin/main advanced after the clone was made. */
+function staleClone(t: TestContext) {
+  const remote = repository(t);
+  const root = mkdtempSync(join(tmpdir(), "precheck-clone-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const cwd = join(root, "source");
+  execFileSync("git", ["clone", "-q", remote.cwd, cwd]);
+  const git = (...args: string[]) =>
+    execFileSync("git", args, { cwd, encoding: "utf8" });
+  remote.write("merged.txt", "another PR\n");
+  remote.git("add", ".");
+  remote.git("commit", "-qm", "advance base");
+  const baseline = captureCodingTree(cwd);
+  writeFileSync(join(cwd, "new.txt"), "delivery\n");
+  const version = versionFromBaseline(baseline, captureCodingTree(cwd));
+  return { cwd, git, base: remote.head(), version };
+}
+
+const missingBase = (pattern: RegExp) => (error: unknown) => {
+  assert.ok(error instanceof DeliveryPrecheckError);
+  assert.equal(error.code, "missing_base");
+  assert.match(error.message, pattern);
+  return true;
+};
+
+test("ISSUE-240 fetches a missing base once, then measures without touching the worktree", async (t) => {
+  const { cwd, git, base, version } = staleClone(t);
+  const state = () => [
+    git("rev-parse", "HEAD"),
+    git("show-ref", "--heads"),
+    git("status", "--porcelain"),
+  ];
+  const before = state();
+  const budgets: number[] = [];
+  const measured = await measureDelivery(cwd, base, version, undefined, {
+    fetchMissingBase: async (timeoutMs) => {
+      budgets.push(timeoutMs);
+      await fetchRemoteBaseBranch(defaultExec, cwd, "main", timeoutMs);
+    },
+  });
+  assert.deepEqual(measured.files, ["new.txt"]);
+  assert.ok(measured.chars! > 0);
+  assert.equal(budgets.length, 1);
+  assert.ok(budgets[0] > 0 && budgets[0] <= 20_000);
+  assert.deepEqual(state(), before);
+  assert.equal(git("rev-parse", "origin/main").trim(), base);
+});
+
+test("ISSUE-240 a failed fetch is reported as missing_base", async (t) => {
+  const { cwd, base, version } = staleClone(t);
+  await assert.rejects(
+    measureDelivery(cwd, base, version, undefined, {
+      fetchMissingBase: async () => {
+        throw new Error("offline");
+      },
+    }),
+    missingBase(/已嘗試 fetch.*失敗/),
+  );
+});
+
+test("ISSUE-240 a base still missing after fetch is reported as missing_base", async (t) => {
+  const { cwd, base, version } = staleClone(t);
+  let fetches = 0;
+  await assert.rejects(
+    measureDelivery(cwd, base, version, undefined, {
+      fetchMissingBase: async () => void fetches++,
+    }),
+    missingBase(/已嘗試 fetch.*仍缺少/),
+  );
+  assert.equal(fetches, 1);
+});
+
+test("ISSUE-240 does not fetch when the base is already local", async (t) => {
+  const { cwd, head } = repository(t);
+  await measureDelivery(
+    cwd,
+    head(),
+    { headSha: head(), worktreePaths: [] },
+    undefined,
+    { fetchMissingBase: async () => assert.fail("must not fetch") },
+  );
+});
+
+test("ISSUE-240 a hanging fetch is aborted by the shared precheck budget", async (t) => {
+  const { cwd, base, version } = staleClone(t);
+  let received: AbortSignal | undefined;
+  await assert.rejects(
+    measureDelivery(cwd, base, version, undefined, {
+      timeoutMs: 1_500,
+      fetchMissingBase: (_, signal) => {
+        received = signal;
+        return new Promise<void>((_resolve, reject) =>
+          // A late rejection must not surface as unhandled.
+          signal.addEventListener("abort", () =>
+            setImmediate(() => reject(new Error("late"))),
+          ),
+        );
+      },
+    }),
+    missingBase(/已嘗試 fetch.*逾時/),
+  );
+  assert.equal(received?.aborted, true);
+});
+
+const alive = (pid: number) => {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+};
+
+// "signal only" proves the abort alone stops git, without the exec timeout.
+for (const mode of ["production wiring", "signal only"]) {
+  test(`ISSUE-240 the real git fetch process is killed within the budget (${mode})`, async (t) => {
+    const { cwd, git, base, version } = staleClone(t);
+    const root = mkdtempSync(join(tmpdir(), "precheck-hang-"));
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    const script = join(root, "upload-pack.cjs");
+    const pids = join(root, "pids");
+    // Stands in for a stuck server; exits once git is gone, so nothing is orphaned.
+    writeFileSync(
+      script,
+      `require("node:fs").writeFileSync(${JSON.stringify(pids)}, process.ppid + " " + process.pid);
+process.stdin.on("end", () => process.exit()).resume();
+setTimeout(() => process.exit(), 30000);
+`,
+    );
+    git(
+      "config",
+      "remote.origin.uploadpack",
+      `exec '${process.execPath}' '${script}'`,
+    );
+    const started = performance.now();
+    await assert.rejects(
+      measureDelivery(cwd, base, version, undefined, {
+        timeoutMs: 3_000,
+        fetchMissingBase: (timeoutMs, signal) =>
+          fetchRemoteBaseBranch(
+            defaultExec,
+            cwd,
+            "main",
+            mode === "signal only" ? undefined : timeoutMs,
+            signal,
+          ),
+      }),
+      missingBase(/已嘗試 fetch.*逾時/),
+    );
+    assert.ok(performance.now() - started < 15_000);
+    // [git fetch, its upload-pack child]
+    const spawned = readFileSync(pids, "utf8").split(" ").map(Number);
+    for (let tries = 0; spawned.some(alive) && tries < 100; tries++)
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.deepEqual(spawned.filter(alive), []);
+  });
+}
+
+test("ISSUE-240 an exhausted budget skips the fetch", async (t) => {
+  const { cwd, base, version } = staleClone(t);
+  let clock = 0;
+  await assert.rejects(
+    measureDelivery(cwd, base, version, undefined, {
+      // Each reading costs 400ms: the budget runs out around the base check.
+      now: () => (clock += 400),
+      timeoutMs: 1_500,
+      fetchMissingBase: async () => assert.fail("must not fetch"),
+    }),
+    missingBase(/逾時/),
+  );
+});
+
+test("ISSUE-240 the fetch refspec holds only the validated base, never forced", async () => {
+  const calls: Parameters<Exec>[] = [];
+  const runner: Exec = async (...args) => {
+    calls.push(args);
+    return { stdout: "" };
+  };
+  await fetchRemoteBaseBranch(runner, "/repo", "release/stable", 1234);
+  assert.deepEqual(calls, [
+    [
+      "git",
+      [
+        "-C",
+        "/repo",
+        "fetch",
+        "--no-tags",
+        "origin",
+        "refs/heads/release/stable:refs/remotes/origin/release/stable",
+      ],
+      { timeoutMs: 1234, signal: undefined },
+    ],
+  ]);
+  for (const base of ["", "+main", "--force", "a..b", "main:main", "a b", "*"])
+    await assert.rejects(
+      fetchRemoteBaseBranch(runner, "/repo", base),
+      (error) => error instanceof GithubError && error.code === "invalid",
+    );
+  assert.equal(calls.length, 1);
+});

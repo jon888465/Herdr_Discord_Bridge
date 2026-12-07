@@ -2,6 +2,7 @@
 //
 // 這是 bridge 第一次對外 push，所以刻意很窄：
 // - 只能 push `card/<…>` 分支到 `origin`，用明確的 refspec，**永不強制、不帶任何旗標**；
+// - 唯一的 fetch 是 `fetchRemoteBaseBranch`（預檢缺 base 時），只更新 `origin/<base>`，不強制；
 // - 只做 gh 的 pr list／create／checks／view／diff、repo view，以及讀取 PR 檔案清單的 `gh api`（GET）；
 //   **唯一的寫入例外是 `mergePullRequest`（L2 的 `card merge`）**：只合併呼叫端指定的 head（`--match-head-commit`），
 //   永不帶 `--admin`／`--auto`／`--delete-branch`，不改任何設定；
@@ -17,7 +18,7 @@ import { redactSecrets } from "./redact.js";
 export type Exec = (
   file: "git" | "gh",
   args: string[],
-  options?: { cwd?: string; timeoutMs?: number },
+  options?: { cwd?: string; timeoutMs?: number; signal?: AbortSignal },
 ) => Promise<{ stdout: string }>;
 
 export type GithubErrorCode =
@@ -46,7 +47,10 @@ export const defaultExec: Exec = async (file, args, options) => {
   const { stdout } = await execFileAsync(file, args, {
     cwd: options?.cwd,
     timeout: options?.timeoutMs ?? EXEC_TIMEOUT_MS,
-    ...(options?.timeoutMs !== undefined ? { killSignal: "SIGKILL" } : {}),
+    signal: options?.signal,
+    ...(options?.timeoutMs !== undefined || options?.signal
+      ? { killSignal: "SIGKILL" }
+      : {}),
     maxBuffer: 2 * 1024 * 1024,
     env: {
       ...process.env,
@@ -193,11 +197,11 @@ export async function getDefaultBranch(
 }
 
 /** Resolve the live base used by card pr without fetching or modifying local refs. */
-export async function cardPullRequestBaseHead(
+export async function cardPullRequestBase(
   exec: Exec,
   repo: GithubRepo,
   branch: string,
-): Promise<string> {
+): Promise<{ base: string; sha: string }> {
   const open = (await findPullRequests(exec, repo, branch)).find(
     (pr) => pr.state === "OPEN",
   );
@@ -213,7 +217,43 @@ export async function cardPullRequestBaseHead(
   )).trim();
   if (!/^[0-9a-f]{40}$/.test(sha))
     throw new GithubError("unexpected", "could not determine the PR base commit");
-  return sha;
+  return { base, sha };
+}
+
+export async function cardPullRequestBaseHead(
+  exec: Exec,
+  repo: GithubRepo,
+  branch: string,
+): Promise<string> {
+  return (await cardPullRequestBase(exec, repo, branch)).sha;
+}
+
+/**
+ * 只更新 `origin/<base>` 追蹤分支以取得缺少的物件（ISSUE-240）：
+ * 不強制、不帶 tag，不動工作樹與本機分支。
+ */
+export async function fetchRemoteBaseBranch(
+  exec: Exec,
+  repoPath: string,
+  base: string,
+  timeoutMs?: number,
+  signal?: AbortSignal,
+): Promise<void> {
+  assertAbsolute(repoPath, "repository path");
+  if (!BASE_BRANCH.test(base) || base.includes(".."))
+    throw new GithubError("invalid", "invalid base branch");
+  await exec(
+    "git",
+    [
+      "-C",
+      repoPath,
+      "fetch",
+      "--no-tags",
+      "origin",
+      `refs/heads/${base}:refs/remotes/origin/${base}`,
+    ],
+    { timeoutMs, signal },
+  );
 }
 
 export interface BranchFacts {

@@ -2,7 +2,7 @@
 
 ## ISSUE-240：卡片 PR 預檢因本機缺少 PR base commit 而跳過（`missing_base`）
 
-2026-12-07。狀態：**待調查**（發生 1 次；不阻擋流程，修正方向未定）。
+2026-12-07。狀態：**已修正、待驗收**（發生 1 次；不阻擋流程；尚未部署、未做實機驗收）。
 
 **使用者可見症狀：**卡 `REQ-20261207-issue239-review-after-push` 在 07:44:49 UTC 記 `precheck_warning`：「[missing_base] 無法預檢 PR diff：git merge-base 無法執行（本機缺少 PR base commit）」，並依 `notify` 送出「無法預檢」。之後照既有閘門繼續、開出 PR #444，沒有事先的 diff 大小檢查。
 
@@ -10,9 +10,20 @@
 
 **預期行為：**合併其他 PR 後，預檢仍能取得 base 並量測 diff；或至少在缺 base 時先嘗試取得，而不是直接跳過。
 
-**未確認：**預檢的 base 從哪裡取得（`origin/<預設分支>` 或 PR 的 `baseRefOid`）、是否該由預檢在缺 base 時唯讀 fetch 一次，以及 fetch 對遠端 machine 的影響。
+**根因（2026-12-07 讀碼確認）：**預檢的 base 是用 `gh api …/git/ref/heads/<base>` 取得的**遠端**分支最新 SHA（有開著的 PR 用其 base 分支，否則用預設分支）；量測只讀來源 repo 的本機物件庫，缺該 commit 就直接丟 `missing_base`，沒有嘗試取得。
 
-**下一步：**讀 `src/card-delivery-precheck.ts` 取得 base 的路徑後決定修正方向；在此之前，合併 PR 後在來源 repo 先 `git fetch origin` 可避免。
+**修正（2026-12-07，行為契約見 `SPEC.md`）：**
+- `src/github.ts`：`cardPullRequestBase` 同時回傳 base 分支名稱與 SHA；`fetchRemoteBaseBranch` 驗證名稱後執行 `git fetch --no-tags origin refs/heads/<base>:refs/remotes/origin/<base>`（無 `--force`、無 `+`）。
+- `src/card-delivery-precheck.ts`：缺 base 時呼叫一次 fetch 後重檢；失敗、逾時或仍缺少記 `missing_base`。原本每個 Git 指令各 20 秒，改為整次量測（含 fetch）共用 20 秒。
+- `src/main.ts`：`precheckDelivery` 對卡片 worktree 的 `repoPath` 傳入上述 fetch。
+
+**限制：**預檢與這次 fetch 只在橋接本機的來源 repo 執行；遠端 machine 沒有另外的 fetch。遠端 base 分支若被改寫（非 fast-forward），不強制的 fetch 會失敗並記 `missing_base`。超出預算時 bridge 以 `AbortSignal` 中止 fetch，`git fetch` 子行程收到 SIGKILL（exec 的逾時同時保留）；只直接終止 `git fetch` 本身，它啟動的傳輸子行程靠連線中斷自行結束，未逐一終止。
+
+**測試（2026-12-07，本機 macOS）：**`npm run typecheck` 通過；`npm run lint` 通過（307 個 TypeScript 檔）；`npm test` 2555 項，2554 通過、0 失敗、1 略過。新測試在 `test/card-delivery-precheck.test.ts`，用暫存 Git repo／clone 與假的 exec；實作前 build 失敗（缺匯出與參數）。
+
+**Review finding f1（2026-12-07，已修正）：**原本逾時只停止等待，沒有取消 fetch。現在 `Exec`／`fetchRemoteBaseBranch` 接受 `signal`，預算用完先 abort 再回報逾時。測試驗證 callback 收到的 signal 已 aborted，並用暫存 repo 加上卡住的 `remote.origin.uploadpack` 確認實際的 `git fetch` 行程在預算內被終止（含「只靠 signal、不帶 exec 逾時」一例）；`node --test dist/test/card-delivery-precheck.test.js` 19 項全過。
+
+**未驗證／下一步：**部署後觀察下一次「合併其他 PR 後未 fetch」的情況是否沒有 `missing_base`；`main.ts` 的接線沒有自動化測試。未發生前保持待驗收。
 
 ## ISSUE-239：fixer 推上新 commit 後，loop 立刻 review，因「讀取期間 PR 有新的 commit」停下
 
