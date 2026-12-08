@@ -2,13 +2,17 @@
 
 ## ISSUE-249：restart 測試的 create-local 案例會執行真的 hook 安裝程式
 
-2026-12-08。狀態：**待調查**。
+2026-12-08。狀態：**已修正、待驗收**（`create-local` 已帶 `--no-hooks`）。
 
-**症狀／預期：**`test/restart.test.ts` 的 `create-local` 以 `run.sh -r` 執行，沒有帶 `--no-hooks`，也沒有隔離 `HOME`。只要 `dist/src/hook-install-cli.js` 存在，就會用真的 `node` 對目前使用者的 CLI 設定、以及 config 內的遠端 machine 檢查並補裝 hook。預期測試不碰使用者與遠端設定。
+**症狀／預期（修正前）：**`test/restart.test.ts` 的 `create-local` 以 `run.sh -r` 執行，沒有帶 `--no-hooks`，也沒有隔離 `HOME`。只要 `dist/src/hook-install-cli.js` 存在，就會用真的 `node` 對目前使用者的 CLI 設定、以及 config 內的遠端 machine 檢查並補裝 hook。預期測試不碰使用者與遠端設定。
 
 **重現／環境：**本機 macOS，讀碼確認（`scripts/run.sh` 的 `install_hooks`、`src/hook-install-cli.ts`）。2026-12-08 抽查：本機 Claude／Codex 設定檔修改時間早於當日，未發現指向測試隔離副本的路徑；其他 CLI 設定的內容變更與遠端 machine 未驗證。
 
-**根因：**測試缺少隔離。**修正範圍：**尚未修改。**下一步：**該案例加 `--no-hooks` 或使用暫存 `HOME`；並確認它是否為 `create-local` 較慢的原因（未確認）。
+**根因：**測試缺少隔離。**修正範圍：**`test/restart.test.ts` 的 `create-local` 改以 `run.sh -r --no-hooks` 執行；產品程式未改，`HOME` 仍未隔離。
+
+**測試：**2026-12-08，本機 macOS，node v26.12.0；`npm run build` 後 `node --test dist/test/restart.test.js dist/test/run-sh-args.test.js`，71/71 通過。
+
+**未驗證／下一步：**未前後比對使用者 CLI 設定與遠端 machine 以實證測試不再寫入；修正前的執行是否改過其他 CLI 設定或遠端 machine 仍未驗證；hook 安裝是否為 `create-local` 較慢的原因未確認。下一步：跑一次該測試並比對各 CLI 設定檔的修改時間。
 
 ## ISSUE-248：自訂 TMPDIR 下 remote-checkout 的移除腳本測試失敗
 
