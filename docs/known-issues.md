@@ -18,24 +18,23 @@
 
 ## ISSUE-243：唯讀卡完成時沒有任何通知
 
-2026-12-08。狀態：**待調查**（發生 1 次；讀碼確認原因；尚未修正）。
+2026-12-08。狀態：**已修正、待驗收**（唯讀卡通知的原始碼與測試完成；尚未部署或實機驗收）。
 
 **使用者可見症狀：**唯讀調查卡 `REQ-20261208-issue242-length-unsettled`（`mode: readonly`，`notify` 指向發起的 Agent pane）在 2026-12-08 02:06:28 UTC 完成，卡片變成 `done`，但 `notify` 對象只收到 02:04:57 的「bridge 已撿起卡片」，沒有收到完成通知，要人主動去查卡片才知道結果。
 
-**預期行為：**唯讀卡完成時，`notify` 對象收到「已完成」通知，最好附上結果摘要或查看方式（例如 `card show <id>`）。
+**預期行為：**唯讀卡完成時，`notify` 對象收到固定「已完成」通知與 `card show <id>` 查看方式，不傳結果摘要或 Lead 報告。
 
 **根因（2026-12-08 讀碼確認）：**`src/card-notify.ts` 的通知事件清單 `EVENTS`（約 76–87 行）只有 `autopick_picked`、`pr_opened`、`review_verdict`、`ci_result`、`merged`、`failed`、`precheck_warning`、`autopick_stopped`、`merge_blocked`、`loop_stopped`，**沒有 `completed`**。寫入類的卡完成後會接著開 PR，之後的事件有通知；唯讀卡停在 `completed`（卡片同步見 `src/card-sync.ts`），所以完全沒有完成通知。
 
-**可能影響範圍（未確認）：**其他停在 `completed` 而不開 PR 的卡，例如 L0 專案「完成並停在 commit」的卡，推測也一樣沒有完成通知，尚未實測。
+**限制：**不開 PR、停在 commit 的寫入卡（例如 L0）仍沒有完成通知，須另開卡處理；寫入卡不論有無 PR 都不處理 `completed`。前一張卡曾嘗試處理此議題，分支 `card/REQ-20261208-issue243-completed-notify` 已保留；本輪只修唯讀卡。
 
-**修正範圍：**無（尚未處理）。可能方向：把 `completed` 加入通知事件；Agent 收件時注意 ISSUE-148 的進度類過期規則（完成需要人看，應比照 `failed`、`merged` 不過期）；訊息內容沿用現有樣板，只含卡片 id 與固定標籤，不帶任務內文。
+**修正範圍（2026-12-08）：**`src/card-notify.ts` 僅對通知時讀到 `mode: readonly` 的卡處理 `completed`；固定訊息只含經驗證的 id、事件標籤與 `card show` 提示，不讀事件原文或 Lead 報告。沿用既有目標認領與事件 id 去重；不列為 Agent 進度類過期事件。只送啟動後的完成事件，或已存 `<key>-target` 的排隊事件；啟動前未捕捉目標的完成事件不補送（包含剛好在重啟前記錄、尚未捕捉的事件）。沒有新增持久化格式或重啟對帳。
 
-**測試：**無。
+**原始碼與測試（2026-12-08）：**新增 Discord、Agent 固定文字與不洩漏原文、寫入卡零完成通知紀錄、30 分鐘以上排隊仍送、重複 tick／新 notifier 去重與歷史不回補測試。暫時反轉唯讀判斷後，`ISSUE-243 readonly completion delivers fixed text to Discord and Agent once across restart` 失敗（1 fail，預期 2 則實得 1 則）；已還原。`npm run typecheck`、`npm run lint` 通過；`npm run build` 通過；單檔 `node --test dist/test/card-notify.test.js` 25/25 通過（2026-12-08）。`npm test`（2026-12-08）2578 項，2560 通過、18 失敗、0 略過，exit 1；失敗分布於 review 等待、durable question、coding drift／identity、Grok、run.sh Core、handoff 與 team turn 等非本次通知測試。先前一輪完整測試逾 600 秒被中止、沒有完整結果；本輪不能聲稱全套通過。
 
-**未驗證／下一步：**
-1. 確認哪些卡的最後事件是 `completed` 而沒有後續通知（唯讀卡、L0 停在 commit 的卡）。
-2. 決定完成通知是否附結果摘要，或只提示用 `card show` 查看。
-3. 修正後用唯讀沙盒卡驗收 Agent 與 Discord 兩種 `notify` 都收到完成通知。
+**build／部署／驗收：**本輪尚未部署或重啟執行中的 bridge，也未進行 Discord／Herdr 實機驗收；舊完成事件不回補。本機 build 已通過，但沒有重啟部署或實機驗收。
+
+**下一步：**部署並重啟後，以唯讀沙盒卡分別驗收 Discord 與 Agent `notify` 的完成通知；另開卡追蹤 L0 寫入卡限制。
 
 ## ISSUE-242：pi Worker 以 `length` 結束時沒有送出報告，Bridge 要等到回合逾時才結算
 

@@ -75,6 +75,7 @@ export async function assertNotificationTargetReady(
 
 const EVENTS = new Set([
   "autopick_picked",
+  "completed",
   "pr_opened",
   "review_verdict",
   "ci_result",
@@ -232,6 +233,8 @@ function message(
     event.event === "failed" && event.text.includes("autopick_stopped")
       ? "autopick_stopped"
       : event.event;
+  if (event.event === "completed")
+    return `[bridge 通知] ${id} · completed · 已完成；用 \`card show ${id}\` 查看結果`;
   return `[bridge 通知] ${id} · ${name} · ${notificationReason(event)}${link ? `\n${link}` : ""}`;
 }
 
@@ -277,6 +280,7 @@ export function createCardNotifier(deps: NotifyDeps) {
         events: for (const event of ledger.entries.filter((e) =>
           EVENTS.has(e.event),
         )) {
+          if (event.event === "completed" && card.mode !== "readonly") continue;
           const key =
             "notify-" +
             createHash("sha256")
@@ -284,6 +288,8 @@ export function createCardNotifier(deps: NotifyDeps) {
               .digest("hex")
               .slice(0, 40);
           const done = `${key}-done`;
+          if (event.event === "completed" && event.time < deps.startedAt &&
+              !seen.has(`${key}-target`)) continue;
           if (seen.has(done)) continue;
           const finish = (reason: string) => {
             log(`卡片 ${card.id} ${event.event}：${reason}`);
