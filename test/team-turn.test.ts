@@ -1615,3 +1615,147 @@ updated: 2026-12-07
     );
   });
 }
+
+// ISSUE-242：Stop 事件帶非 stop 的停止原因且沒有報告框時，立即失敗。
+const piAgent: AgentRecord = { ...base, agent: "pi", agent_session: { kind: "path", value: "pi-s" } };
+
+async function stoppedTurn(
+  events: InstanceType<typeof import("../src/hook-events.js").HookEventStore>,
+  screen: (prompt: string) => string,
+  record: (prompt: string) => void,
+  timeoutMs = 5_000,
+) {
+  const { createTurnHookFinal } = await import("../src/turn-hook-final.js");
+  const { port, prompts } = resendPort((_n, sent) => screen(sent[0]!), piAgent);
+  const original = port.promptAgent;
+  port.promptAgent = async (target, text) => {
+    await original(target, text);
+    record(text);
+  };
+  const outcome = await runTeamTurn(piAgent, "implement", port, timeoutMs, 20, {
+    hookFinal: createTurnHookFinal(undefined, events),
+  }).then(
+    (result) => ({ result, error: undefined }),
+    (error: unknown) => ({ result: undefined, error: error as Error }),
+  );
+  return { ...outcome, prompts };
+}
+
+const stop = (extra: { message?: string; stopReason?: string; sessionId?: string }) => ({
+  event: "Stop" as const,
+  sessionId: "pi-s",
+  paneId: base.pane_id,
+  message: "",
+  ...extra,
+});
+
+test("ISSUE-242 a non-stop reason fails the turn at once, not as a deadline, without a resend", async () => {
+  const { HookEventStore } = await import("../src/hook-events.js");
+  const { isTurnStoppedError } = await import("../src/team-turn.js");
+  for (const screen of [() => "", (prompt: string) => framedBy(prompt, "  ")]) {
+    const events = new HookEventStore();
+    const started = Date.now();
+    const { error, prompts } = await stoppedTurn(events, screen, () =>
+      events.record(stop({ stopReason: "length" })),
+    );
+    assert.ok(isTurnStoppedError(error), String(error));
+    assert.match(error.message, /completed without a report \(stop reason: length\)/);
+    assert.equal(isTurnDeadlineError(error), false);
+    assert.equal(prompts.length, 1);
+    assert.ok(Date.now() - started < 3_000);
+  }
+});
+
+test("ISSUE-242 a paired report frame wins over the stop reason, from the hook or the screen", async () => {
+  const { HookEventStore } = await import("../src/hook-events.js");
+  let events = new HookEventStore();
+  const fromHook = await stoppedTurn(events, () => "", (prompt) =>
+    events.record(stop({ stopReason: "length", message: framedBy(prompt, "hook report") })),
+  );
+  assert.equal(fromHook.result?.text, "hook report");
+  events = new HookEventStore();
+  const fromScreen = await stoppedTurn(
+    events,
+    (prompt) => framedBy(prompt, "screen report"),
+    () => events.record(stop({ stopReason: "error" })),
+  );
+  assert.equal(fromScreen.result?.text, "screen report");
+});
+
+test("ISSUE-242 older events, other sessions and events without a stop reason change nothing", async () => {
+  const { HookEventStore } = await import("../src/hook-events.js");
+  const cases = [
+    (events: InstanceType<typeof HookEventStore>) => events.record(stop({ stopReason: "length" }), Date.now() - 60_000),
+    (events: InstanceType<typeof HookEventStore>) => events.record(stop({ stopReason: "length", sessionId: "other" })),
+    (events: InstanceType<typeof HookEventStore>) => events.record(stop({})),
+  ];
+  for (const record of cases) {
+    const events = new HookEventStore();
+    const { error } = await stoppedTurn(events, () => "", () => record(events), 300);
+    assert.ok(error && isTurnDeadlineError(error), String(error));
+  }
+});
+
+for (const [name, final, expected] of [
+  ["an empty paired frame", (p: string) => outside(p), undefined],
+  ["unframed text", () => "partial text", undefined],
+  ["a usable paired frame", (p: string) => framedBy(p, "rollout report"), "rollout report"],
+] as const) {
+  test(`ISSUE-242 a completed transcript with ${name} and a non-stop reason`, async () => {
+    const { HookEventStore } = await import("../src/hook-events.js");
+    const { createTurnHookFinal } = await import("../src/turn-hook-final.js");
+    const { isTurnStoppedError } = await import("../src/team-turn.js");
+    const home = mkdtempSync(join(tmpdir(), "codex-stopped-"));
+    const previous = process.env.CODEX_HOME;
+    process.env.CODEX_HOME = home;
+    const id = "01a1a9e0-0000-7000-8000-000000000242";
+    const codex: AgentRecord = { ...base, agent: "codex", agent_session: session(id) };
+    const day = join(home, "sessions", "2026", "12", "08");
+    mkdirSync(day, { recursive: true });
+    const file = join(day, `rollout-2026-12-08T10-00-00-${id}.jsonl`);
+    writeFileSync(file, "");
+    const events = new HookEventStore();
+    const { port, prompts } = resendPort(() => "", codex);
+    const send = port.promptAgent;
+    port.promptAgent = async (target, text) => {
+      await send(target, text);
+      const event = (payload: object) =>
+        JSON.stringify({ type: "event_msg", payload }) + "\n";
+      appendFileSync(
+        file,
+        event({ type: "task_started", turn_id: "t1" }) +
+          event({ type: "user_message", message: text }) +
+          event({ type: "agent_message", phase: "final_answer", message: final(text) }) +
+          event({ type: "task_complete", turn_id: "t1" }),
+      );
+      events.record(stop({ stopReason: "length", sessionId: id }));
+    };
+    try {
+      const report = runTeamTurn(codex, "verify", port, 3_000, 20, {
+        hookFinal: createTurnHookFinal(undefined, events),
+      });
+      if (expected) assert.equal((await report).text, expected);
+      else
+        await assert.rejects(report, (error) => {
+          assert.ok(isTurnStoppedError(error), String(error));
+          assert.match(error.message, /stop reason: length/);
+          return true;
+        });
+      assert.equal(prompts.length, 1);
+    } finally {
+      if (previous === undefined) delete process.env.CODEX_HOME;
+      else process.env.CODEX_HOME = previous;
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+}
+
+test("ISSUE-242 a hook message without its opening marker is not a report when the turn stopped", async () => {
+  const { HookEventStore } = await import("../src/hook-events.js");
+  const { isTurnStoppedError } = await import("../src/team-turn.js");
+  const events = new HookEventStore();
+  const { error } = await stoppedTurn(events, () => "", (prompt) =>
+    events.record(stop({ stopReason: "length", message: `partial\n${markers(prompt).end}` })),
+  );
+  assert.ok(isTurnStoppedError(error), String(error));
+});

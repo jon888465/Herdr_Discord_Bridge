@@ -13,6 +13,8 @@ export interface HookEvent {
   paneId?: string;
   promptId?: string;
   message: string;
+  /** Stop 專用（ISSUE-242）：回合不是正常結束時的停止原因（例如 `length`、`error`）。 */
+  stopReason?: string;
   /** PermissionRequest 專用：工具名稱與（截短的）輸入摘要。 */
   toolName?: string;
   toolInput?: string;
@@ -22,6 +24,7 @@ export type PermissionDecision = "allow" | "deny";
 
 const MAX_EVENT_BYTES = 1024 * 1024;
 const KEEP_EVENTS = 64;
+const STOP_REASON = /^[a-z_]{1,32}$/;
 /** 權限請求最長等待；hook 本身的 timeout 通常更短，到時連線關閉即回到 TUI 原流程。 */
 export const PERMISSION_HOLD_MS = 10 * 60 * 1000;
 
@@ -167,6 +170,9 @@ export function parseHookEvent(value: unknown): HookEvent | undefined {
     paneId: typeof v.paneId === "string" ? v.paneId : undefined,
     promptId: typeof v.promptId === "string" ? v.promptId : undefined,
     message: v.message,
+    ...(typeof v.stopReason === "string" && STOP_REASON.test(v.stopReason)
+      ? { stopReason: v.stopReason }
+      : {}),
     toolName: typeof v.toolName === "string" ? v.toolName : undefined,
     toolInput: typeof v.toolInput === "string" ? v.toolInput : undefined,
   };

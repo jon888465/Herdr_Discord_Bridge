@@ -25,7 +25,11 @@ import {
   type CodingTaskState,
 } from "./coding-workflow.js";
 import { stripAnsi } from "./format.js";
-import { isTurnDeadlineError, runTeamTurn } from "./team-turn.js";
+import {
+  isTurnDeadlineError,
+  isTurnStoppedError,
+  runTeamTurn,
+} from "./team-turn.js";
 import type { AgentRecord, ReadSource } from "./types.js";
 
 /**
@@ -824,6 +828,8 @@ async function runAssignment(
   } catch (error) {
     if (inTurn && error instanceof Error && isTurnDeadlineError(error))
       cleanupReason = "timeout";
+    // ISSUE-242：CLI 已回報回合結束，不是送達與否不明；依 `failed` 規則清理。
+    if (inTurn && isTurnStoppedError(error)) cleanupReason = "failed";
     if (input.signal?.aborted) throw error;
     const detail =
       error instanceof Error

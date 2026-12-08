@@ -1,8 +1,24 @@
 # Known Issues
 
+## ISSUE-243：codex 有 rollout 時，被截斷、沒有標記的部分文字可能被當成完成報告
+
+2026-12-08。狀態：**待調查**（ISSUE-242 的唯讀調查讀碼發現；沒有實機重現，本次未修）。
+
+**使用者可見症狀（推測，未觀察到）：**codex 的回覆被截斷、沒有報告標記時，team 回合仍可能以那段部分文字記為完成。
+
+**預期行為：**沒有成對報告框的截斷回覆，不應被當成完成的報告。
+
+**重現／環境：**無實機重現。
+
+**根因：**`src/team-turn.ts` 約 492 行（ISSUE-242 修正前行號）：rollout 回合已完成但取不到框時，以 `transcript.turn.final` 全文當報告（重送回合除外）。codex 在輸出被截斷時是否仍把 rollout 回合標為完成，未確認。
+
+**修正範圍：**無。**測試：**無。
+
+**下一步：**取得 codex 截斷回合的 rollout 樣本，確認結束事件的形狀，再決定是否要求標記或檢查停止原因。
+
 ## ISSUE-242：pi Worker 以 `length` 結束時沒有送出報告，Bridge 要等到回合逾時才結算
 
-2026-12-08。狀態：**待調查**（重現 4 次；Bridge 端的完整等待路徑未確認；尚未修正）。
+2026-12-08。狀態：**已修正、待驗收**（原始碼與自動化測試完成；尚未部署 build、未重啟 bridge、未把擴充複製到 pi，實機驗收未做）。
 
 **使用者可見症狀：**本機 pi 擔任 Worker（implement）時，最後一輪以 `stopReason: length` 結束（輸出被截斷，常見是 1 output token），pane 已閒置，但 task 一直停在進行中，沒有失敗、沒有通知，只能手動 `team cancel`。
 
@@ -12,22 +28,33 @@
 - 2026-12-02：三張雙檔 L0 沙盒卡（`REQ-20261202-local-pi-intervals`、`-noskills`、`-split`）的 pi 都以 `length` 結束，三次都需要手動取消。
 - 2026-12-08：真實功能卡 `REQ-20261124-team-ask-attachments`，context 16,384。pi 四輪輸入 9,275／9,508／12,657／16,195 tokens，前三輪都是工具呼叫，第 4 輪 `length`、1 output，沒有寫任何檔案。01:42:44 UTC 停下，01:46 UTC 手動 `team cancel`。LM Studio 全程維持載入，沒有 OOM。
 
-**根因（2026-12-08 讀碼確認的部分）：**`scripts/pi/herdr-discord-bridge.ts` 的 `lastAssistantText` 只取 `stopReason === "stop"` 的 assistant 文字；找不到時 `final` 為空，`agent_settled` 直接 return，**不送 Stop hook**。這幾次 session 沒有任何 `stop` 的回覆，所以 Bridge 收不到完成事件。預設 `teamTurnTimeoutMs` 是 1 小時（ISSUE-145），所以會等到這個逾時。
+**根因（2026-12-08 讀碼確認；行號為修正前）：**
+- `scripts/pi/herdr-discord-bridge.ts` 的 `lastAssistantText` 只取 `stopReason === "stop"` 的 assistant 文字（沒有時往回找較早的）；這幾次 session 沒有任何 `stop` 回覆，`agent_settled` 直接 return，**不送 Stop hook**。
+- 收不到 Stop hook 時，唯一會自然發生的結算是回合期限（`src/team-turn.ts` 約 95、558–601 行；預設 `teamTurnTimeoutMs` 1 小時，ISSUE-145）。
+- 空訊息或沒有報告標記的 Stop 事件會被忽略（`src/team-turn.ts` 約 298–308 行），所以只改 pi 擴充沒有效果。
+- `parseHookEvent`（`src/hook-events.ts`）會丟掉未知欄位。
 
-**未確認：**Bridge 的 team 回合在沒有 Stop hook 時，是否還有其他路徑（例如從終端讀報告標記、pane 閒置偵測）能提早結算，以及實際要等多久。目前四次都是在逾時前手動取消，沒有觀察到自然逾時的結果。
+**其他 Agent 的比對（讀碼）：**claude／codex 的 `Stop` 與遠端 hook 腳本都不帶停止原因（遠端腳本在訊息為空時不送）；agy 只在 `terminationReason=NO_TOOL_CALL` 且 `fullyIdle` 不為 false 時送。這些 Agent 本次行為不變，沒有可用報告時仍依原本規則（codex rollout 另見 ISSUE-243）。
 
-**修正範圍：**無（尚未處理）。可能方向：
-- pi 擴充在最後一輪是 `length` 等非 `stop` 結束時，仍送出 Stop 事件並帶上停止原因。
-- Bridge 收到「沒有報告的完成」時，立即把該 Worker 回合結算為失敗，並通知停止原因。
+**修正（2026-12-08）：**
+- pi 擴充只看最後一則 assistant 訊息。`stop` 且有文字：不變。非 `stop`（`length`、`error` 等；`toolUse` 寫成 `tool_use`）：送 Stop 並帶 `stopReason`，`message` 為空；只有該則文字含報告結尾標記時才帶文字。`aborted` 不送。一般 Discord 對話因訊息為空，仍走畫面 parser。
+- `HookEvent` 新增選填 `stopReason`，只接受 `^[a-z_]{1,32}$`。
+- `runTeamTurn`：本回合、同 session 的非 `stop` 停止原因且各來源都沒有非空的成對報告框時，立即丟 `TurnStoppedError`（`completed without a report (stop reason: <原因>)`）；不是回合期限，不要求 ISSUE-238 重送。
+- `team-orchestration` 對這種 Worker 失敗以 `failed` 清理（原本會是 `uncertain` 而保留 pane）。
 
-**測試：**無。
+**測試（2026-12-08，本機 macOS）：**`npm run typecheck`、`npm run lint` 通過；`npm test` 2568 項：2567 通過、0 失敗、1 略過。暫時停用 `runTeamTurn` 的停止原因失敗分支後，5 項 team 回合／呼叫端的 ISSUE-242 測試有 3 項失敗，還原後通過。review 發現已完成的 rollout 會繞過停止原因判斷（空框觸發重送、無標記文字被當報告），已一併修正；暫時還原該判斷後，對應的 2 項新測試失敗，還原後通過。
 
 **相關：**pi 的 context 設定與調校紀錄放在本機私人筆記，不在 repo（含寫死的 4,096 tokens 安全餘量，以及自動壓縮門檻 `reserveTokens` 不小於 context window 而永遠不觸發）。這些造成 `length` 的原因屬於 pi／LM Studio 設定，與本 issue 的「不結算」分開處理。
 
-**未驗證／下一步：**
-1. 讀 Bridge team 回合沒有 Stop hook 時的等待路徑，確認實際行為。
-2. 決定修正放在 pi 擴充、Bridge，或兩邊都改。
-3. 修正後用 pi 沙盒卡重現 `length`，確認能立即結算並通知。
+**未確認／限制：**
+- pi 在 `length` 時是否確實觸發 `agent_end`／`agent_settled`，尚未實機確認；若不觸發，本修正對該情況無效。
+- Bridge 端沒有觀察過自然逾時的實際結果（四次都在期限前手動取消）。
+- 停止原因要等 Stop 事件到達才知道：rollout 或畫面先出現完成內容、事件稍後才到時，仍照沒有停止原因處理。唯一會送停止原因的 pi 沒有 rollout 來源，實際只剩「畫面空框先於事件」會觸發 ISSUE-238 重送；為了不改變沒有停止原因的回合，沒有另外等待。
+- 「閒置且無報告就判失敗」沒有做；claude、agy、遠端 hook 腳本沒有補送停止原因。
+- 整體 task 的失敗摘要仍是「one or more Assignments failed…」；停止原因在 Assignment 的失敗訊息裡。
+- 遠端卡片 fix 流程（`src/card-fix-remote.ts`）把回合中的任何錯誤都記為 `timeout` 並保留 workspace，本次未改。
+
+**下一步：**部署並重啟 bridge、把擴充複製到 pi 後 `/reload`，用 pi 沙盒卡重現 `length`，確認回合在幾秒內失敗並通知停止原因。
 
 ## ISSUE-241：agy-pod 經 egress proxy 出站的實機驗收未完成
 

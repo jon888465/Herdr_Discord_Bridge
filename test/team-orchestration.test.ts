@@ -1432,3 +1432,71 @@ test("ISSUE-238 a report resend is recorded in the task journal with the assignm
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("ISSUE-242 Worker 以非 stop 結束：失敗訊息含停止原因，清理原因為 failed", async () => {
+  const events: OrchestrationEvent[] = [];
+  const reasons: Array<string | undefined> = [];
+  const port = timeoutPort([], []);
+  const read = port.readAgent.bind(port);
+  port.readAgent = async (target, source, lines) =>
+    target === workerA.pane_id ? "" : read(target, source, lines);
+  const hookFinal = Object.assign(() => undefined, {
+    stopReason: (agent: AgentRecord) =>
+      agent.pane_id === workerA.pane_id ? "length" : undefined,
+  });
+  const result = await runTeamTask(
+    {
+      taskId: "t242",
+      prompt: "x",
+      lead,
+      workers: [workerA, workerB],
+      timeoutMs: 5000,
+      hookFinal,
+      acquireWorker: async (worker) => ({
+        agent: worker,
+        continuity: "new-session",
+        cleanup: async (reason) => {
+          reasons.push(reason);
+        },
+      }),
+    },
+    port,
+    (event) => events.push(event),
+  );
+  const impl = result.reports.find((r) => r.assignmentId === "impl")!;
+  assert.equal(impl.state, "failed");
+  assert.match(impl.blocker ?? "", /completed without a report \(stop reason: length\)/);
+  assert.doesNotMatch(impl.blocker ?? "", /等待逾時/);
+  const failed = events.find((e) => e.type === "assignment_failed");
+  assert.match(failed?.detail ?? "", /stop reason: length/);
+  assert.deepEqual(reasons, ["failed"]);
+});
+
+test("ISSUE-242 Lead 規劃或彙整以非 stop 結束：task 失敗訊息含停止原因", async () => {
+  for (const failing of [1, 2]) {
+    const events: OrchestrationEvent[] = [];
+    const port = timeoutPort([], []);
+    let leadTurns = 0;
+    const prompt = port.promptAgent.bind(port);
+    port.promptAgent = async (target, text) => {
+      if (target === lead.pane_id) leadTurns += 1;
+      await prompt(target, text);
+    };
+    const read = port.readAgent.bind(port);
+    port.readAgent = async (target, source, lines) =>
+      target === lead.pane_id && leadTurns === failing ? "" : read(target, source, lines);
+    const hookFinal = Object.assign(() => undefined, {
+      stopReason: (agent: AgentRecord) =>
+        agent.pane_id === lead.pane_id && leadTurns === failing ? "error" : undefined,
+    });
+    await assert.rejects(
+      runTeamTask(
+        { taskId: `t242l${failing}`, prompt: "x", lead, workers: [workerA, workerB], timeoutMs: 5000, hookFinal },
+        port,
+        (event) => events.push(event),
+      ),
+      /stop reason: error/,
+    );
+    assert.match(events.find((e) => e.type === "task_failed")?.detail ?? "", /stop reason: error/);
+  }
+});
