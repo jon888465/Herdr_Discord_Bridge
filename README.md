@@ -512,3 +512,57 @@ machine, agent, known model and per-dimension sources using the bounded v2 forma
 See `docs/card-role-assignment.md` and ISSUE-138 in `docs/known-issues.md` for the
 contract, retry semantics and three live acceptance cards still required after
 merge/restart. Unit tests do not establish live acceptance.
+
+## Read remaining Agent quota
+
+After `npm run build`, run `scripts/herdr-agent-quota` for a read-only JSON snapshot. The script loads the bridge config (including the Herdr plugin fallback) and sends no requests. Without opt-in caches only local Codex is expected to show numbers. Check the data time and each window’s `stale` flag. Local LM Studio pi profiles show `not-applicable`; other pi providers and remote machines show `unknown`. Coding Leads receive a bounded summary when planning.
+
+**Optional statusline cache.** Add this function to your own Python statusline. After parsing stdin into `data`, call `cache_quota("claude", data)` or `cache_quota("agy", data)`, then render your existing statusline normally. It silently skips failures and atomically replaces `~/.claude/quota-cache.json` or `~/.gemini/antigravity-cli/quota-cache.json` (0600) with capture time and quota fields. Updates require an Agent supplying quota. The repository never edits Agent settings.
+
+```python
+def cache_quota(kind, data):
+    import datetime, json, math, os, pathlib, re, tempfile
+    tmp = None
+    try:
+        if kind == "claude":
+            folder, key = ".claude", "rate_limits"
+            fields = ("used_percentage", "resets_at")
+        elif kind == "agy":
+            folder, key = ".gemini/antigravity-cli", "quota"
+            fields = ("remaining_fraction", "remaining_amount", "reset_in_seconds")
+        else:
+            return
+        windows = {}
+        for name, raw in data[key].items():
+            if kind == "claude" and name not in ("five_hour", "seven_day"):
+                continue
+            if kind == "agy" and not (re.fullmatch(r"[A-Za-z0-9._-]{1,32}", name)
+                                      and name.endswith(("-5h", "-weekly"))):
+                continue
+            if not isinstance(raw, dict):
+                continue
+            values = {k: raw[k] for k in fields if type(raw.get(k)) in (int, float)
+                      and math.isfinite(raw[k])}
+            if kind == "agy" and type(raw.get("disabled")) is bool:
+                values["disabled"] = raw["disabled"]
+            if values:
+                windows[name] = values
+        if not windows:
+            return
+        directory = pathlib.Path.home() / folder
+        with tempfile.NamedTemporaryFile(mode="w", dir=directory, delete=False) as out:
+            tmp = out.name
+            os.fchmod(out.fileno(), 0o600)
+            json.dump({"capturedAt": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                       key: windows}, out, allow_nan=False)
+        os.replace(tmp, directory / "quota-cache.json")
+        tmp = None
+    except Exception:
+        pass
+    finally:
+        if tmp is not None:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+```

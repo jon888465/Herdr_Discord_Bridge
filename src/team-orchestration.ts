@@ -134,6 +134,7 @@ export type OrchestrationEvent = {
 };
 
 export interface TeamTaskInput {
+  quotaSummary?: string;
   roleSnapshot?: RoleSnapshot;
   /** 開放的遠端 card reviewer（PR 後由 bridge 派工，不是 Worker target）。 */
   remoteReviewers?: object[];
@@ -1031,6 +1032,7 @@ export function planningInstruction(input: TeamTaskInput): string {
           "Close each assignment with one brace. Separate assignments with a comma, then close the final assignment and end the plan with a closing bracket and brace. Check the JSON before returning it.",
         ].join("\n")
       : "Return an empty assignments array if you can do the task yourself or no further delegation is needed. You may perform the remaining work and verification in the final synthesis phase. Keep assignments independent unless a dependency is required.",
+    ...(input.coding && input.quotaSummary ? [input.quotaSummary] : []),
   ].join("\n");
 }
 
