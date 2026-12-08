@@ -1,5 +1,26 @@
 # Known Issues
 
+## ISSUE-243：唯讀卡完成時沒有任何通知
+
+2026-12-08。狀態：**待調查**（發生 1 次；讀碼確認原因；尚未修正）。
+
+**使用者可見症狀：**唯讀調查卡 `REQ-20261208-issue242-length-unsettled`（`mode: readonly`，`notify` 指向發起的 Agent pane）在 2026-12-08 02:06:28 UTC 完成，卡片變成 `done`，但 `notify` 對象只收到 02:04:57 的「bridge 已撿起卡片」，沒有收到完成通知，要人主動去查卡片才知道結果。
+
+**預期行為：**唯讀卡完成時，`notify` 對象收到「已完成」通知，最好附上結果摘要或查看方式（例如 `card show <id>`）。
+
+**根因（2026-12-08 讀碼確認）：**`src/card-notify.ts` 的通知事件清單 `EVENTS`（約 76–87 行）只有 `autopick_picked`、`pr_opened`、`review_verdict`、`ci_result`、`merged`、`failed`、`precheck_warning`、`autopick_stopped`、`merge_blocked`、`loop_stopped`，**沒有 `completed`**。寫入類的卡完成後會接著開 PR，之後的事件有通知；唯讀卡停在 `completed`（卡片同步見 `src/card-sync.ts`），所以完全沒有完成通知。
+
+**可能影響範圍（未確認）：**其他停在 `completed` 而不開 PR 的卡，例如 L0 專案「完成並停在 commit」的卡，推測也一樣沒有完成通知，尚未實測。
+
+**修正範圍：**無（尚未處理）。可能方向：把 `completed` 加入通知事件；Agent 收件時注意 ISSUE-148 的進度類過期規則（完成需要人看，應比照 `failed`、`merged` 不過期）；訊息內容沿用現有樣板，只含卡片 id 與固定標籤，不帶任務內文。
+
+**測試：**無。
+
+**未驗證／下一步：**
+1. 確認哪些卡的最後事件是 `completed` 而沒有後續通知（唯讀卡、L0 停在 commit 的卡）。
+2. 決定完成通知是否附結果摘要，或只提示用 `card show` 查看。
+3. 修正後用唯讀沙盒卡驗收 Agent 與 Discord 兩種 `notify` 都收到完成通知。
+
 ## ISSUE-242：pi Worker 以 `length` 結束時沒有送出報告，Bridge 要等到回合逾時才結算
 
 2026-12-08。狀態：**待調查**（重現 4 次；Bridge 端的完整等待路徑未確認；尚未修正）。
