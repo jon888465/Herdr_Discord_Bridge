@@ -79,6 +79,8 @@ Use the restart script in one of three modes:
 ./scripts/run.sh -rg   # reinstall main from GitHub and run
 ```
 
+`run.sh` requires `jq` for every backend and mode. Without it the script prints an install hint (`需要 jq；請先安裝。`) and exits 1 before calling npm, herdr or herdr-core; `--help` still works.
+
 If the Herdr server is not running, `run.sh` starts the headless server and waits for its socket before continuing; you do not need to type `herdr` first, and the script does not stop an existing Herdr server.
 
 All Herdr modes place the bridge in tab 1 of a dedicated workspace named `bridge`.

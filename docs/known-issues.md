@@ -1,8 +1,30 @@
 # Known Issues
 
+## ISSUE-249：restart 測試的 create-local 案例會執行真的 hook 安裝程式
+
+2026-12-08。狀態：**待調查**。
+
+**症狀／預期：**`test/restart.test.ts` 的 `create-local` 以 `run.sh -r` 執行，沒有帶 `--no-hooks`，也沒有隔離 `HOME`。只要 `dist/src/hook-install-cli.js` 存在，就會用真的 `node` 對目前使用者的 CLI 設定、以及 config 內的遠端 machine 檢查並補裝 hook。預期測試不碰使用者與遠端設定。
+
+**重現／環境：**本機 macOS，讀碼確認（`scripts/run.sh` 的 `install_hooks`、`src/hook-install-cli.ts`）。2026-12-08 抽查：本機 Claude／Codex 設定檔修改時間早於當日，未發現指向測試隔離副本的路徑；其他 CLI 設定的內容變更與遠端 machine 未驗證。
+
+**根因：**測試缺少隔離。**修正範圍：**尚未修改。**下一步：**該案例加 `--no-hooks` 或使用暫存 `HOME`；並確認它是否為 `create-local` 較慢的原因（未確認）。
+
+## ISSUE-248：自訂 TMPDIR 下 remote-checkout 的移除腳本測試失敗
+
+2026-12-08。狀態：**待調查**。
+
+**症狀／預期：**`TMPDIR` 指到自訂目錄時，`test/remote-checkout.test.ts` 的「the removal script, run for real, refuses symlinked root, ancestor and dir」失敗；預期結果不受暫存目錄位置影響。
+
+**重現／環境：**本機 macOS，node v26.12.0；`npm run build` 後執行 `TMPDIR=<自訂目錄> node --test dist/test/remote-checkout.test.js`。2026-12-08：自訂目錄（不含 ESM 設定與含 ESM 設定皆然）失敗，預設 `TMPDIR` 下 21/21 通過。與 ISSUE-247 的 ESM 問題無關。
+
+失敗時的訊息是 `Error: 參數不合法`（測試第 405 行起的案例）。
+
+**根因：**未確認。**修正範圍：**無。**未驗證／下一步：**比對自訂與預設 `TMPDIR` 的路徑差異（長度、symlink、權限）；其他系統未測。
+
 ## ISSUE-247：遠端 machine（codex-pod）上完整 npm test 有 38 項與改動無關的失敗
 
-2026-12-08。狀態：**待修正**（根因已由唯讀調查確認；程式、測試與 pod 環境都未改）。
+2026-12-08。狀態：**已修正、待驗收**（原始碼、測試與文件已改，本機驗證通過；pod 映像未改，codex-pod 未重跑，bridge 未部署或重啟）。
 
 **使用者可見症狀：**卡片 task 內的 verify 派到遠端 machine 時，完整 `npm test` 失敗、拖很久，task 以「no successful verification」結束，即使改動本身沒問題。2026-12-08 卡 `REQ-20261208-agent-quota-script` 的 verify 在 codex-pod 上：2,578 項中 38 項失敗，改動前的 main 也一樣，本機 macOS 全過；verify 重跑約 40 分鐘。同日 wubuntu 的 pi 當作者時也在遠端記到 18 項失敗（PR #454，本機複驗全過）。
 
@@ -13,16 +35,32 @@
 **根因（2026-12-08 唯讀調查確認）：**
 1. **`/tmp/package.json` 宣告 `"type": "module"`。**`test/run-sh-args.test.ts`（約 100–106、148–149 行）與 `test/restart.test.ts`（約 18–24 行）在 `/tmp` 下產生無副檔名、`#!/usr/bin/env node` 的假 `npm`／`herdr`／`herdr-core`，第 2 行就呼叫 `require`。在 ESM 套件範圍內，Node 把它們當成 ES module，啟動即丟 `ReferenceError: require is not defined in ES module scope`。`scripts/run.sh` 隱藏了 stderr（約 256 行）並進入最多 50 次的就緒輪詢（約 260–279 行），所以表面上是 16 秒 `spawnSync … ETIMEDOUT`；restart 測試則先讀 `calls.jsonl`（約 74–80 行），掩蓋了子程序逾時。在探針目錄加上 `"type": "commonjs"` 後同一 Node 即可執行；與 node 版本無關（未比較兩版本）。
 2. **pod 缺少 `jq`。**`scripts/run.sh` 解析 Herdr／Core 回應時依賴 `jq`（約 65–79、149–157、298、308 行）；缺少時報「Invalid Core server status」或「jq: command not found」。這是唯一有證據會造成失敗的缺少工具；`zsh`、`lsof`、`expect`、`tmux` 也沒有，但與失敗無關。
-3. **短期限的時間測試。**Grok（`test/cli-adapter.test.ts` 約 74–99 行，期限 200 ms）與 card-review 啟動等待（`test/card-review-flow.test.ts` 約 149–150、350–359 行，期限 60 ms）在 1 顆 CPU 的 pod 上偶發失敗；只在副本把期限放寬（2,000 ms、600 ms）即通過。調查期間觀察到 CPU throttling 計數增加，但沒有調整 CPU 配額做對照。
+3. **短期限的時間測試。**Grok（`test/cli-adapter.test.ts` 約 74–99 行，期限 10 ms；原記錄的 200 是讀取行數）與 card-review 啟動等待（`test/card-review-flow.test.ts` 約 149–150、350–359 行，期限 60 ms）在 1 顆 CPU 的 pod 上偶發失敗；只在副本把期限放寬（2,000 ms、600 ms）即通過。調查期間觀察到 CPU throttling 計數增加，但沒有調整 CPU 配額做對照。
 
 **調查中的對照：**隔離模組範圍（CommonJS）並在副本 PATH 提供獨立的 `jq` 後，Herdr、Core、standalone、r7 與 restart 的 28 個針對性案例全數通過。完整 `npm test` 未重跑。本機 macOS 為何通過未實測（推測本機 `/tmp` 上層沒有 ESM 的 `package.json`）。
 
-**修正範圍：**無（尚未處理）。方向：
-- 測試：假 CLI 明確指定模組格式（例如 `.cjs` 搭配保留 CLI 名稱的 shell wrapper）；restart 測試先檢查子程序的錯誤、退出狀態與 stderr，再讀呼叫紀錄；Grok 與 review 的時間行為改用可控時鐘，或為真實子程序另訂寬裕上限，逾時時保留最後輸出。
-- `scripts/run.sh`：依賴 `jq` 的路徑提早檢查並明確報出缺少工具。
-- pod 環境：2026-12-08 實查，codex-pod 與 agy-pod 都沒有 `jq`（非 root、無 sudo，無法在容器內 apt 安裝），wubuntu 已有 `/usr/bin/jq`。使用者決定把 `jq` 加進兩個 pod 的映像（部署設定不在 repo，由使用者處理）。`/tmp/package.json`（只有 codex-pod 有）先不動，靠測試修正隔離模組範圍。修正後視剩餘逾時再決定是否調整 CPU 配額。
+**修正範圍（2026-12-08）：**
+- `test/run-sh-args.test.ts`、`test/restart.test.ts` 的假 CLI 目錄加 `"type": "commonjs"` 的 `package.json`；`test/herdr-pty.test.ts` 的假指令改為 `.cjs`。指令名稱與參數不變。
+- 上述 run.sh 測試先檢查 `spawnSync.error` 與預期退出碼並附 stderr，再讀呼叫紀錄；restart 的預期拒絕須為 exit 1，逾時不再算通過。
+- `scripts/run.sh` 在參數解析與 help 之後、任何 npm／herdr／herdr-core 呼叫與輪詢之前檢查 `jq`；缺少時印「需要 jq；請先安裝。」並 exit 1。
+- Grok 測試改用注入時鐘（9 ms 成功、10 ms 逾時）；card-review 啟動等待改用受控時鐘（第 12 次查詢 idle 成功、期限耗盡為 inconclusive）。產品期限與行為未改。
 
-**未驗證／下一步：**修正卡完成後，在 codex-pod 以現有 CPU 配額跑完整 `npm test`，確認 38 項失敗消失或剩下哪些。
+**測試（2026-12-08，本機 macOS，node v26.12.0）：**
+- 最新獨立驗證（含下述診斷修改）：`npm run typecheck`、`npm run lint`、`git diff --check` 通過；完整 `npm test` 2,605 通過、1 略過、0 失敗；ESM `TMPDIR` 下 `dist/test/restart.test.js` 5/5 通過。
+- `TMPDIR` 指向新建、含 `"type": "module"` 的目錄，執行 run-sh-args、restart、herdr-pty、cli-adapter、card-review-flow：156/156 通過。
+- 缺 `jq` 以只含必要工具的隔離 `PATH` 驗證（Herdr 與 Core 各入口）。反向對照（隔離副本拿掉檢查行）：6 個案例全部失敗；Herdr 案例為 exit 127（`jq: command not found`），Core 案例為 exit 1 且缺少預期的安裝提示。恢復後 6/6 通過。
+
+**restart 診斷與 CommonJS 反向對照（隔離副本拿掉 commonjs 設定，ESM `TMPDIR`）：**上一版「先檢查 `error` 與退出碼」不足，因為假 `herdr` 啟動即崩潰時，`run.sh` 在就緒輪詢後 exit 1，和預期拒絕的退出碼相同。`test/restart.test.ts` 追加診斷：拒絕案例在讀紀錄前核對 stderr 的拒絕原因；沒有紀錄檔或呼叫內容不符時，訊息附退出狀態、signal、stdout、stderr；子程序 `TMPDIR` 指向案例目錄，`herdr-server.log` 不與其他執行混用。原有呼叫內容斷言保留。
+
+| 案例（5 項皆失敗） | 追加診斷前 | 追加診斷後 |
+|---|---|---|
+| `existing`、`create` | Node 錯誤（`require is not defined in ES module scope`） | Node 錯誤 |
+| `ambiguous`、`legacy` | `ENOENT calls.jsonl` | Node 錯誤 |
+| `create-local` | 20 秒 `ETIMEDOUT` | `ETIMEDOUT`（status null、SIGTERM），輸出中沒有 Node 錯誤 |
+
+恢復設定後 5/5 通過。
+
+**未驗證／下一步：**codex-pod 仍待驗收：pod 映像加入 `jq` 並重建後，在 codex-pod 以現有 CPU 配額跑完整 `npm test`，確認 38 項失敗消失或記錄剩下哪些。`test/cli-adapter.test.ts` 另有兩個 Claude Team turn 測試仍用 50／20 ms 真實期限，本次未改，慢機器上是否失敗未知。
 
 ## ISSUE-246：規劃 coding 角色時看不到候選 Agent 的剩餘額度
 

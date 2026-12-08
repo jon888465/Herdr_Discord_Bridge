@@ -1,6 +1,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, writeFileSync, readFileSync, rmSync } from "node:fs";
+import {
+  existsSync,
+  mkdtempSync,
+  writeFileSync,
+  readFileSync,
+  rmSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
@@ -16,6 +22,8 @@ for (const scenario of [
     const dir = mkdtempSync(join(tmpdir(), "bridge-restart-"));
     try {
       const log = join(dir, "calls.jsonl");
+      // 假 CLI 沒有副檔名；固定成 CommonJS，不受上層 "type": "module" 影響。
+      writeFileSync(join(dir, "package.json"), '{"type":"commonjs"}');
       writeFileSync(
         join(dir, "herdr"),
         `#!/usr/bin/env node
@@ -67,6 +75,8 @@ console.log(JSON.stringify({result}));
             PATH: `${dir}:${process.env.PATH}`,
             HERDR_WORKSPACE_ID: "w2",
             BRIDGE_TEST_LOG: log,
+            // herdr-server.log 寫進本案例目錄，stderr 尾段不混到其他執行的內容。
+            TMPDIR: dir,
             BRIDGE_TEST_SCENARIO:
               scenario === "create-local" ? "create" : scenario,
           },
@@ -74,30 +84,52 @@ console.log(JSON.stringify({result}));
           timeout: 20000,
         },
       );
+      // 先看子程序結果，失敗時指出原因；逾時（status=null）不能當成預期拒絕。
+      const output = `status: ${run.status} signal: ${run.signal}\nstdout: ${run.stdout}\nstderr: ${run.stderr}`;
+      assert.equal(
+        run.error,
+        undefined,
+        `run.sh 子程序失敗：${run.error?.message}\n${output}`,
+      );
+      // 假 CLI 啟動失敗也會讓 run.sh exit 1，拒絕案例必須再核對拒絕原因。
+      const rejection =
+        scenario === "ambiguous"
+          ? /Multiple workspaces named bridge/
+          : scenario === "legacy"
+            ? /Existing bridge panes outside the dedicated workspace: w2:p3/
+            : undefined;
+      assert.equal(run.status, rejection ? 1 : 0, output);
+      if (rejection) assert.match(run.stderr, rejection, output);
+      assert.ok(existsSync(log), `沒有任何呼叫紀錄\n${output}`);
       const calls = readFileSync(log, "utf8")
         .trim()
         .split("\n")
         .map((line) => JSON.parse(line) as string[]);
-      if (scenario === "ambiguous" || scenario === "legacy") {
-        assert.notEqual(run.status, 0);
+      const context = `${output}\ncalls: ${JSON.stringify(calls)}`;
+      if (rejection) {
         assert.ok(
           !calls.some((args) => ["close", "move", "create"].includes(args[1])),
+          context,
         );
         return;
       }
-      assert.equal(run.status, 0, run.stdout + run.stderr);
       const created = calls.filter(
         (args) => args[0] === "workspace" && args[1] === "create",
       );
-      assert.equal(created.length, scenario.startsWith("create") ? 1 : 0);
+      assert.equal(
+        created.length,
+        scenario.startsWith("create") ? 1 : 0,
+        context,
+      );
       if (created.length) {
-        assert.ok(created[0].includes("bridge"));
-        assert.ok(created[0].includes("--no-focus"));
+        assert.ok(created[0].includes("bridge"), context);
+        assert.ok(created[0].includes("--no-focus"), context);
       }
 
       if (scenario === "create-local") {
         assert.ok(
           calls.some((args) => args.join(" ") === "plugin link . --enabled"),
+          context,
         );
       }
       const moved = calls.filter(
@@ -106,13 +138,15 @@ console.log(JSON.stringify({result}));
       assert.deepEqual(
         moved.map((args) => args[2]),
         ["w3:p5"],
+        context,
       );
-      assert.ok(moved[0].includes("w3:t1"));
+      assert.ok(moved[0].includes("w3:t1"), context);
       assert.deepEqual(
         calls
           .filter((args) => args[0] === "pane" && args[1] === "close")
           .map((args) => args[2]),
         scenario.startsWith("create") ? [] : ["w3:p3"],
+        context,
       );
     } finally {
       rmSync(dir, { recursive: true, force: true });

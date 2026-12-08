@@ -18,7 +18,7 @@ function hasScript(): boolean {
 
 /** 假的互動式指令：先睡一下再印提示，讀一行輸入；只有收到 y 才成功。 */
 async function fake(prompt: string, delayMs = 300): Promise<string> {
-  const file = join(await mkdtemp(join(tmpdir(), "pty-fake-")), "fake.js");
+  const file = join(await mkdtemp(join(tmpdir(), "pty-fake-")), "fake.cjs");
   await writeFile(
     file,
     `setTimeout(() => {
