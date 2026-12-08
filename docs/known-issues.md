@@ -18,7 +18,7 @@
 
 ## ISSUE-243：唯讀卡完成時沒有任何通知
 
-2026-12-08。狀態：**已修正、待驗收**（唯讀卡通知的原始碼與測試完成；尚未部署或實機驗收）。
+2026-12-08。狀態：**已修正、待驗收**（唯讀卡通知的原始碼與測試完成；2026-12-08 已部署並重啟 bridge；實機驗收未做）。
 
 **使用者可見症狀：**唯讀調查卡 `REQ-20261208-issue242-length-unsettled`（`mode: readonly`，`notify` 指向發起的 Agent pane）在 2026-12-08 02:06:28 UTC 完成，卡片變成 `done`，但 `notify` 對象只收到 02:04:57 的「bridge 已撿起卡片」，沒有收到完成通知，要人主動去查卡片才知道結果。
 
@@ -34,7 +34,7 @@
 
 **PR #454 的 review（2026-12-08）：**loop 兩次因 PR reviewer 指定為遠端 codex（wubuntu）而在 review 前停下（ISSUE-175）；PR 階段角色以 task 開始時的快照為準，改卡片 `roles` 不會生效。改由人工 review。
 
-**build／部署／驗收：**本輪尚未部署或重啟執行中的 bridge，也未進行 Discord／Herdr 實機驗收；舊完成事件不回補。本機 build 已通過，但沒有重啟部署或實機驗收。
+**部署（2026-12-08，本機 macOS）：**PR #454 squash merge 為 `0a5db22` 後，確認會影響本機執行的檔案自上次部署（`116ffc4`）沒有變動、`active-streams.json` 為空，06:00 UTC 執行 `run.sh -r`。新 bridge 連上 Discord Gateway 與三台遠端 machine。重啟前已完成的卡不補送通知；Discord／Herdr 實機驗收未做。
 
 **下一步：**部署並重啟後，以唯讀沙盒卡分別驗收 Discord 與 Agent `notify` 的完成通知；另開卡追蹤 L0 寫入卡限制。
 
@@ -1355,7 +1355,7 @@
 
 ## ISSUE-175：遠端 codex 當作者時，「獨立審查」因作者 session 身分不明而失敗，整個 task 被標 failed
 
-更新日期：2026-11-19。狀態：已驗收（2026-11-19，devbox 的 codex 當 implement 作者，獨立審查閘門通過一次；**未驗收：遠端 codex 當 reviewer、其他機器與其他種類**）。先前：已修正、待驗收。根因已由讀碼與 devbox 唯讀檢查確認，沒有另外做實機重現。
+更新日期：2026-12-08。狀態：**重新開啟（部分）**：遠端 codex 當**卡片 PR 階段的 reviewer** 實測失敗（2026-12-08，見下方「遠端 codex 當 PR reviewer 實測」），待修。遠端 codex 當 implement 作者的部分維持已驗收（2026-11-19，devbox 的 codex，獨立審查閘門通過一次）。先前：已驗收（未驗收項目含遠端 codex 當 reviewer）；更早：已修正、待驗收。根因已由讀碼與 devbox 唯讀檢查確認，沒有另外做實機重現。
 
 **使用者可見症狀（2026-11-19，第九次實機驗收，devbox 的 codex 當 implement 作者）：**implement 成功、正式驗收也通過，但 `review-independent-session` 失敗：「unknown author identity cannot establish an independent review」，task 整體 `failed`：「one or more Assignments failed; synthesis is partial; no passing review for the current version」。Lead 的收尾說「作者紀錄缺少 known session 身分，無法證明 reviewer 與作者為獨立 session」。
 
@@ -1384,6 +1384,13 @@
 **測試（2026-11-19，本機 macOS）：**新增 `test/remote-codex-session.test.ts` 8 項（真的 `sh`：唯一的真 session 被回傳且子 agent 與沒有 nonce 的檔案被忽略、兩個或零個是不明、`source.subagent` 物件也算子 agent、太舊的檔案不是候選、sessions 是符號連結或不存在是不明；nonce 不合法不會送到遠端且遠端失敗不洩漏細節；輸出解析）與 `test/team-turn.test.ts` 2 項（有提供查詢函式時 codex 的 session 來自它並收到本回合 nonce；找不到時維持不明）。暫時拿掉 `team-turn` 的接線與子 agent 判斷，3 項失敗，已還原。`npm test` 2172 項、2171 pass、0 fail、1 skipped；`npm run lint` 通過（268 個 TypeScript 檔）。**對真實資料的唯讀實測（2026-11-19）：**用 devbox 上那次 implement 的 nonce 呼叫 `findRemoteCodexSession`，回傳的 session id 與該 rollout 檔名一致；錯的 nonce 與太短的時間窗都回傳不明。
 
 **實機驗收（2026-11-19，本機 macOS、Herdr 0.9.5、bridge main 含 #316，`scripts/run.sh -r` 部署後；devbox 的 codex 0.163.0；devbox 暫時 `write: true`、sandbox 暫時 L1，驗完已還原並重啟；卡片 `REQ-20261119-remote-codex-review`）：**卡片只宣告 `implement: devbox:codex`，Lead 照一般 coding 流程排了 implement（遠端）、獨立 review（本機 codex，另一個 session）、verify（遠端與本機各一個）。結果：task `completed`（2026-11-19T08:01:19Z），Lead 的收尾寫「Review：pass，無 findings；作者與 reviewer 的 session 已辨識且不同，未回報 unknown author identity」；`independent-review` 完成，先前（第九次實機驗收）失敗的就是這一步。**我獨立確認的：**本機 commit 的作者是 `hdb-remote`、訊息為 `hdb remote implement (devbox)`、只新增 `review.txt`（一行 `reviewed` 加換行）、工作樹乾淨；devbox 上 `config.toml` 沒有這次的信任條目、root 底下只剩備份目錄、沒有殘留 workspace。**這次順便驗到的：**devbox 上的 codex 也完成了 `verify-acceptance`（遠端 codex 當 verify，`toolchain: true`），遠端 codex 的 verify 路徑可用。**限制：**reviewer 是本機的 codex，不是遠端的；task 中途 devbox 的連線出現過幾次短暫的 `unreachable` 後恢復，不影響結果；devbox 的 verify 開始時 codex 停在 `Waiting for startup` 約 70 秒後自行恢復，原因沒查。
+
+**遠端 codex 當 PR reviewer 實測（2026-12-08，本機 macOS、bridge 03:07 UTC 部署的 `116ffc4`；遠端 machine `wubuntu`；卡 `REQ-20261208-issue243-readonly-notify`，PR #454）：失敗，1 次。**
+- 卡片 `roles.reviewer: wubuntu:codex`。05:46:59 UTC wubuntu 上的 codex reviewer 啟動並回了一次 Stop，bridge 隨即拒絕：「reviewer 的 session 不明，無法確認與作者是不同 session，不採用這次 review」，loop 以「遠端 review 失敗：review 中斷」停下（05:47:23），PR 階段的 review 沒有進行。
+- 讀碼確認：這個訊息來自 `src/card-review-flow.ts` 的 `assertIndependentSessions`，只看 reviewer pane 的 `agent_session`。依 ISSUE-088，codex 的 `agent_session` 不可信、Herdr 也常常沒有值，所以遠端 codex reviewer 一定過不了。對照遠端 fixer（`src/card-fix-remote.ts` 的 `independentFixerSession`）：codex 會先送一個探測回合（nonce），用觀察到的 session 判斷；PR reviewer 路徑沒有這一步。task 內的遠端 codex review／verify 與本次無關，未另外實測。
+- 改卡片 `roles.reviewer` 為本機 codex 後重跑 `card loop`（05:49:55）**無效**，仍派到 wubuntu 的 codex 並以同一原因停下：PR 階段的角色取自 task 開始時凍結的角色快照（`src/card-review-wiring.ts` 的 `reviewCardPullRequest`），已開始的 task 改卡片 `roles` 不會生效。該 PR 改由人工 review 後合併（PR #454）。開卡時不要把遠端 codex 指定為 PR reviewer，直到本項修正。
+- codex-pod 的 codex 同樣是遠端 codex，從程式推論會以同一原因失敗（未實測）。
+- 下一步：在遠端 PR reviewer 路徑比照 fixer 加上 codex 的 nonce 探測，或改用 ISSUE-175 的遠端 rollout nonce 搜尋取得 reviewer session；修正後以遠端 codex 當 reviewer 的卡片實機驗收。
 
 **未驗證／下一步（以下是驗收前寫的；(1) 已完成，見上方「實機驗收」）：**(1) 已完成；(2) 遠端 codex 當 reviewer 是否也會因此改善（沒測）；(3) `main.ts` 的接線沒有單元測試，只有型別檢查與上述測試；(4) 腳本用 GNU／BSD 都有的 `find -mmin -size -maxdepth`，只在 Linux 的 devbox 實測；(5) 遠端的 codex 若用了不同的 `CODEX_HOME` 而 bridge 的 SSH 環境沒有設，會找不到而回傳不明（fail closed）。
 
