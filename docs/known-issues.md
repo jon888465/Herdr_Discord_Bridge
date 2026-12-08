@@ -1,6 +1,6 @@
 # Known Issues
 
-## ISSUE-243：codex 有 rollout 時，被截斷、沒有標記的部分文字可能被當成完成報告
+## ISSUE-244：codex 有 rollout 時，被截斷、沒有標記的部分文字可能被當成完成報告
 
 2026-12-08。狀態：**待調查**（ISSUE-242 的唯讀調查讀碼發現；沒有實機重現，本次未修）。
 
@@ -15,6 +15,27 @@
 **修正範圍：**無。**測試：**無。
 
 **下一步：**取得 codex 截斷回合的 rollout 樣本，確認結束事件的形狀，再決定是否要求標記或檢查停止原因。
+
+## ISSUE-243：唯讀卡完成時沒有任何通知
+
+2026-12-08。狀態：**待調查**（發生 1 次；讀碼確認原因；尚未修正）。
+
+**使用者可見症狀：**唯讀調查卡 `REQ-20261208-issue242-length-unsettled`（`mode: readonly`，`notify` 指向發起的 Agent pane）在 2026-12-08 02:06:28 UTC 完成，卡片變成 `done`，但 `notify` 對象只收到 02:04:57 的「bridge 已撿起卡片」，沒有收到完成通知，要人主動去查卡片才知道結果。
+
+**預期行為：**唯讀卡完成時，`notify` 對象收到「已完成」通知，最好附上結果摘要或查看方式（例如 `card show <id>`）。
+
+**根因（2026-12-08 讀碼確認）：**`src/card-notify.ts` 的通知事件清單 `EVENTS`（約 76–87 行）只有 `autopick_picked`、`pr_opened`、`review_verdict`、`ci_result`、`merged`、`failed`、`precheck_warning`、`autopick_stopped`、`merge_blocked`、`loop_stopped`，**沒有 `completed`**。寫入類的卡完成後會接著開 PR，之後的事件有通知；唯讀卡停在 `completed`（卡片同步見 `src/card-sync.ts`），所以完全沒有完成通知。
+
+**可能影響範圍（未確認）：**其他停在 `completed` 而不開 PR 的卡，例如 L0 專案「完成並停在 commit」的卡，推測也一樣沒有完成通知，尚未實測。
+
+**修正範圍：**無（尚未處理）。可能方向：把 `completed` 加入通知事件；Agent 收件時注意 ISSUE-148 的進度類過期規則（完成需要人看，應比照 `failed`、`merged` 不過期）；訊息內容沿用現有樣板，只含卡片 id 與固定標籤，不帶任務內文。
+
+**測試：**無。
+
+**未驗證／下一步：**
+1. 確認哪些卡的最後事件是 `completed` 而沒有後續通知（唯讀卡、L0 停在 commit 的卡）。
+2. 決定完成通知是否附結果摘要，或只提示用 `card show` 查看。
+3. 修正後用唯讀沙盒卡驗收 Agent 與 Discord 兩種 `notify` 都收到完成通知。
 
 ## ISSUE-242：pi Worker 以 `length` 結束時沒有送出報告，Bridge 要等到回合逾時才結算
 
@@ -34,7 +55,7 @@
 - 空訊息或沒有報告標記的 Stop 事件會被忽略（`src/team-turn.ts` 約 298–308 行），所以只改 pi 擴充沒有效果。
 - `parseHookEvent`（`src/hook-events.ts`）會丟掉未知欄位。
 
-**其他 Agent 的比對（讀碼）：**claude／codex 的 `Stop` 與遠端 hook 腳本都不帶停止原因（遠端腳本在訊息為空時不送）；agy 只在 `terminationReason=NO_TOOL_CALL` 且 `fullyIdle` 不為 false 時送。這些 Agent 本次行為不變，沒有可用報告時仍依原本規則（codex rollout 另見 ISSUE-243）。
+**其他 Agent 的比對（讀碼）：**claude／codex 的 `Stop` 與遠端 hook 腳本都不帶停止原因（遠端腳本在訊息為空時不送）；agy 只在 `terminationReason=NO_TOOL_CALL` 且 `fullyIdle` 不為 false 時送。這些 Agent 本次行為不變，沒有可用報告時仍依原本規則（codex rollout 另見 ISSUE-244）。
 
 **修正（2026-12-08）：**
 - pi 擴充只看最後一則 assistant 訊息。`stop` 且有文字：不變。非 `stop`（`length`、`error` 等；`toolUse` 寫成 `tool_use`）：送 Stop 並帶 `stopReason`，`message` 為空；只有該則文字含報告結尾標記時才帶文字。`aborted` 不送。一般 Discord 對話因訊息為空，仍走畫面 parser。
