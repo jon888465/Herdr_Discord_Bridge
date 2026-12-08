@@ -649,3 +649,48 @@ test("REQ-20261127-hook-install：hooks 狀態列出每台遠端 machine 有沒�
   assert.match(text, /遠端 machine m-without\*\*：hookSocket ❌ 未設定/);
   assert.doesNotMatch(hookStatusText({}, "/nonexistent-home"), /遠端 machine/);
 });
+
+test("ISSUE-242: parseHookEvent 保留合法的 stopReason，不合法值只丟掉該欄位", () => {
+  const base = { event: "Stop", sessionId: "s", message: "" };
+  assert.equal(parseHookEvent({ ...base, stopReason: "length" })?.stopReason, "length");
+  assert.equal(parseHookEvent({ ...base, stopReason: "tool_use" })?.message, "");
+  for (const stopReason of ["", "Length", "a b", "x".repeat(33), "len\n", 3, null]) {
+    const parsed = parseHookEvent({ ...base, stopReason });
+    assert.ok(parsed, String(stopReason));
+    assert.equal("stopReason" in parsed, false, String(stopReason));
+  }
+  assert.equal("stopReason" in parseHookEvent(base)!, false);
+});
+
+test("ISSUE-242: 空訊息加 stopReason 經 socket 進到 store，team 回合查得到", async () => {
+  const { createTurnHookFinal } = await import("../src/turn-hook-final.js");
+  const path = join(mkdtempSync("/tmp/hs-"), "h.sock");
+  const store = new HookEventStore();
+  const close = await startHookServer(store, path);
+  try {
+    await sendHookEvent({ event: "Stop", sessionId: "pi-s", paneId: "p1", message: "", stopReason: "length" }, path);
+    for (let i = 0; i < 50 && !store.stopSince("pi-s", 0); i++) await new Promise((r) => setTimeout(r, 10));
+    const hookFinal = createTurnHookFinal(undefined, store);
+    const agent = { pane_id: "p1", terminal_id: "t", workspace_id: "w", tab_id: "t1", agent: "pi", agent_status: "idle" as const };
+    assert.equal(hookFinal(agent, 0), "");
+    assert.equal(hookFinal.stopReason!(agent, 0), "length");
+    assert.equal(hookFinal.stopReason!({ ...agent, agent_session: { kind: "path", value: "pi-s" } }, 0), "length");
+    // 同一 pane、但另一個 session 的事件不算。
+    assert.equal(hookFinal.stopReason!({ ...agent, agent_session: { kind: "path", value: "other" } }, 0), undefined);
+    assert.equal(hookFinal.stopReason!(agent, Date.now() + 1000), undefined);
+    assert.equal(createTurnHookFinal({ pi: "parser" }, store).stopReason!(agent, 0), undefined);
+  } finally {
+    close();
+  }
+});
+
+test("ISSUE-242: 只有種類完全是 pi 才預期停止原因（PR #451 review F7）", async () => {
+  const { createTurnHookFinal } = await import("../src/turn-hook-final.js");
+  const hookFinal = createTurnHookFinal(undefined, new HookEventStore());
+  const agent = { pane_id: "p1", terminal_id: "t", workspace_id: "w", tab_id: "t1", agent: "pi", agent_status: "idle" as const };
+  assert.equal(hookFinal.expectsStopReason!(agent), true);
+  assert.equal(hookFinal.expectsStopReason!({ ...agent, agent: "PI" }), true);
+  for (const name of ["pipeline", "copilot", "api", "claude", "codex", "agy"])
+    assert.equal(hookFinal.expectsStopReason!({ ...agent, agent: name }), false, name);
+  assert.equal(createTurnHookFinal({ pi: "parser" }, new HookEventStore()).expectsStopReason!(agent), false);
+});

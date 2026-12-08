@@ -14,6 +14,31 @@ import {
 import type { AgentRecord, ReadSource } from "./types.js";
 import type { OrchestrationPort } from "./team-orchestration.js";
 
+export interface TurnHookFinal {
+  (agent: AgentRecord, since: number): string | undefined;
+  /** ISSUE-242：此 Agent 可用 hook 回報停止原因，畫面空框時先等待事件。 */
+  expectsStopReason?: (agent: AgentRecord) => boolean;
+  /** 同一範圍內 Stop 事件帶的停止原因；沒有就是 undefined。 */
+  stopReason?: (agent: AgentRecord, since: number) => string | undefined;
+}
+
+/** ISSUE-242：CLI 以非 `stop` 結束回合且沒有可用的報告框。不是回合期限逾時。 */
+export class TurnStoppedError extends Error {
+  constructor(
+    paneId: string,
+    readonly stopReason: string,
+    note = "",
+  ) {
+    super(
+      `Agent ${paneId} completed without a report (stop reason: ${stopReason})${note}`,
+    );
+  }
+}
+
+export function isTurnStoppedError(error: unknown): error is TurnStoppedError {
+  return error instanceof TurnStoppedError;
+}
+
 export interface TeamTurnContext {
   promptRetry?: { timeoutMs?: number; intervalMs?: number; clock?: Clock };
   taskId?: string;
@@ -30,7 +55,7 @@ export interface TeamTurnContext {
    * 該 Agent 在 `since`（毫秒時間戳）之後由 CLI hook 回報的完整最終訊息；沒有（或 hook 未啟用）
    * 回 undefined。hook 訊息不受 pane 寬度影響（ISSUE-086：Claude Code 依寬度硬換行會切斷 JSON）。
    */
-  hookFinal?: (agent: AgentRecord, since: number) => string | undefined;
+  hookFinal?: TurnHookFinal;
   /**
    * ISSUE-088：codex 的 `agent_session` 不可信，要求回合結束時用本回合 nonce 從 rollout 找出
    * 實際 session（只有 coding 的獨立 review 需要）。
@@ -136,6 +161,9 @@ interface TurnState {
   deadline: number;
   expectedSession: AgentRecord["agent_session"];
   resendRequested: boolean;
+  checkOriginalStopBeforeResend?: (
+    record: AgentRecord,
+  ) => Promise<TeamTurnResult | undefined> | undefined;
   /**
    * Herdr 沒有回報 session 時，空框那一回合的 Stop hook 事件帶的 session（review F12）。
    * 有值時，重送回合要看到同一個 session 的**另一個**（較新的）Stop 事件才採用報告；不同就是身分改變。
@@ -238,7 +266,7 @@ async function runAttempt(
     }
   }
   check();
-  const since = Date.now();
+  let since: number;
   const isCodex = Boolean(agent.agent?.toLowerCase().includes("codex"));
   const observedSession = async (): Promise<
     { kind: string; value: string } | undefined
@@ -307,6 +335,28 @@ async function runAttempt(
       ? undefined
       : { text: unopened, paired: false };
   };
+  const stopReason = (record: AgentRecord): string | undefined => {
+    if (!["idle", "done"].includes(record.agent_status)) return;
+    const reason = context?.hookFinal?.stopReason?.(record, since);
+    return reason === "stop" ? undefined : reason;
+  };
+  const stoppedError = (reason: string) =>
+    new TurnStoppedError(agent.pane_id, reason, resend ? ` (${RESEND_NOTE})` : "");
+  const readScreenFrame = async (source: ReadSource): Promise<string | undefined> => {
+    let output: string;
+    try {
+      output = await herdr.readAgent(agent.pane_id, source, lines);
+    } catch {
+      return;
+    }
+    checkReportBudget();
+    if (output === baseline.get(source)) return;
+    return extractFrame(normalizeTerminalResponse(agent.agent, output), begin, end);
+  };
+  const completePairedHook = (record: AgentRecord) => {
+    const report = hookFrame(record);
+    if (report?.paired && report.text) return complete(report.text, false);
+  };
   let transcript = await CodexTranscript.connect(agent, prompt);
   check();
   const dispatchCheck = resend ? undefined : context?.beforeDispatch?.();
@@ -374,7 +424,16 @@ async function runAttempt(
         );
         continue;
       }
+      if (turn.checkOriginalStopBeforeResend) {
+        const original = turn.checkOriginalStopBeforeResend(current);
+        if (original) {
+          const report = await original;
+          if (report) return report;
+        }
+      }
     }
+    // 派送前的檢查可能收到上一回合的 Stop，等到送出 RPC 前才建立起點。
+    since = Date.now();
     try {
       // 重送只用「送出」RPC，不用 atomic 送出＋等待（review F10／F11）：送達後立刻記錄重送，
       // 之後的等待走下面可中斷（abortable）的觀察迴圈。新 nonce 讓舊的 idle 與畫面不會被誤認。
@@ -452,6 +511,12 @@ async function runAttempt(
       throw new Error(`Agent ${agent.pane_id} ended in unknown`);
 
     check();
+    // ISSUE-242：非 `stop` 的停止原因。有值時只有非空的成對框算報告，也不要求重送。
+    const record = current;
+    // 採用或重送之前重取，事件在讀取途中到達也算數。
+    let stopped = stopReason(record);
+    // 已完成的結構化回合是否為準；有停止原因且沒有成對框時不算，改看 hook 與畫面。
+    let transcriptSettles = false;
     if (
       !transcript &&
       isCodex &&
@@ -476,8 +541,13 @@ async function runAttempt(
         transcript = undefined;
       }
       checkReportBudget();
-      if (transcript?.turn.completed) {
-        const framed = extractFrame(transcript.turn.final, begin, end);
+      const framed = transcript?.turn.completed
+        ? extractFrame(transcript.turn.final, begin, end)
+        : undefined;
+      transcriptSettles = Boolean(
+        transcript?.turn.completed && (framed || !stopReason(record)),
+      );
+      if (transcript && transcriptSettles) {
         if (framed === "") {
           // The nonce identifies the completed session even if Herdr has yet
           // to register it. Require the live record to confirm it before sending.
@@ -495,10 +565,14 @@ async function runAttempt(
         if (done) return done;
       }
     }
-    if (["idle", "done"].includes(lastStatus) && !transcript?.turn.completed) {
+    if (["idle", "done"].includes(lastStatus) && !transcriptSettles) {
       const fromHook = hookFrame(current);
       checkReportBudget();
-      if (fromHook !== undefined) {
+      // 有停止原因時，空框與缺開頭標記的框都不算報告：繼續看畫面。
+      if (
+        fromHook !== undefined &&
+        ((fromHook.paired && fromHook.text) || !stopReason(record))
+      ) {
         if (!fromHook.text) {
           if (fromHook.paired) return emptyFrame();
           throw noReport();
@@ -509,23 +583,57 @@ async function runAttempt(
     }
     // An available structured turn that is still pending is authoritative.
     // In particular, do not fall back to its prompt echo during an early idle.
-    if (["idle", "done"].includes(lastStatus) && !transcript?.turn.completed) {
+    if (["idle", "done"].includes(lastStatus) && !transcriptSettles) {
       for (const source of sources) {
-        let output: string;
-        try {
-          output = await herdr.readAgent(agent.pane_id, source, lines);
-        } catch {
-          continue;
-        }
-        checkReportBudget();
-        if (output === baseline.get(source)) continue;
-        const text = extractFrame(
-          normalizeTerminalResponse(agent.agent, output),
-          begin,
-          end,
-        );
+        const text = await readScreenFrame(source);
         if (text !== undefined) {
-          if (!text.trim()) return emptyFrame();
+          if (!text.trim()) {
+            stopped = stopReason(record);
+            if (stopped) continue;
+            if (!context?.hookFinal?.expectsStopReason?.(record))
+              return emptyFrame();
+
+            // pi 畫面可能先於 agent_settled 的 Stop。沿用 hook 寬限與回合預算。
+            const graceEnd = Math.min(deadline, clock.now() + HOOK_GRACE_MS);
+            let fromHook = hookFrame(record);
+            while (!fromHook && !stopped && clock.now() < graceEnd) {
+              await abortable(
+                clock.sleep(Math.min(50, graceEnd - clock.now())),
+                signal,
+              );
+              check();
+              stopped = stopReason(record);
+              fromHook = hookFrame(record);
+            }
+            if (fromHook?.text && (fromHook.paired || !stopped)) {
+              const done = await complete(fromHook.text, false);
+              if (done) return done;
+            }
+            if (stopped) continue;
+            if (!resend) {
+              turn.checkOriginalStopBeforeResend = (live) => {
+                const reason = stopReason(live);
+                if (!reason) return;
+                return (async () => {
+                  const fromHook = await completePairedHook(live);
+                  if (fromHook) return fromHook;
+                  for (const candidate of sources) {
+                    const report = await readScreenFrame(candidate);
+                    check();
+                    if (report?.trim()) {
+                      const latestHook = await completePairedHook(live);
+                      if (latestHook) return latestHook;
+                      return complete(report, true);
+                    }
+                  }
+                  const latestHook = await completePairedHook(live);
+                  if (latestHook) return latestHook;
+                  throw stoppedError(reason);
+                })();
+              };
+            }
+            return emptyFrame();
+          }
           // 畫面框可能被硬換行切斷；hook 事件通常稍後才到，寬限一下以優先使用它。
           if (context?.hookFinal) {
             const graceEnd = Math.min(deadline, clock.now() + HOOK_GRACE_MS);
@@ -540,7 +648,10 @@ async function runAttempt(
             }
             // 寬限上限就是截止時間；終端框已在期限內讀到，寬限用完不算逾時（review F9）。
             check();
-            if (fromHook?.text.trim()) {
+            if (
+              fromHook?.text.trim() &&
+              (fromHook.paired || !stopReason(record))
+            ) {
               const done = await complete(fromHook.text, false);
               if (done) return done;
               continue;
@@ -550,6 +661,13 @@ async function runAttempt(
           if (done) return done;
         }
       }
+    }
+    stopped = stopReason(record) ?? stopped;
+    if (stopped && !transcriptSettles) {
+      check();
+      const report = await completePairedHook(record);
+      if (report) return report;
+      throw stoppedError(stopped);
     }
     current = undefined;
     const remaining = deadline - clock.now();

@@ -80,3 +80,41 @@ test("ISSUE-226: pi extension 預設只送預設 socket；extra-hook-targets.jso
       else process.env[key] = value;
   }
 });
+
+test("ISSUE-242: 只看最後一則 assistant 訊息；非 stop 帶 stopReason，aborted 不送", async () => {
+  const saved = { HOME: process.env.HOME, S: process.env.HERDR_DISCORD_HOOK_SOCKET, E: process.env.HERDR_ENV, P: process.env.HERDR_PANE_ID };
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "pi-home-"));
+  const sockDir = fs.mkdtempSync(path.join("/tmp", "pis-"));
+  const main = path.join(sockDir, "m.sock");
+  const got: Array<Record<string, unknown>> = [];
+  const server = await listen(main, got);
+  const say = (stopReason: string, text?: string) => ({ role: "assistant", stopReason, content: text ? [{ type: "text", text }] : [] });
+  try {
+    const { mod } = await load(home, main);
+    const run = async (messages: unknown[]) => {
+      const before = got.length;
+      const handlers: Record<string, (event: unknown, ctx?: unknown) => unknown> = {};
+      mod.default({ on: (name: string, fn: (event: unknown, ctx?: unknown) => unknown) => (handlers[name] = fn) });
+      handlers.agent_start!({});
+      handlers.agent_end!({ messages });
+      await handlers.agent_settled!({}, { mode: "tui", isIdle: () => true, sessionManager: { getSessionId: () => "sess-1" } });
+      await new Promise((r) => setTimeout(r, 100));
+      return got.slice(before).map((e) => [e.event, e.message, e.stopReason]);
+    };
+    assert.deepEqual(await run([say("length")]), [["Stop", "", "length"]]);
+    assert.deepEqual(await run([say("error")]), [["Stop", "", "error"]]);
+    assert.deepEqual(await run([say("stop", "較早的回覆"), say("length", "被截斷的")]), [["Stop", "", "length"]]);
+    assert.deepEqual(await run([say("toolUse")]), [["Stop", "", "tool_use"]]);
+    const framed = "BRIDGE_BEGIN_ab\n報告\nBRIDGE_END_ab";
+    assert.deepEqual(await run([say("length", framed)]), [["Stop", framed, "length"]]);
+    assert.deepEqual(await run([say("length"), say("stop", "最終回覆")]), [["Stop", "最終回覆", undefined]]);
+    assert.deepEqual(await run([say("stop", "較早的回覆"), say("aborted")]), []);
+    assert.deepEqual(await run([say("stop", "較早的回覆"), say("stop")]), []);
+  } finally {
+    server.close();
+    fs.rmSync(sockDir, { recursive: true, force: true });
+    for (const [key, value] of [["HOME", saved.HOME], ["HERDR_DISCORD_HOOK_SOCKET", saved.S], ["HERDR_ENV", saved.E], ["HERDR_PANE_ID", saved.P]] as const)
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+  }
+});

@@ -13,18 +13,22 @@ const socketPath =
   process.env.HERDR_DISCORD_HOOK_SOCKET ||
   path.join(os.homedir(), ".config", "herdr-discord-bridge", "hooks.sock");
 
-function lastAssistantText(messages) {
-  for (let i = (messages || []).length - 1; i >= 0; i--) {
-    const m = messages[i];
-    if (m?.role !== "assistant" || m.stopReason !== "stop") continue;
-    const text = (m.content || [])
-      .filter((part) => part?.type === "text" && typeof part.text === "string")
-      .map((part) => part.text)
-      .join("\n")
-      .trim();
-    if (text) return text;
-  }
-  return "";
+// ISSUE-242：只看最後一則 assistant 訊息，不往回找較早的 `stop` 文字。
+// 回傳 undefined 表示不送事件（沒有 assistant 訊息、aborted，或 `stop` 但沒有文字）。
+function lastOutcome(messages) {
+  const last = [...(messages || [])].reverse().find((m) => m?.role === "assistant");
+  if (!last || last.stopReason === "aborted") return;
+  const text = (last.content || [])
+    .filter((part) => part?.type === "text" && typeof part.text === "string")
+    .map((part) => part.text)
+    .join("\n")
+    .trim();
+  if (last.stopReason === "stop") return text ? { message: text } : undefined;
+  // bridge 只收 `^[a-z_]{1,32}$`；pi 的 `toolUse` 轉成 `tool_use`。
+  const stopReason = String(last.stopReason || "").replace(/[A-Z]/g, (c) => `_${c.toLowerCase()}`);
+  if (!stopReason) return;
+  // 被截斷的部分文字不是回覆，不送；只有已寫到報告結尾標記時才帶上，讓 bridge 能採用完整的報告框。
+  return { message: text.includes("BRIDGE_END_") ? text : "", stopReason };
 }
 
 // ISSUE-226：這台 machine 同時被另一個（本機）bridge 透過 `ssh -R` 驅動時，事件也要送到那個 bridge 的 socket，
@@ -70,13 +74,13 @@ function send(event, file = socketPath) {
 
 export default function (pi) {
   if (process.env.HERDR_ENV !== "1") return;
-  let final = "";
+  let final;
 
   pi.on("agent_start", () => {
-    final = "";
+    final = undefined;
   });
   pi.on("agent_end", (event) => {
-    final = lastAssistantText(event?.messages);
+    final = lastOutcome(event?.messages);
   });
   pi.on("agent_settled", async (event, ctx) => {
     if (event?.aborted || ctx?.mode !== "tui" || ctx?.isIdle?.() !== true) return;
@@ -90,13 +94,13 @@ export default function (pi) {
       /* ignore */
     }
     if (typeof sessionId !== "string" || !sessionId) return;
-    const message = final;
-    final = "";
+    const outcome = final;
+    final = undefined;
     await sendAll({
       event: "Stop",
       sessionId,
       paneId: process.env.HERDR_PANE_ID || undefined,
-      message,
+      ...outcome,
     });
   });
 }

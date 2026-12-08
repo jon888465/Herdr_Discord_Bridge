@@ -25,6 +25,7 @@ import { sensitivePathsIn } from "./sensitive-paths.js";
 import { isCodexAgent } from "./codex-session.js";
 import { machineOfActor } from "./card-role-assignment.js";
 import { hasAgentSession, sameAgentSession } from "./response-stream.js";
+import { isTurnStoppedError } from "./team-turn.js";
 import type { AgentRecord } from "./types.js";
 
 export type StartRemoteRole = (
@@ -149,6 +150,10 @@ export async function runRemoteCardFix(
       }
       text = turn.text;
     } catch (error) {
+      if (isTurnStoppedError(error)) {
+        reason = "failed";
+        return done(failed(error.message));
+      }
       reason = "timeout";
       return done(failed(`作者沒有回覆：${message(error)}`));
     }
@@ -206,7 +211,7 @@ export async function runRemoteCardFix(
     );
   } catch (error) {
     // 派工前的例外（身分不符、紀錄失敗…）與本機流程一樣往外丟，但遠端資源要清掉。
-    reason = "before_dispatch_failure";
+    reason = isTurnStoppedError(error) ? "failed" : "before_dispatch_failure";
     throw error;
   } finally {
     await role.cleanup(reason).catch((error: unknown) => {
@@ -220,7 +225,7 @@ export async function runRemoteCardFix(
       fixerKind: launch!.kind,
       ...(fixer && outcome.kind === "fixed" ? { fixer } : {}),
       outcome,
-      closed: reason === "completed",
+      closed: reason === "completed" || reason === "failed",
       ...(reason === "blocked" || reason === "timeout"
         ? { closeNote: "遠端 workspace 與目錄已保留，請人檢查（cleanup_pending）" }
         : {}),
