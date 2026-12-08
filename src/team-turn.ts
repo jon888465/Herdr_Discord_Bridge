@@ -16,7 +16,9 @@ import type { OrchestrationPort } from "./team-orchestration.js";
 
 export interface TurnHookFinal {
   (agent: AgentRecord, since: number): string | undefined;
-  /** ISSUE-242：同一範圍內 Stop 事件帶的停止原因；沒有就是 undefined。 */
+  /** ISSUE-242：此 Agent 可用 hook 回報停止原因，畫面空框時先等待事件。 */
+  expectsStopReason?: (agent: AgentRecord) => boolean;
+  /** 同一範圍內 Stop 事件帶的停止原因；沒有就是 undefined。 */
   stopReason?: (agent: AgentRecord, since: number) => string | undefined;
 }
 
@@ -159,6 +161,9 @@ interface TurnState {
   deadline: number;
   expectedSession: AgentRecord["agent_session"];
   resendRequested: boolean;
+  checkOriginalStopBeforeResend?: (
+    record: AgentRecord,
+  ) => Promise<TeamTurnResult | undefined> | undefined;
   /**
    * Herdr 沒有回報 session 時，空框那一回合的 Stop hook 事件帶的 session（review F12）。
    * 有值時，重送回合要看到同一個 session 的**另一個**（較新的）Stop 事件才採用報告；不同就是身分改變。
@@ -261,7 +266,7 @@ async function runAttempt(
     }
   }
   check();
-  const since = Date.now();
+  let since = Date.now();
   const isCodex = Boolean(agent.agent?.toLowerCase().includes("codex"));
   const observedSession = async (): Promise<
     { kind: string; value: string } | undefined
@@ -330,6 +335,13 @@ async function runAttempt(
       ? undefined
       : { text: unopened, paired: false };
   };
+  const stopReason = (record: AgentRecord): string | undefined => {
+    if (!["idle", "done"].includes(record.agent_status)) return;
+    const reason = context?.hookFinal?.stopReason?.(record, since);
+    return reason === "stop" ? undefined : reason;
+  };
+  const stoppedError = (reason: string) =>
+    new TurnStoppedError(agent.pane_id, reason, resend ? ` (${RESEND_NOTE})` : "");
   let transcript = await CodexTranscript.connect(agent, prompt);
   check();
   const dispatchCheck = resend ? undefined : context?.beforeDispatch?.();
@@ -396,6 +408,15 @@ async function runAttempt(
           signal,
         );
         continue;
+      }
+      if (turn.checkOriginalStopBeforeResend) {
+        const original = turn.checkOriginalStopBeforeResend(current);
+        if (original) {
+          const report = await original;
+          if (report) return report;
+        }
+        // 空框的 Stop 在重送準備期間到達，仍由原回合處理。新起點貼近送出 RPC。
+        since = Date.now();
       }
     }
     try {
@@ -477,14 +498,8 @@ async function runAttempt(
     check();
     // ISSUE-242：非 `stop` 的停止原因。有值時只有非空的成對框算報告，也不要求重送。
     const record = current;
-    const stopReason = (): string | undefined => {
-      if (!["idle", "done"].includes(record.agent_status)) return;
-      const reason = context?.hookFinal?.stopReason?.(record, since);
-      return reason === "stop" ? undefined : reason;
-    };
-    // 判失敗用「讀各個來源之前」的值，確保失敗前每個來源都在事件到達後看過一次；
-    // 採用或重送之前則在讀到內容後重取，事件中途到達也算數。
-    const stopped = stopReason();
+    // 採用或重送之前重取，事件在讀取途中到達也算數。
+    let stopped = stopReason(record);
     // 已完成的結構化回合是否為準；有停止原因且沒有成對框時不算，改看 hook 與畫面。
     let transcriptSettles = false;
     if (
@@ -515,7 +530,7 @@ async function runAttempt(
         ? extractFrame(transcript.turn.final, begin, end)
         : undefined;
       transcriptSettles = Boolean(
-        transcript?.turn.completed && (framed || !stopReason()),
+        transcript?.turn.completed && (framed || !stopReason(record)),
       );
       if (transcript && transcriptSettles) {
         if (framed === "") {
@@ -541,7 +556,7 @@ async function runAttempt(
       // 有停止原因時，空框與缺開頭標記的框都不算報告：繼續看畫面。
       if (
         fromHook !== undefined &&
-        ((fromHook.paired && fromHook.text) || !stopReason())
+        ((fromHook.paired && fromHook.text) || !stopReason(record))
       ) {
         if (!fromHook.text) {
           if (fromHook.paired) return emptyFrame();
@@ -570,7 +585,38 @@ async function runAttempt(
         );
         if (text !== undefined) {
           if (!text.trim()) {
-            if (stopReason()) continue;
+            stopped = stopReason(record);
+            if (stopped) continue;
+            if (!context?.hookFinal?.expectsStopReason?.(record))
+              return emptyFrame();
+
+            // pi 畫面可能先於 agent_settled 的 Stop。沿用 hook 寬限與回合預算。
+            const graceEnd = Math.min(deadline, clock.now() + HOOK_GRACE_MS);
+            let fromHook = hookFrame(record);
+            while (!fromHook && !stopped && clock.now() < graceEnd) {
+              await abortable(
+                clock.sleep(Math.min(50, graceEnd - clock.now())),
+                signal,
+              );
+              check();
+              stopped = stopReason(record);
+              fromHook = hookFrame(record);
+            }
+            if (fromHook?.text && (fromHook.paired || !stopped)) {
+              const done = await complete(fromHook.text, false);
+              if (done) return done;
+            }
+            if (stopped) continue;
+            if (!resend) {
+              turn.checkOriginalStopBeforeResend = (live) => {
+                const reason = stopReason(live);
+                if (!reason) return;
+                const report = hookFrame(live);
+                if (report?.paired && report.text)
+                  return complete(report.text, false);
+                throw stoppedError(reason);
+              };
+            }
             return emptyFrame();
           }
           // 畫面框可能被硬換行切斷；hook 事件通常稍後才到，寬限一下以優先使用它。
@@ -589,7 +635,7 @@ async function runAttempt(
             check();
             if (
               fromHook?.text.trim() &&
-              (fromHook.paired || !stopReason())
+              (fromHook.paired || !stopReason(record))
             ) {
               const done = await complete(fromHook.text, false);
               if (done) return done;
@@ -603,11 +649,7 @@ async function runAttempt(
     }
     if (stopped && !transcriptSettles) {
       check();
-      throw new TurnStoppedError(
-        agent.pane_id,
-        stopped,
-        resend ? ` (${RESEND_NOTE})` : "",
-      );
+      throw stoppedError(stopped);
     }
     current = undefined;
     const remaining = deadline - clock.now();

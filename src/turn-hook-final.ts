@@ -21,6 +21,8 @@ export function createTurnHookFinal(
       : events.stopForPane(agent.pane_id, since);
     return event?.message;
   };
+  hookFinal.expectsStopReason = (agent) =>
+    enabled(agent) && Boolean(agent.agent?.toLowerCase().includes("pi"));
   // ISSUE-242：停止原因會讓回合失敗，所以已知 session 時只認同一個 session 的事件，不退回 pane 比對。
   hookFinal.stopReason = (agent, since) => {
     if (!enabled(agent)) return;

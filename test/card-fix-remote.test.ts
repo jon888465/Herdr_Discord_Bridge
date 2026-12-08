@@ -5,6 +5,7 @@ import type { OpenFinding } from "../src/card-fix.js";
 import { runRemoteCardFix, type StartRemoteRole } from "../src/card-fix-remote.js";
 import type { FixFlowDeps, FixFlowInput } from "../src/card-fix-flow.js";
 import { validateProfiles } from "../src/agent-pool.js";
+import { TurnStoppedError } from "../src/team-turn.js";
 import type { AgentRecord } from "../src/types.js";
 
 const A = "a".repeat(40);
@@ -148,6 +149,17 @@ test("作者卡住或逾時：這一圈不採用、不取回，並保留遠端�
     assert.ok(!h.log.includes("afterTurn"), "不取回");
     assert.ok(h.log.includes(`cleanup:${reason}`));
   }
+});
+
+test("ISSUE-242 遠端 fixer 停止時保留原因，依 failed 清理且不取回改動", async () => {
+  const h = setup({ turn: () => new TurnStoppedError(podAgent.pane_id, "length") });
+  const result = await h.run();
+  assert.ok(result.ok && result.outcome.kind === "failed");
+  assert.match(result.outcome.reason, /stop reason: length/);
+  assert.equal(result.closed, true);
+  assert.equal(result.closeNote, undefined);
+  assert.equal(h.log.at(-1), "cleanup:failed");
+  assert.ok(!h.log.includes("afterTurn"));
 });
 
 test("回覆不合格、沒有宣告修好任何 finding：不取回遠端改動，並清理", async () => {

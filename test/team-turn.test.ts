@@ -1666,6 +1666,36 @@ test("ISSUE-242 a non-stop reason fails the turn at once, not as a deadline, wit
   }
 });
 
+for (const arrival of ["during grace", "before resend dispatch"] as const) {
+  test(`ISSUE-242 a Stop arriving ${arrival} still belongs to the empty screen turn`, async () => {
+    const { HookEventStore } = await import("../src/hook-events.js");
+    const { createTurnHookFinal } = await import("../src/turn-hook-final.js");
+    const events = new HookEventStore();
+    const { port, prompts } = resendPort(emptyThenFilled, piAgent);
+    const clock = retryClock();
+    const recordStop = () => events.record(stop({ stopReason: "length" }));
+    await assert.rejects(
+      runTeamTurn(piAgent, "implement", port, 5_000, 20, {
+        hookFinal: createTurnHookFinal(undefined, events),
+        promptRetry: {
+          clock: {
+            ...clock,
+            sleep: async (ms) => {
+              await clock.sleep(ms);
+              if (arrival === "during grace" && clock.now() >= 100) recordStop();
+            },
+          },
+        },
+        beforePromptAttempt: () => {
+          if (arrival === "before resend dispatch" && prompts.length) recordStop();
+        },
+      }),
+      /completed without a report \(stop reason: length\)/,
+    );
+    assert.equal(prompts.length, 1);
+  });
+}
+
 test("ISSUE-242 a paired report frame wins over the stop reason, from the hook or the screen", async () => {
   const { HookEventStore } = await import("../src/hook-events.js");
   let events = new HookEventStore();

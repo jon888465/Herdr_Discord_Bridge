@@ -41,18 +41,20 @@
 - `HookEvent` 新增選填 `stopReason`，只接受 `^[a-z_]{1,32}$`。
 - `runTeamTurn`：本回合、同 session 的非 `stop` 停止原因且各來源都沒有非空的成對報告框時，立即丟 `TurnStoppedError`（`completed without a report (stop reason: <原因>)`）；不是回合期限，不要求 ISSUE-238 重送。
 - `team-orchestration` 對這種 Worker 失敗以 `failed` 清理（原本會是 `uncertain` 而保留 pane）。
+- 遠端卡片 fix 收到 `TurnStoppedError` 時保留停止原因、以 `failed` 清理，且不取回遠端改動。其他回合錯誤仍依原規則保留 workspace。
 
 **測試（2026-12-08，本機 macOS）：**`npm run typecheck`、`npm run lint` 通過；`npm test` 2568 項：2567 通過、0 失敗、1 略過。暫時停用 `runTeamTurn` 的停止原因失敗分支後，5 項 team 回合／呼叫端的 ISSUE-242 測試有 3 項失敗，還原後通過。review 發現已完成的 rollout 會繞過停止原因判斷（空框觸發重送、無標記文字被當報告），已一併修正；暫時還原該判斷後，對應的 2 項新測試失敗，還原後通過。
+
+**第 1 輪 review 驗證（2026-12-08，本機 macOS）：**新增兩項延遲 Stop 測試（畫面空框後、重送準備期間）與一項遠端 fix 清理測試。修正前三項都重現問題，修正後均通過。`npm run typecheck`、`npm run lint` 與 `npm test`（含 build）通過，2571 項測試中 2570 通過、0 失敗、1 略過。尚未部署或重啟，pi 實機驗收仍待進行。
 
 **相關：**pi 的 context 設定與調校紀錄放在本機私人筆記，不在 repo（含寫死的 4,096 tokens 安全餘量，以及自動壓縮門檻 `reserveTokens` 不小於 context window 而永遠不觸發）。這些造成 `length` 的原因屬於 pi／LM Studio 設定，與本 issue 的「不結算」分開處理。
 
 **未確認／限制：**
 - pi 在 `length` 時是否確實觸發 `agent_end`／`agent_settled`，尚未實機確認；若不觸發，本修正對該情況無效。
 - Bridge 端沒有觀察過自然逾時的實際結果（四次都在期限前手動取消）。
-- 停止原因要等 Stop 事件到達才知道：rollout 或畫面先出現完成內容、事件稍後才到時，仍照沒有停止原因處理。唯一會送停止原因的 pi 沒有 rollout 來源，實際只剩「畫面空框先於事件」會觸發 ISSUE-238 重送；為了不改變沒有停止原因的回合，沒有另外等待。
+- pi 使用 hook 時，若畫面先讀到空框，最多等 1.5 秒讓 Stop 到達，並在重送前用原回合起點再查一次。重送送出後才到達的 Stop 仍只有 session 與接收時間可供比對，無法確定它屬於哪次提示。
 - 「閒置且無報告就判失敗」沒有做；claude、agy、遠端 hook 腳本沒有補送停止原因。
 - 整體 task 的失敗摘要仍是「one or more Assignments failed…」；停止原因在 Assignment 的失敗訊息裡。
-- 遠端卡片 fix 流程（`src/card-fix-remote.ts`）把回合中的任何錯誤都記為 `timeout` 並保留 workspace，本次未改。
 
 **下一步：**部署並重啟 bridge、把擴充複製到 pi 後 `/reload`，用 pi 沙盒卡重現 `length`，確認回合在幾秒內失敗並通知停止原因。
 
