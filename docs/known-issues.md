@@ -39,7 +39,7 @@
 
 ## ISSUE-242：pi Worker 以 `length` 結束時沒有送出報告，Bridge 要等到回合逾時才結算
 
-2026-12-08。狀態：**已修正、待驗收**（原始碼與自動化測試完成；尚未部署 build、未重啟 bridge、未把擴充複製到 pi，實機驗收未做）。
+2026-12-08。狀態：**已修正、待驗收**（原始碼與自動化測試完成；2026-12-08 已部署並重啟 bridge、本機 pi 擴充已更新；實機驗收未做）。
 
 **使用者可見症狀：**本機 pi 擔任 Worker（implement）時，最後一輪以 `stopReason: length` 結束（輸出被截斷，常見是 1 output token），pane 已閒置，但 task 一直停在進行中，沒有失敗、沒有通知，只能手動 `team cancel`。
 
@@ -81,7 +81,9 @@
 - 停止原因只在 Herdr 回報 idle／done 之後才生效（`src/team-turn.ts` 的觀察迴圈與 `stopReason()`）。pi 擴充只在 `agent_settled` 且已閒置時送 Stop，Herdr 狀態通常隨後更新；若一直沒有回報 idle／done，仍等到回合期限，與修正前相同（PR #451 review F6，人工判斷風險低、未處理）。
 - 舊版 pi 擴充（不送 `stopReason`）遇到畫面空框時，會多等最多 1.5 秒（`HOOK_GRACE_MS`）才進入原本的重送；部署時更新擴充即可避免（review F7 的一部分，未處理）。
 
-**下一步：**部署並重啟 bridge、把擴充複製到 pi 後 `/reload`，用 pi 沙盒卡重現 `length`，確認回合在幾秒內失敗並通知停止原因。
+**部署（2026-12-08，本機 macOS）：**PR #451 squash merge 為 `116ffc4` 後，`git pull --ff-only`；會影響本機執行的檔案只有 `scripts/pi/herdr-discord-bridge.ts` 變動（本 PR 的內容，已人工讀過），`active-streams.json` 為空，03:07 UTC 執行 `run.sh -r`。新 bridge 連上 Discord Gateway 與遠端 machine。`run.sh -r` 已安裝新版 pi 擴充：本機擴充與 repo 內容一致；遠端 wubuntu 回報「已安裝且內容相同」，未另行比對。部署時沒有執行中的 pi，不需要 `/reload`。
+
+**下一步：**用 pi 沙盒卡重現 `length`，確認回合在幾秒內失敗並通知停止原因；同時確認 pi 在 `length` 時會觸發 `agent_end`／`agent_settled`。
 
 ## ISSUE-241：agy-pod 經 egress proxy 出站的實機驗收未完成
 
