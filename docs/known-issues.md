@@ -2,7 +2,7 @@
 
 ## ISSUE-240：卡片 PR 預檢因本機缺少 PR base commit 而跳過（`missing_base`）
 
-2026-12-07。狀態：**已修正、待驗收**（發生 1 次；不阻擋流程；尚未部署、未做實機驗收）。
+2026-12-08。狀態：**已修正、待驗收**（發生 1 次；不阻擋流程；2026-12-08 已部署，實機行為尚未驗證）。
 
 **使用者可見症狀：**卡 `REQ-20261207-issue239-review-after-push` 在 07:44:49 UTC 記 `precheck_warning`：「[missing_base] 無法預檢 PR diff：git merge-base 無法執行（本機缺少 PR base commit）」，並依 `notify` 送出「無法預檢」。之後照既有閘門繼續、開出 PR #444，沒有事先的 diff 大小檢查。
 
@@ -24,6 +24,8 @@
 **Review finding f1（2026-12-07，已修正）：**原本逾時只停止等待，沒有取消 fetch。現在 `Exec`／`fetchRemoteBaseBranch` 接受 `signal`，預算用完先 abort 再回報逾時。測試驗證 callback 收到的 signal 已 aborted，並用暫存 repo 加上卡住的 `remote.origin.uploadpack` 確認實際的 `git fetch` 行程在預算內被終止（含「只靠 signal、不帶 exec 逾時」一例）；`node --test dist/test/card-delivery-precheck.test.js` 19 項全過。
 
 **Review F3／F4（2026-12-07，本機 macOS）：**修正前，暫存 repo 測試重現 `FETCH_HEAD` 被覆寫。修正後，`node --test dist/test/card-delivery-precheck.test.js` 19 項全過，確認保留 `FETCH_HEAD` 與其他 ref、不寫入 commit-graph，且仍可量測。假的 exec 確認 fetch 停用子模組抓取與自動維護。 `npm run typecheck`、`npm run lint` 通過，`npm test` 共 2555 項，2554 通過、0 失敗、1 略過。
+
+**部署（2026-12-08，本機 macOS）：**PR #446 squash merge 為 `011bd03` 後，`git pull --ff-only` 並確認本機執行相關檔案無變動、`active-streams.json` 為空，00:47 UTC 執行 `run.sh -r`。新 bridge 啟動並連上 Discord Gateway 與遠端 machine。
 
 **未驗證／下一步：**部署後觀察下一次「合併其他 PR 後未 fetch」的情況是否沒有 `missing_base`；`main.ts` 的接線沒有自動化測試。未發生前保持待驗收。
 
