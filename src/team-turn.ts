@@ -266,7 +266,7 @@ async function runAttempt(
     }
   }
   check();
-  let since = Date.now();
+  let since: number;
   const isCodex = Boolean(agent.agent?.toLowerCase().includes("codex"));
   const observedSession = async (): Promise<
     { kind: string; value: string } | undefined
@@ -342,6 +342,21 @@ async function runAttempt(
   };
   const stoppedError = (reason: string) =>
     new TurnStoppedError(agent.pane_id, reason, resend ? ` (${RESEND_NOTE})` : "");
+  const readScreenFrame = async (source: ReadSource): Promise<string | undefined> => {
+    let output: string;
+    try {
+      output = await herdr.readAgent(agent.pane_id, source, lines);
+    } catch {
+      return;
+    }
+    checkReportBudget();
+    if (output === baseline.get(source)) return;
+    return extractFrame(normalizeTerminalResponse(agent.agent, output), begin, end);
+  };
+  const completePairedHook = (record: AgentRecord) => {
+    const report = hookFrame(record);
+    if (report?.paired && report.text) return complete(report.text, false);
+  };
   let transcript = await CodexTranscript.connect(agent, prompt);
   check();
   const dispatchCheck = resend ? undefined : context?.beforeDispatch?.();
@@ -415,10 +430,10 @@ async function runAttempt(
           const report = await original;
           if (report) return report;
         }
-        // 空框的 Stop 在重送準備期間到達，仍由原回合處理。新起點貼近送出 RPC。
-        since = Date.now();
       }
     }
+    // 派送前的檢查可能收到上一回合的 Stop，等到送出 RPC 前才建立起點。
+    since = Date.now();
     try {
       // 重送只用「送出」RPC，不用 atomic 送出＋等待（review F10／F11）：送達後立刻記錄重送，
       // 之後的等待走下面可中斷（abortable）的觀察迴圈。新 nonce 讓舊的 idle 與畫面不會被誤認。
@@ -570,19 +585,7 @@ async function runAttempt(
     // In particular, do not fall back to its prompt echo during an early idle.
     if (["idle", "done"].includes(lastStatus) && !transcriptSettles) {
       for (const source of sources) {
-        let output: string;
-        try {
-          output = await herdr.readAgent(agent.pane_id, source, lines);
-        } catch {
-          continue;
-        }
-        checkReportBudget();
-        if (output === baseline.get(source)) continue;
-        const text = extractFrame(
-          normalizeTerminalResponse(agent.agent, output),
-          begin,
-          end,
-        );
+        const text = await readScreenFrame(source);
         if (text !== undefined) {
           if (!text.trim()) {
             stopped = stopReason(record);
@@ -611,10 +614,22 @@ async function runAttempt(
               turn.checkOriginalStopBeforeResend = (live) => {
                 const reason = stopReason(live);
                 if (!reason) return;
-                const report = hookFrame(live);
-                if (report?.paired && report.text)
-                  return complete(report.text, false);
-                throw stoppedError(reason);
+                return (async () => {
+                  const fromHook = await completePairedHook(live);
+                  if (fromHook) return fromHook;
+                  for (const candidate of sources) {
+                    const report = await readScreenFrame(candidate);
+                    check();
+                    if (report?.trim()) {
+                      const latestHook = await completePairedHook(live);
+                      if (latestHook) return latestHook;
+                      return complete(report, true);
+                    }
+                  }
+                  const latestHook = await completePairedHook(live);
+                  if (latestHook) return latestHook;
+                  throw stoppedError(reason);
+                })();
               };
             }
             return emptyFrame();
@@ -647,8 +662,11 @@ async function runAttempt(
         }
       }
     }
+    stopped = stopReason(record) ?? stopped;
     if (stopped && !transcriptSettles) {
       check();
+      const report = await completePairedHook(record);
+      if (report) return report;
       throw stoppedError(stopped);
     }
     current = undefined;

@@ -1712,6 +1712,77 @@ test("ISSUE-242 a paired report frame wins over the stop reason, from the hook o
   assert.equal(fromScreen.result?.text, "screen report");
 });
 
+test("ISSUE-242 uses a paired hook report arriving during an empty screen read", async () => {
+  const { HookEventStore } = await import("../src/hook-events.js");
+  const { createTurnHookFinal } = await import("../src/turn-hook-final.js");
+  const events = new HookEventStore();
+  const { port, prompts } = resendPort((_n, sent) => framedBy(sent[0]!, ""), piAgent);
+  const readAgent = port.readAgent;
+  port.readAgent = async (target, source, lines) => {
+    const output = await readAgent(target, source, lines);
+    if (prompts.length && source === "recent_unwrapped") {
+      events.record(stop({
+        stopReason: "length",
+        message: framedBy(prompts[0]!, "late hook report"),
+      }));
+    }
+    return output;
+  };
+  const result = await runTeamTurn(piAgent, "implement", port, 5_000, 20, {
+    hookFinal: createTurnHookFinal(undefined, events),
+  });
+  assert.equal(result.text, "late hook report");
+  assert.equal(result.terminal, false);
+  assert.equal(prompts.length, 1);
+});
+
+test("ISSUE-242 ignores a same-session Stop arriving during the first dispatch check", async (t) => {
+  const { HookEventStore } = await import("../src/hook-events.js");
+  const { createTurnHookFinal } = await import("../src/turn-hook-final.js");
+  const events = new HookEventStore();
+  const { port, prompts } = resendPort(() => "", piAgent);
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const clock = retryClock();
+  await assert.rejects(
+    runTeamTurn(piAgent, "implement", port, 200, 20, {
+      hookFinal: createTurnHookFinal(undefined, events),
+      promptRetry: { clock },
+      beforeDispatch: async () => {
+        await Promise.resolve();
+        now++;
+        events.record(stop({ stopReason: "length" }));
+        now++;
+      },
+    }),
+    isTurnDeadlineError,
+  );
+  assert.equal(prompts.length, 1);
+});
+
+test("ISSUE-242 uses another screen source when Stop arrives during resend preparation", async () => {
+  const { HookEventStore } = await import("../src/hook-events.js");
+  const { createTurnHookFinal } = await import("../src/turn-hook-final.js");
+  const events = new HookEventStore();
+  const { port, prompts } = resendPort(emptyThenFilled, piAgent);
+  const readAgent = port.readAgent;
+  port.readAgent = async (target, source, lines) => {
+    if (prompts.length === 1 && source === "visible")
+      return framedBy(prompts[0]!, "report from visible source");
+    return readAgent(target, source, lines);
+  };
+  const result = await runTeamTurn(piAgent, "implement", port, 5_000, 20, {
+    hookFinal: createTurnHookFinal(undefined, events),
+    promptRetry: { clock: retryClock() },
+    beforePromptAttempt: () => {
+      if (prompts.length === 1) events.record(stop({ stopReason: "length" }));
+    },
+  });
+  assert.equal(result.text, "report from visible source");
+  assert.equal(result.terminal, true);
+  assert.equal(prompts.length, 1);
+});
+
 test("ISSUE-242 older events, other sessions and events without a stop reason change nothing", async () => {
   const { HookEventStore } = await import("../src/hook-events.js");
   const cases = [
