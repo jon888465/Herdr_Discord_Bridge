@@ -28,7 +28,7 @@
 
 ## ISSUE-247：遠端 machine（codex-pod）上完整 npm test 有 38 項與改動無關的失敗
 
-2026-12-08。狀態：**已修正、待驗收**（原始碼、測試與文件已改，本機驗證通過；pod 映像未改，codex-pod 未重跑，bridge 未部署或重啟）。
+2026-12-08。狀態：**已修正、待驗收**（原始碼、測試與文件已改，本機驗證通過；codex-pod 與 agy-pod 已於 2026-12-08 08:58 UTC 在啟動腳本的 apt 安裝清單加入 `jq` 並重建；codex-pod 未重跑完整 `npm test`，bridge 未部署或重啟）。
 
 **使用者可見症狀：**卡片 task 內的 verify 派到遠端 machine 時，完整 `npm test` 失敗、拖很久，task 以「no successful verification」結束，即使改動本身沒問題。2026-12-08 卡 `REQ-20261208-agent-quota-script` 的 verify 在 codex-pod 上：2,578 項中 38 項失敗，改動前的 main 也一樣，本機 macOS 全過；verify 重跑約 40 分鐘。同日 wubuntu 的 pi 當作者時也在遠端記到 18 項失敗（PR #454，本機複驗全過）。
 
@@ -64,7 +64,12 @@
 
 恢復設定後 5/5 通過。
 
-**未驗證／下一步：**codex-pod 仍待驗收：pod 映像加入 `jq` 並重建後，在 codex-pod 以現有 CPU 配額跑完整 `npm test`，確認 38 項失敗消失或記錄剩下哪些。`test/cli-adapter.test.ts` 另有兩個 Claude Team turn 測試仍用 50／20 ms 真實期限，本次未改，慢機器上是否失敗未知。
+**PR #460 review 第 3 輪人工處理（2026-12-08，本機 macOS）：**review 三輪後 loop 停下，剩 F5、F6（F1／F3 同 F6）由人工修正。
+- F6：缺 `jq` 案例的隔離 PATH 沒有 `node`，假 CLI 無法啟動也就無法寫呼叫紀錄，零呼叫斷言驗不到「`jq` 檢查在所有 CLI 呼叫之前」。改為在隔離工具目錄加入只指向 `node` 執行檔本身的連結（不帶入可能也有 `jq` 的所在目錄）。反向對照：把 `run.sh` 的 `jq` 檢查暫時移到第一個 `jq` 使用處之前（CLI 呼叫之後），6 項「缺 jq 零呼叫」測試失敗，還原後 10 項通過。另測同樣的移動在修正前也會失敗（被訊息或退出碼斷言先抓到）；review 指出的情境是檢查移到「會忽略錯誤的 CLI 探測」之後，那時只有零呼叫斷言能抓到，需要 `node` 才有效。
+- F5：create-local 逾時時，診斷訊息附上隔離目錄裡 `herdr-server.log` 的尾段（假 Herdr server 的啟動錯誤只寫在那裡）。
+- `npm run typecheck`、`npm run lint`（310 個 TypeScript 檔）通過；`npm test` 2,606 項：2,605 通過、0 失敗、1 略過。
+
+**未驗證／下一步：**codex-pod 仍待驗收：pod 已加入 `jq` 並重建（見上方狀態），在 codex-pod 以現有 CPU 配額跑完整 `npm test`，確認 38 項失敗消失或記錄剩下哪些。`test/cli-adapter.test.ts` 另有兩個 Claude Team turn 測試仍用 50／20 ms 真實期限，本次未改，慢機器上是否失敗未知。
 
 ## ISSUE-246：規劃 coding 角色時看不到候選 Agent 的剩餘額度
 

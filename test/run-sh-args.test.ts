@@ -166,6 +166,9 @@ process.exit(99);
         assert.ok(found, `找不到測試需要的工具 ${tool}`);
         fs.symlinkSync(found, path.join(tools, tool));
       }
+      // 假 CLI 靠 node 執行；隔離 PATH 也要能跑起來，零呼叫斷言才驗得到 jq 檢查在所有 CLI 呼叫之前
+      // （PR #460 review F1／F3／F6）。只連結 node 本身，不帶入它所在的目錄（可能也有 jq）。
+      fs.symlinkSync(process.execPath, path.join(tools, "node"));
       searchPath = `${bin}:${tools}`;
     }
     const result = spawnSync(

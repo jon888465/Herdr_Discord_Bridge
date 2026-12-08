@@ -85,7 +85,12 @@ console.log(JSON.stringify({result}));
         },
       );
       // 先看子程序結果，失敗時指出原因；逾時（status=null）不能當成預期拒絕。
-      const output = `status: ${run.status} signal: ${run.signal}\nstdout: ${run.stdout}\nstderr: ${run.stderr}`;
+      // 假 Herdr server 的啟動錯誤只寫進 herdr-server.log；附上尾段，逾時時才看得到真正原因（PR #460 review F5）。
+      const serverLog = join(dir, "herdr-server.log");
+      const serverTail = existsSync(serverLog)
+        ? readFileSync(serverLog, "utf8").slice(-2000)
+        : "(no herdr-server.log)";
+      const output = `status: ${run.status} signal: ${run.signal}\nstdout: ${run.stdout}\nstderr: ${run.stderr}\nherdr-server.log tail: ${serverTail}`;
       assert.equal(
         run.error,
         undefined,
