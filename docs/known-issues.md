@@ -39,7 +39,7 @@
 
 ## ISSUE-242：pi Worker 以 `length` 結束時沒有送出報告，Bridge 要等到回合逾時才結算
 
-2026-12-08。狀態：**已修正、待驗收**（原始碼與自動化測試完成；2026-12-08 已部署並重啟 bridge、本機 pi 擴充已更新；實機驗收未做）。
+2026-12-08。狀態：**已驗收**（2026-12-08 本機 pi 沙盒卡 1 個樣本通過：pi 以 `length` 結束後約 2 秒判失敗並帶停止原因；本機 pi 擴充；遠端 pi 未驗）。
 
 **使用者可見症狀：**本機 pi 擔任 Worker（implement）時，最後一輪以 `stopReason: length` 結束（輸出被截斷，常見是 1 output token），pane 已閒置，但 task 一直停在進行中，沒有失敗、沒有通知，只能手動 `team cancel`。
 
@@ -73,7 +73,7 @@
 **相關：**pi 的 context 設定與調校紀錄放在本機私人筆記，不在 repo（含寫死的 4,096 tokens 安全餘量，以及自動壓縮門檻 `reserveTokens` 不小於 context window 而永遠不觸發）。這些造成 `length` 的原因屬於 pi／LM Studio 設定，與本 issue 的「不結算」分開處理。
 
 **未確認／限制：**
-- pi 在 `length` 時是否確實觸發 `agent_end`／`agent_settled`，尚未實機確認；若不觸發，本修正對該情況無效。
+- pi 在 `length` 時會觸發 `agent_end`／`agent_settled` 並送出帶停止原因的 Stop：2026-12-08 實機確認 1 次（輸出上限造成的 `length`）。context 只剩 1 token 的 `length` 與 `error` 沒有另外實測。
 - Bridge 端沒有觀察過自然逾時的實際結果（四次都在期限前手動取消）。
 - pi 使用 hook 時，若畫面先讀到空框，最多等 1.5 秒讓 Stop 到達，並在重送前用原回合起點再查一次。重送送出後才到達的 Stop 仍只有 session 與接收時間可供比對，無法確定它屬於哪次提示。
 - 「閒置且無報告就判失敗」沒有做；claude、agy、遠端 hook 腳本沒有補送停止原因。
@@ -83,7 +83,12 @@
 
 **部署（2026-12-08，本機 macOS）：**PR #451 squash merge 為 `116ffc4` 後，`git pull --ff-only`；會影響本機執行的檔案只有 `scripts/pi/herdr-discord-bridge.ts` 變動（本 PR 的內容，已人工讀過），`active-streams.json` 為空，03:07 UTC 執行 `run.sh -r`。新 bridge 連上 Discord Gateway 與遠端 machine。`run.sh -r` 已安裝新版 pi 擴充：本機擴充與 repo 內容一致；遠端 wubuntu 回報「已安裝且內容相同」，未另行比對。部署時沒有執行中的 pi，不需要 `/reload`。
 
-**下一步：**用 pi 沙盒卡重現 `length`，確認回合在幾秒內失敗並通知停止原因；同時確認 pi 在 `length` 時會觸發 `agent_end`／`agent_settled`。
+**實機驗收（2026-12-08，本機 macOS、L0 沙盒 `hdb-write-sandbox`、pi 1.3.0＋LM Studio `thinkingmachines/inkling-2-mini`，context 16,384、`maxTokens` 1,024；bridge main `8bf822c`）：通過，1 個樣本。**
+- 第 1 張 `REQ-20261208-issue242-pi-length-live`（要求一次 `write` 寫 3,000 行）：**未重現**。pi 第 2 輪以 `length`（1,024 output）結束，被截斷的工具呼叫遭拒絕；pi 接著自行確認檔案不存在，第 4 輪以 `stop` 正常回報並帶成對標記。Bridge 依報告完成該輪並派 review／verify，task 以「no passing review」失敗。最後一則不是非 `stop`，所以停止原因路徑沒有觸發；這是正確行為。
+- 第 2 張 `REQ-20261208-issue242-pi-context-live`（要求分三次 `sed` 讀系統字典）：pi 第 1 輪讀到 19,702 字元，第 2 輪輸入 11,259 tokens、輸出 1,024，**以 `length` 結束且沒有工具呼叫**（03:32:20.8 UTC）。bridge console 記到該 pane 的 `hook Stop … chars=0`。Bridge 於 03:32:22.7 判 implement Assignment 失敗，blocker 為 `Agent <pane> completed without a report (stop reason: length)`，**約 2 秒，沒有人工 `team cancel`**。pi 的 pane 依 `failed` 清理關閉。task 於 03:32:33 結束，卡片記 `autopick_stopped` 並通知 `notify`。
+- 觀察：卡片通知是整體 task 摘要（「review 條件、等待人工處理未滿足」），不含停止原因；停止原因只在 Assignment 的 blocker（上方已列的限制）。
+
+**下一步：**遠端 pi（wubuntu）連線後可補一個樣本；`error`（輸入超過模型 context）與 context 只剩 1 token 的 `length` 尚未實測。
 
 ## ISSUE-241：agy-pod 經 egress proxy 出站的實機驗收未完成
 
