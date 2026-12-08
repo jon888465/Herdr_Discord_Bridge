@@ -1,5 +1,33 @@
 # Known Issues
 
+## ISSUE-241：agy-pod 經 egress proxy 出站的實機驗收未完成
+
+2026-12-08。狀態：**待調查**（實機驗收待補；2026-12-02 兩次沙盒卡都在流程中失敗，沒有取得 proxy 行為的結果）。
+
+**使用者可見症狀：**沒有使用者可見的錯誤。驗收沒有結果：沙盒卡 `REQ-20261202-agypod-proxy`、`REQ-20261202-agypod-proxy3`（另一張 `REQ-20261202-agypod-proxy2` 已取消）當時停在 `in_progress`，2026-12-08 盤點時改為 cancelled。
+
+**預期行為（驗收條件）：**sandbox repo 的卡片中，implement 派到遠端 `agy-pod`（agy）。在 pod 內：
+- `git ls-remote https://github.com/<owner>/<repo> HEAD` 成功（白名單內網域可通）。
+- `curl https://example.com` 失敗或被拒（清單外網域被擋）。
+- commit 只新增指定的一個檔案。
+
+**重現／環境（2026-12-02，本機 macOS、sandbox repo `hdb-write-sandbox`、遠端 `agy-pod`）：**
+- `REQ-20261202-agypod-proxy`：Lead（本機 claude）開始後約 40 秒，task 以「one or more Assignments failed; synthesis is partial; no passing review / verification」失敗。流程紀錄沒有 implement 的 `role_assigned`，也就是沒有派到 agy-pod。
+- `REQ-20261202-agypod-proxy3`：implement 派到 `agy-pod`（agy），review、verify 派到本機 codex。卡片分支有一個只新增 `docs/s30.txt` 的 commit，但 Lead synthesis 等待 60 分鐘逾時（`blocked`，Lead pane 最後狀態 `done`），沒有完成的回報。implement 對 `git ls-remote` 與 `example.com` 的結果沒有寫進卡片或 repo 文件。
+
+**根因：**未確認。兩次失敗都發生在流程層（Assignment 失敗、Lead synthesis 逾時），不是 proxy 行為本身的結論。
+
+**文件不一致（未確認）：**沙盒卡描述寫 agy-pod 公網出站只能經 egress proxy（網域白名單），但 `docs/pod-isolation-plan.md`「目前 pod 的隔離程度」仍寫第 2 階段未做、公網出站全開。叢集規則不在 repo，目前 agy-pod 實際的出站設定沒有實測確認。
+
+**修正範圍：**無（尚未處理）。
+
+**測試：**無。沒有實機驗收結果。
+
+**未驗證／下一步：**
+1. 先確認 agy-pod 目前的出站設定（是否強制經 proxy）。
+2. 再用新的沙盒卡重做驗收，記錄 implement 回報的兩項網路結果。
+3. 依結果更新 `docs/pod-isolation-plan.md` 的現況表。
+
 ## ISSUE-240：卡片 PR 預檢因本機缺少 PR base commit 而跳過（`missing_base`）
 
 2026-12-08。狀態：**已修正、待驗收**（發生 1 次；不阻擋流程；2026-12-08 已部署，實機行為尚未驗證）。
