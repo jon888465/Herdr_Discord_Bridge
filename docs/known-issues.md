@@ -1,5 +1,34 @@
 # Known Issues
 
+## ISSUE-245：唯讀卡以本機 agy 當 Lead 時，卡在來源 repo 的資料夾信任提示
+
+2026-12-08。狀態：**待調查**（發生 1 次、已重現；設定層已繞過，程式未修）。
+
+**使用者可見症狀：**唯讀沙盒卡 `REQ-20261208-issue243-notify-discord`（`mode: readonly`、`lead: local:agy:gemini-4-neon-medium`、專案 `local:hdb-write-sandbox`）撿卡後，06:23:37 UTC 失敗：「Lead（agy）沒有就緒：Lead 卡在啟動提示（blocked）」。卡片停在 `ready`，bridge 執行期間沒有再撿。使用者在自己的終端機手動啟動 agy 時沒有看到提示。
+
+**預期行為：**唯讀卡的本機 agy Lead 能正常啟動；不能預先信任時，在撿卡前明確拒絕並說明要信任哪個目錄，而不是啟動後才 blocked。
+
+**重現（2026-12-08，本機 macOS）：**在新的 Herdr pane 以 bridge 相同的方式啟動：`cd ~/git_wk/hdb-write-sandbox && agy --model gemini-4-neon-medium --effort medium`。agy 顯示「Do you trust the contents of this project?」選單，Herdr 判定 `blocked`。沒有回答，直接關閉 pane。
+
+**根因（讀文件與實測確認）：**
+- 唯讀卡不建 worktree，Lead 在來源 repo 目錄啟動。bridge 只會自動信任自己建立的卡片 worktree（ISSUE-113）。
+- `agyTrustedDirectories` 只在 agy 的 cwd「正好等於」清單中的路徑時才預先信任（`SPEC.md` 的「使用者明列的目錄」），清單中的上層目錄（例如 `~/git_wk`）不涵蓋子目錄。當時清單只有上層目錄，所以沙盒 repo 沒有被信任。
+- 寫入類卡片的 agy Lead／Worker 在 bridge 建立的 worktree 內啟動，不受影響（同日 `REQ-20261208-issue242-pi-length-live` 的 agy Lead 正常）。
+- 使用者手動啟動沒有提示，推測是啟動目錄不同或該目錄已被信任過，未確認。
+
+**繞過（2026-12-08，使用者授權）：**`config.json` 的 `agyTrustedDirectories` 加入沙盒 repo 的絕對路徑（先備份），06:42 UTC 重啟 bridge 生效。該卡改用本機 claude 當 Lead 重跑。
+
+**修正範圍：**無（程式未改）。可能方向：
+- 唯讀卡在來源 repo 啟動本機 agy 時，比照卡片 worktree 預先信任該 repo（只加自己加的那一筆，結束後移除），或要求該 repo 在 `agyTrustedDirectories` 內。
+- 撿卡前檢查：唯讀卡的 Lead 是本機 agy、且 cwd 不在信任清單時，明確拒絕並說明，不要啟動後才 blocked。
+- 評估 `agyTrustedDirectories` 是否支援「上層目錄涵蓋子目錄」。
+
+**測試：**無。
+
+**未驗證／下一步：**
+1. 用本機 agy 當 Lead 的唯讀卡，在加入信任後重跑，確認不再 blocked。
+2. 決定修正方向後開卡。
+
 ## ISSUE-244：codex 有 rollout 時，被截斷、沒有標記的部分文字可能被當成完成報告
 
 2026-12-08。狀態：**待調查**（ISSUE-242 的唯讀調查讀碼發現；沒有實機重現，本次未修）。
