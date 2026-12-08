@@ -1,5 +1,29 @@
 # Known Issues
 
+## ISSUE-247：遠端 machine（codex-pod）上完整 npm test 有 38 項與改動無關的失敗
+
+2026-12-08。狀態：**待修正**（根因已由唯讀調查確認；程式、測試與 pod 環境都未改）。
+
+**使用者可見症狀：**卡片 task 內的 verify 派到遠端 machine 時，完整 `npm test` 失敗、拖很久，task 以「no successful verification」結束，即使改動本身沒問題。2026-12-08 卡 `REQ-20261208-agent-quota-script` 的 verify 在 codex-pod 上：2,578 項中 38 項失敗，改動前的 main 也一樣，本機 macOS 全過；verify 重跑約 40 分鐘。同日 wubuntu 的 pi 當作者時也在遠端記到 18 項失敗（PR #454，本機複驗全過）。
+
+**預期行為：**同一份程式在遠端 machine 與本機跑完整 `npm test` 結果一致；測試不依賴執行環境 `/tmp` 上層目錄的設定或未宣告的系統工具。
+
+**重現／環境：**codex-pod，node v26.13.1；容器 cgroup `cpu.max` 為 `100000 100000`（上限 1 顆 CPU，VM 本身 2 顆）。唯讀調查卡 `REQ-20261208-pod-require-error`（2026-12-08 08:34–08:42 UTC，Lead 為 codex-pod 的 codex，在 `/tmp` 副本重現）。
+
+**根因（2026-12-08 唯讀調查確認）：**
+1. **`/tmp/package.json` 宣告 `"type": "module"`。**`test/run-sh-args.test.ts`（約 100–106、148–149 行）與 `test/restart.test.ts`（約 18–24 行）在 `/tmp` 下產生無副檔名、`#!/usr/bin/env node` 的假 `npm`／`herdr`／`herdr-core`，第 2 行就呼叫 `require`。在 ESM 套件範圍內，Node 把它們當成 ES module，啟動即丟 `ReferenceError: require is not defined in ES module scope`。`scripts/run.sh` 隱藏了 stderr（約 256 行）並進入最多 50 次的就緒輪詢（約 260–279 行），所以表面上是 16 秒 `spawnSync … ETIMEDOUT`；restart 測試則先讀 `calls.jsonl`（約 74–80 行），掩蓋了子程序逾時。在探針目錄加上 `"type": "commonjs"` 後同一 Node 即可執行；與 node 版本無關（未比較兩版本）。
+2. **pod 缺少 `jq`。**`scripts/run.sh` 解析 Herdr／Core 回應時依賴 `jq`（約 65–79、149–157、298、308 行）；缺少時報「Invalid Core server status」或「jq: command not found」。這是唯一有證據會造成失敗的缺少工具；`zsh`、`lsof`、`expect`、`tmux` 也沒有，但與失敗無關。
+3. **短期限的時間測試。**Grok（`test/cli-adapter.test.ts` 約 74–99 行，期限 200 ms）與 card-review 啟動等待（`test/card-review-flow.test.ts` 約 149–150、350–359 行，期限 60 ms）在 1 顆 CPU 的 pod 上偶發失敗；只在副本把期限放寬（2,000 ms、600 ms）即通過。調查期間觀察到 CPU throttling 計數增加，但沒有調整 CPU 配額做對照。
+
+**調查中的對照：**隔離模組範圍（CommonJS）並在副本 PATH 提供獨立的 `jq` 後，Herdr、Core、standalone、r7 與 restart 的 28 個針對性案例全數通過。完整 `npm test` 未重跑。本機 macOS 為何通過未實測（推測本機 `/tmp` 上層沒有 ESM 的 `package.json`）。
+
+**修正範圍：**無（尚未處理）。方向：
+- 測試：假 CLI 明確指定模組格式（例如 `.cjs` 搭配保留 CLI 名稱的 shell wrapper）；restart 測試先檢查子程序的錯誤、退出狀態與 stderr，再讀呼叫紀錄；Grok 與 review 的時間行為改用可控時鐘，或為真實子程序另訂寬裕上限，逾時時保留最後輸出。
+- `scripts/run.sh`：依賴 `jq` 的路徑提早檢查並明確報出缺少工具。
+- pod 環境：2026-12-08 實查，codex-pod 與 agy-pod 都沒有 `jq`（非 root、無 sudo，無法在容器內 apt 安裝），wubuntu 已有 `/usr/bin/jq`。使用者決定把 `jq` 加進兩個 pod 的映像（部署設定不在 repo，由使用者處理）。`/tmp/package.json`（只有 codex-pod 有）先不動，靠測試修正隔離模組範圍。修正後視剩餘逾時再決定是否調整 CPU 配額。
+
+**未驗證／下一步：**修正卡完成後，在 codex-pod 以現有 CPU 配額跑完整 `npm test`，確認 38 項失敗消失或剩下哪些。
+
 ## ISSUE-246：規劃 coding 角色時看不到候選 Agent 的剩餘額度
 
 更新日期：2026-12-08。狀態：**已修正、待驗收**。卡片：`REQ-20261208-agent-quota-script`。
