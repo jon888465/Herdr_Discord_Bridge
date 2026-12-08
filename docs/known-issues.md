@@ -47,7 +47,7 @@
 
 ## ISSUE-243：唯讀卡完成時沒有任何通知
 
-2026-12-08。狀態：**已修正、待驗收**（唯讀卡通知的原始碼與測試完成；2026-12-08 已部署並重啟 bridge；實機驗收未做）。
+2026-12-08。狀態：**已驗收（唯讀卡）**（2026-12-08 Agent 與 Discord 兩種 `notify` 各 1 個樣本通過）。L0 等不開 PR 的寫入卡仍沒有完成通知（見下方限制），尚未處理。
 
 **使用者可見症狀：**唯讀調查卡 `REQ-20261208-issue242-length-unsettled`（`mode: readonly`，`notify` 指向發起的 Agent pane）在 2026-12-08 02:06:28 UTC 完成，卡片變成 `done`，但 `notify` 對象只收到 02:04:57 的「bridge 已撿起卡片」，沒有收到完成通知，要人主動去查卡片才知道結果。
 
@@ -65,7 +65,12 @@
 
 **部署（2026-12-08，本機 macOS）：**PR #454 squash merge 為 `0a5db22` 後，確認會影響本機執行的檔案自上次部署（`116ffc4`）沒有變動、`active-streams.json` 為空，06:00 UTC 執行 `run.sh -r`。新 bridge 連上 Discord Gateway 與三台遠端 machine。重啟前已完成的卡不補送通知；Discord／Herdr 實機驗收未做。
 
-**下一步：**部署並重啟後，以唯讀沙盒卡分別驗收 Discord 與 Agent `notify` 的完成通知；另開卡追蹤 L0 寫入卡限制。
+**實機驗收（2026-12-08，本機 macOS、bridge `0a5db22`、L0 沙盒 `hdb-write-sandbox`）：通過，Agent 與 Discord 各 1 個樣本。**
+- Agent：唯讀卡 `REQ-20261208-issue243-notify-agent`（Lead 為 codex-pod 的遠端 codex）06:21:56 UTC 完成，06:22:12 完成通知送進發起的 Agent pane，原文 `[bridge 通知] REQ-20261208-issue243-notify-agent · completed · 已完成；用 card show REQ-20261208-issue243-notify-agent 查看結果`，只有一則，不含 Lead 報告。
+- Discord：唯讀卡 `REQ-20261208-issue243-notify-discord` 第一次以本機 agy 當 Lead 時卡在資料夾信任提示（ISSUE-245）；改本機 claude（haiku）並重啟 bridge 後，06:44:16 完成，06:44:33 完成通知送到 Discord thread。使用者在 Discord 確認收到同樣格式的固定文字，不含 Lead 報告。
+- 完成到通知送出約 16–17 秒（卡片同步與通知的輪詢間隔）。
+
+**下一步：**另開卡處理 L0 等不開 PR 的寫入卡（參考保留分支 `card/REQ-20261208-issue243-completed-notify`）。
 
 ## ISSUE-242：pi Worker 以 `length` 結束時沒有送出報告，Bridge 要等到回合逾時才結算
 
