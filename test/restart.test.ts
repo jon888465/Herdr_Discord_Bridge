@@ -67,7 +67,7 @@ console.log(JSON.stringify({result}));
         shell,
         [
           resolve("scripts/run.sh"),
-          ...(scenario === "create-local" ? ["-r"] : []),
+          ...(scenario === "create-local" ? ["-r", "--no-hooks"] : []),
         ],
         {
           env: {
