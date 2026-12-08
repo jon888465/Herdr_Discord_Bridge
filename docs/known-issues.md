@@ -68,6 +68,8 @@
 
 **第 1 輪 review 驗證（2026-12-08，本機 macOS）：**新增兩項延遲 Stop 測試（畫面空框後、重送準備期間）與一項遠端 fix 清理測試。修正前三項都重現問題，修正後均通過。`npm run typecheck`、`npm run lint` 與 `npm test`（含 build）通過，2571 項測試中 2570 通過、0 失敗、1 略過。尚未部署或重啟，pi 實機驗收仍待進行。
 
+**PR #451 第 2、3 輪 review 與人工處理（2026-12-08，本機 macOS）：**第 2 輪 F3–F5（停止原因與報告的時序）由 fixer 修正。第 3 輪達上限，人工處理：F7 把「是否預期停止原因」改為種類完全等於 `pi`（原本以名稱包含 `pi` 判斷），新增測試；F6 與舊版擴充多等 1.5 秒記為上方限制，程式未改。同時合併 `origin/main`，把本次新增的 codex issue 由 ISSUE-243 改號為 ISSUE-244（與 PR #450 撞號）。`npm run typecheck`、`npm run lint`（307 個 TypeScript 檔）通過；`npm test` 2575 項：2574 通過、0 失敗、1 略過。暫時改回以名稱包含 `pi` 判斷時，F7 新測試失敗，還原後通過。
+
 **相關：**pi 的 context 設定與調校紀錄放在本機私人筆記，不在 repo（含寫死的 4,096 tokens 安全餘量，以及自動壓縮門檻 `reserveTokens` 不小於 context window 而永遠不觸發）。這些造成 `length` 的原因屬於 pi／LM Studio 設定，與本 issue 的「不結算」分開處理。
 
 **未確認／限制：**
@@ -76,6 +78,8 @@
 - pi 使用 hook 時，若畫面先讀到空框，最多等 1.5 秒讓 Stop 到達，並在重送前用原回合起點再查一次。重送送出後才到達的 Stop 仍只有 session 與接收時間可供比對，無法確定它屬於哪次提示。
 - 「閒置且無報告就判失敗」沒有做；claude、agy、遠端 hook 腳本沒有補送停止原因。
 - 整體 task 的失敗摘要仍是「one or more Assignments failed…」；停止原因在 Assignment 的失敗訊息裡。
+- 停止原因只在 Herdr 回報 idle／done 之後才生效（`src/team-turn.ts` 的觀察迴圈與 `stopReason()`）。pi 擴充只在 `agent_settled` 且已閒置時送 Stop，Herdr 狀態通常隨後更新；若一直沒有回報 idle／done，仍等到回合期限，與修正前相同（PR #451 review F6，人工判斷風險低、未處理）。
+- 舊版 pi 擴充（不送 `stopReason`）遇到畫面空框時，會多等最多 1.5 秒（`HOOK_GRACE_MS`）才進入原本的重送；部署時更新擴充即可避免（review F7 的一部分，未處理）。
 
 **下一步：**部署並重啟 bridge、把擴充複製到 pi 後 `/reload`，用 pi 沙盒卡重現 `length`，確認回合在幾秒內失敗並通知停止原因。
 

@@ -683,3 +683,14 @@ test("ISSUE-242: 空訊息加 stopReason 經 socket 進到 store，team 回合�
     close();
   }
 });
+
+test("ISSUE-242: 只有種類完全是 pi 才預期停止原因（PR #451 review F7）", async () => {
+  const { createTurnHookFinal } = await import("../src/turn-hook-final.js");
+  const hookFinal = createTurnHookFinal(undefined, new HookEventStore());
+  const agent = { pane_id: "p1", terminal_id: "t", workspace_id: "w", tab_id: "t1", agent: "pi", agent_status: "idle" as const };
+  assert.equal(hookFinal.expectsStopReason!(agent), true);
+  assert.equal(hookFinal.expectsStopReason!({ ...agent, agent: "PI" }), true);
+  for (const name of ["pipeline", "copilot", "api", "claude", "codex", "agy"])
+    assert.equal(hookFinal.expectsStopReason!({ ...agent, agent: name }), false, name);
+  assert.equal(createTurnHookFinal({ pi: "parser" }, new HookEventStore()).expectsStopReason!(agent), false);
+});

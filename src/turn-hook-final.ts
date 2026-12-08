@@ -21,8 +21,9 @@ export function createTurnHookFinal(
       : events.stopForPane(agent.pane_id, since);
     return event?.message;
   };
+  // 只有 pi 擴充會送停止原因；種類要完全相符，名稱含 "pi" 的其他 Agent 不算（PR #451 review F7）。
   hookFinal.expectsStopReason = (agent) =>
-    enabled(agent) && Boolean(agent.agent?.toLowerCase().includes("pi"));
+    enabled(agent) && agent.agent?.toLowerCase() === "pi";
   // ISSUE-242：停止原因會讓回合失敗，所以已知 session 時只認同一個 session 的事件，不退回 pane 比對。
   hookFinal.stopReason = (agent, since) => {
     if (!enabled(agent)) return;
