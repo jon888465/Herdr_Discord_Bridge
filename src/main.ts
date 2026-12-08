@@ -107,7 +107,8 @@ import { missingCardMessage, syncCards, taskSourceFrom } from "./card-sync.js";
 import { loadPolicy } from "./policy.js";
 import {
   allowedMergeMethods,
-  cardPullRequestBaseHead,
+  cardPullRequestBase,
+  fetchRemoteBaseBranch,
   defaultExec,
   getRemoteRepo,
   mergePullRequest,
@@ -2561,8 +2562,12 @@ async function startTeamTask(
               )
                 throw new Error("coding 任務與卡片 worktree 不符");
               const repo = await getRemoteRepo(defaultExec, worktree.repoPath);
-              const base = await cardPullRequestBaseHead(defaultExec, repo, worktree.branch);
-              return (await measureDelivery(repository, base, version)).exceeded;
+              const { base, sha } = await cardPullRequestBase(defaultExec, repo, worktree.branch);
+              const measured = await measureDelivery(repository, sha, version, undefined, {
+                fetchMissingBase: (timeoutMs, signal) =>
+                  fetchRemoteBaseBranch(defaultExec, worktree.repoPath, base, timeoutMs, signal),
+              });
+              return measured.exceeded;
             },
           }
         : {}),

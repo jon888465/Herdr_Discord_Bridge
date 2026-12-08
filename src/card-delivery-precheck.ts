@@ -39,11 +39,12 @@ async function patchLength(
   cwd: string,
   args: string[],
   env: NodeJS.ProcessEnv,
+  timeoutMs = TIMEOUT_MS,
 ) {
   const child = spawn("git", args, {
     cwd,
     env,
-    timeout: TIMEOUT_MS,
+    timeout: timeoutMs,
     stdio: ["ignore", "pipe", "ignore"],
   });
   const count = async () => {
@@ -62,16 +63,60 @@ async function patchLength(
   return length;
 }
 
+/** 剩餘預算用完就中止 fetch；子行程沒收掉也不讓指派卡住。 */
+async function within(
+  run: (signal: AbortSignal) => Promise<void>,
+  timeoutMs: number,
+) {
+  const controller = new AbortController();
+  const work = run(controller.signal);
+  // After a timeout nothing awaits `work`; its late rejection is expected.
+  work.catch(() => {});
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    await Promise.race([
+      work,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          controller.abort();
+          reject(new Error("逾時"));
+        }, timeoutMs);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export async function measureDelivery(
   cwd: string,
   baseHead: string,
   version: Pick<CodingVersion, "headSha" | "worktreePaths">,
   readPatch = patchLength,
+  options: {
+    /** 本機缺少 base commit 時呼叫一次，由呼叫端在來源 repo 取回。 */
+    fetchMissingBase?: (
+      timeoutMs: number,
+      signal: AbortSignal,
+    ) => Promise<void>;
+    /** 整次量測（含 fetch）共用的時間預算。 */
+    timeoutMs?: number;
+    now?: () => number;
+  } = {},
 ) {
   if (!SHA.test(baseHead) || !SHA.test(version.headSha))
     throw new Error("PR base 或交付 HEAD 不合法");
   if (!version.worktreePaths || !version.worktreePaths.every(validPath))
     throw new Error("無法確認交付路徑");
+  const now = options.now ?? (() => performance.now());
+  const deadline = now() + (options.timeoutMs ?? TIMEOUT_MS);
+  const remainingMs = () => Math.floor(deadline - now());
+  // A zero timeout means "no limit" to child_process, so never pass one.
+  const budget = () => {
+    const remaining = remainingMs();
+    if (remaining <= 0) throw new Error("預檢逾時");
+    return remaining;
+  };
   const temporary = await mkdtemp(path.join(tmpdir(), "hdb-precheck-"));
   try {
     const sourceEnv = Object.fromEntries(
@@ -92,12 +137,13 @@ export async function measureDelivery(
       options: string[],
       ...args: string[]
     ) => {
+      const timeout = budget();
       try {
         return (
           await exec("git", [...options, ...args], {
             cwd: directory,
             env,
-            timeout: TIMEOUT_MS,
+            timeout,
             maxBuffer: 8 * 1024 * 1024,
           })
         ).stdout;
@@ -133,13 +179,27 @@ export async function measureDelivery(
     await git("init", "--quiet", "--template=", "--object-format=sha1");
     const objectDir = path.join(temporary, ".git", "objects");
     await writeFile(path.join(objectDir, "info", "alternates"), objects + "\n");
-    try {
-      await git("cat-file", "-e", `${baseHead}^{commit}`);
-    } catch {
-      throw new DeliveryPrecheckError(
-        "missing_base",
-        "git merge-base 無法執行（本機缺少 PR base commit）",
+    const hasBase = () =>
+      git("cat-file", "-e", `${baseHead}^{commit}`).then(
+        () => true,
+        () => false,
       );
+    const missingBase = (detail = "") =>
+      new DeliveryPrecheckError(
+        "missing_base",
+        `git merge-base 無法執行（本機缺少 PR base commit${detail}）`,
+      );
+    if (!(await hasBase())) {
+      if (!options.fetchMissingBase) throw missingBase();
+      const remaining = remainingMs();
+      if (remaining <= 0) throw missingBase("；預檢逾時，未嘗試 fetch");
+      try {
+        const fetchBase = options.fetchMissingBase;
+        await within((signal) => fetchBase(remaining, signal), remaining);
+      } catch {
+        throw missingBase("；已嘗試 fetch，失敗或逾時");
+      }
+      if (!(await hasBase())) throw missingBase("；已嘗試 fetch，仍缺少");
     }
     const base = (await git("merge-base", baseHead, version.headSha)).trim();
     if (!SHA.test(base)) throw new Error("無法確認 PR merge-base");
@@ -211,6 +271,7 @@ export async function measureDelivery(
         "--",
       ],
       patchEnv,
+      budget(),
     );
     return { files, chars, exceeded: reviewLimit("diff", chars) };
   } finally {
