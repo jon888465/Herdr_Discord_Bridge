@@ -30,7 +30,9 @@
 
 **修正範圍（2026-12-08）：**`src/card-notify.ts` 僅對通知時讀到 `mode: readonly` 的卡處理 `completed`；固定訊息只含經驗證的 id、事件標籤與 `card show` 提示，不讀事件原文或 Lead 報告。沿用既有目標認領與事件 id 去重；不列為 Agent 進度類過期事件。只送啟動後的完成事件，或已存 `<key>-target` 的排隊事件；啟動前未捕捉目標的完成事件不補送（包含剛好在重啟前記錄、尚未捕捉的事件）。沒有新增持久化格式或重啟對帳。
 
-**原始碼與測試（2026-12-08）：**新增 Discord、Agent 固定文字與不洩漏原文、寫入卡零完成通知紀錄、30 分鐘以上排隊仍送、重複 tick／新 notifier 去重與歷史不回補測試。暫時反轉唯讀判斷後，`ISSUE-243 readonly completion delivers fixed text to Discord and Agent once across restart` 失敗（1 fail，預期 2 則實得 1 則）；已還原。`npm run typecheck`、`npm run lint` 通過；`npm run build` 通過；單檔 `node --test dist/test/card-notify.test.js` 25/25 通過（2026-12-08）。`npm test`（2026-12-08）2578 項，2560 通過、18 失敗、0 略過，exit 1；失敗分布於 review 等待、durable question、coding drift／identity、Grok、run.sh Core、handoff 與 team turn 等非本次通知測試。先前一輪完整測試逾 600 秒被中止、沒有完整結果；本輪不能聲稱全套通過。
+**原始碼與測試（2026-12-08）：**新增 Discord、Agent 固定文字與不洩漏原文、寫入卡零完成通知紀錄、30 分鐘以上排隊仍送、重複 tick／新 notifier 去重與歷史不回補測試。暫時反轉唯讀判斷後，`ISSUE-243 readonly completion delivers fixed text to Discord and Agent once across restart` 失敗（1 fail，預期 2 則實得 1 則）；已還原。`npm run typecheck`、`npm run lint` 通過；`npm run build` 通過；單檔 `node --test dist/test/card-notify.test.js` 25/25 通過（2026-12-08）。作者在遠端 machine 執行 `npm test` 時記到 2578 項、18 失敗（分布於 review 等待、durable question、coding drift／identity、Grok、run.sh Core、handoff 與 team turn 等非本次通知測試），推測是該環境的差異，未另外調查。**人工複驗（2026-12-08，本機 macOS，PR #454 head `97ce5c4`）：**`npm run typecheck`、`npm run lint`（307 個 TypeScript 檔）通過；`npm test` 2578 項：2577 通過、0 失敗、1 略過。暫時把唯讀判斷反過來時，3 項 ISSUE-243 測試失敗，還原後通過。CI 兩平台通過。
+
+**PR #454 的 review（2026-12-08）：**loop 兩次因 PR reviewer 指定為遠端 codex（wubuntu）而在 review 前停下（ISSUE-175）；PR 階段角色以 task 開始時的快照為準，改卡片 `roles` 不會生效。改由人工 review。
 
 **build／部署／驗收：**本輪尚未部署或重啟執行中的 bridge，也未進行 Discord／Herdr 實機驗收；舊完成事件不回補。本機 build 已通過，但沒有重啟部署或實機驗收。
 
