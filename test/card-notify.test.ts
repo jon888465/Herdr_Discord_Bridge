@@ -1,6 +1,7 @@
 import test, { type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import { createHash } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
 import { buildLogEntry } from "../src/card-events.js";
@@ -91,6 +92,64 @@ test("notify roundtrip and validation", (t) => {
     "agent:w4:p2:term:codex\nignore",
   ])
     assert.equal(serializeCard({ ...s.card, notify }).ok, false);
+});
+
+test("ISSUE-243 readonly completion delivers fixed text to Discord and Agent once across restart", async (t) => {
+  for (const notify of ["discord:12345", "agent:w4:p2:term:codex"]) {
+    const s = setup(t, notify);
+    const read = s.store.read(id);
+    assert.ok(read.ok);
+    assert.ok(s.store.update(id, read.hash, (card) => ({ ...card, mode: "readonly" })).ok);
+    s.store.appendLog(id, [{ event: "completed", eventId: "complete-1", time: s.deps.now(), text: "SECRET Lead report" }]);
+    await s.notifier.tick();
+    await s.notifier.tick();
+    await createCardNotifier(s.deps).tick();
+    const delivered = notify.startsWith("discord") ? s.discord : s.agent;
+    assert.equal(delivered.length, 2); // existing PR event plus completion
+    assert.deepEqual(delivered.find(([, text]) => text.includes(" · completed · ")),
+      [notify.startsWith("discord") ? "12345" : "w4:p2", `[bridge 通知] ${id} · completed · 已完成；用 \`card show ${id}\` 查看結果`]);
+    assert.ok(delivered.every(([, text]) => !text.includes("SECRET")));
+  }
+});
+
+test("ISSUE-243 write completion is ignored before notification records", async (t) => {
+  for (const notify of [undefined, "discord:12345", "agent:w4:p2:term:codex"]) {
+    const s = setup(t, notify);
+    s.store.appendLog(id, [{ event: "completed", eventId: "complete-write", time: s.deps.now(), text: "SECRET" }]);
+    await s.notifier.tick();
+    const log = s.store.readLog(id);
+    assert.ok(log.ok);
+    assert.ok(!log.entries.some((entry) => entry.eventId.includes("notify-") && entry.text.includes("completed")));
+    const completionKey = "notify-" + createHash("sha256").update("complete-write").digest("hex").slice(0, 40);
+    assert.ok(!log.entries.some((entry) => entry.eventId.startsWith(completionKey)));
+    assert.equal(s.discord.length + s.agent.length, notify ? 1 : 0);
+  }
+});
+
+test("ISSUE-243 queued old completion survives restart but uncaptured history does not backfill", async (t) => {
+  const s = setup(t, "agent:w4:p2:term:codex");
+  const read = s.store.read(id);
+  assert.ok(read.ok);
+  assert.ok(s.store.update(id, read.hash, (card) => ({ ...card, mode: "readonly" })).ok);
+  s.store.appendLog(id, [{ event: "completed", eventId: "queued-complete", time: s.deps.now(), text: "SECRET" }]);
+  s.setPane({ ...identity, agent_status: "working" });
+  await s.notifier.tick();
+  assert.equal(s.agent.length, 0);
+  s.setPane(identity);
+  const later = createCardNotifier({ ...s.deps, startedAt: "2026-11-07T00:30:00Z", now: () => "2026-11-07T01:00:00Z" });
+  await later.tick();
+  await createCardNotifier({ ...s.deps, startedAt: "2026-11-07T01:00:00Z" }).tick();
+  assert.equal(s.agent.filter(([, text]) => text.includes(" · completed · ")).length, 1);
+  const history = setup(t, "discord:12345");
+  const historical = history.store.read(id);
+  assert.ok(historical.ok);
+  assert.ok(history.store.update(id, historical.hash, (card) => ({ ...card, mode: "readonly" })).ok);
+  history.store.appendLog(id, [{ event: "completed", eventId: "old-complete", time: history.deps.now(), text: "SECRET" }]);
+  await createCardNotifier({ ...history.deps, startedAt: "2026-11-07T00:00:02Z" }).tick();
+  assert.equal(history.discord.filter(([, text]) => text.includes("completed")).length, 0);
+  const log = history.store.readLog(id);
+  assert.ok(log.ok);
+  assert.ok(!log.entries.some((entry) => entry.eventId.startsWith("notify-") && entry.text.includes("completed")));
 });
 
 test("Discord route and bounded content", async (t) => {
