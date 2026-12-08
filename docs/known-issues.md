@@ -1,5 +1,34 @@
 # Known Issues
 
+## ISSUE-242：pi Worker 以 `length` 結束時沒有送出報告，Bridge 要等到回合逾時才結算
+
+2026-12-08。狀態：**待調查**（重現 4 次；Bridge 端的完整等待路徑未確認；尚未修正）。
+
+**使用者可見症狀：**本機 pi 擔任 Worker（implement）時，最後一輪以 `stopReason: length` 結束（輸出被截斷，常見是 1 output token），pane 已閒置，但 task 一直停在進行中，沒有失敗、沒有通知，只能手動 `team cancel`。
+
+**預期行為：**Worker 停下且沒有可用報告時，Bridge 應盡快把這一輪結算為失敗，並說明原因（例如輸出被截斷或 context 用完），不要等到回合逾時。
+
+**重現／環境（本機 macOS、pi 1.3.0、LM Studio `thinkingmachines/inkling-2-mini`）：**
+- 2026-12-02：三張雙檔 L0 沙盒卡（`REQ-20261202-local-pi-intervals`、`-noskills`、`-split`）的 pi 都以 `length` 結束，三次都需要手動取消。
+- 2026-12-08：真實功能卡 `REQ-20261124-team-ask-attachments`，context 16,384。pi 四輪輸入 9,275／9,508／12,657／16,195 tokens，前三輪都是工具呼叫，第 4 輪 `length`、1 output，沒有寫任何檔案。01:42:44 UTC 停下，01:46 UTC 手動 `team cancel`。LM Studio 全程維持載入，沒有 OOM。
+
+**根因（2026-12-08 讀碼確認的部分）：**`scripts/pi/herdr-discord-bridge.ts` 的 `lastAssistantText` 只取 `stopReason === "stop"` 的 assistant 文字；找不到時 `final` 為空，`agent_settled` 直接 return，**不送 Stop hook**。這幾次 session 沒有任何 `stop` 的回覆，所以 Bridge 收不到完成事件。預設 `teamTurnTimeoutMs` 是 1 小時（ISSUE-145），所以會等到這個逾時。
+
+**未確認：**Bridge 的 team 回合在沒有 Stop hook 時，是否還有其他路徑（例如從終端讀報告標記、pane 閒置偵測）能提早結算，以及實際要等多久。目前四次都是在逾時前手動取消，沒有觀察到自然逾時的結果。
+
+**修正範圍：**無（尚未處理）。可能方向：
+- pi 擴充在最後一輪是 `length` 等非 `stop` 結束時，仍送出 Stop 事件並帶上停止原因。
+- Bridge 收到「沒有報告的完成」時，立即把該 Worker 回合結算為失敗，並通知停止原因。
+
+**測試：**無。
+
+**相關：**pi 的 context 設定與調校紀錄放在本機私人筆記，不在 repo（含寫死的 4,096 tokens 安全餘量，以及自動壓縮門檻 `reserveTokens` 不小於 context window 而永遠不觸發）。這些造成 `length` 的原因屬於 pi／LM Studio 設定，與本 issue 的「不結算」分開處理。
+
+**未驗證／下一步：**
+1. 讀 Bridge team 回合沒有 Stop hook 時的等待路徑，確認實際行為。
+2. 決定修正放在 pi 擴充、Bridge，或兩邊都改。
+3. 修正後用 pi 沙盒卡重現 `length`，確認能立即結算並通知。
+
 ## ISSUE-241：agy-pod 經 egress proxy 出站的實機驗收未完成
 
 2026-12-08。狀態：**待調查**（實機驗收待補；2026-12-02 兩次沙盒卡都在流程中失敗，沒有取得 proxy 行為的結果）。
