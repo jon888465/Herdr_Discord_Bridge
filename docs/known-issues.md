@@ -1,5 +1,34 @@
 # Known Issues
 
+## ISSUE-246：規劃 coding 角色時看不到候選 Agent 的剩餘額度
+
+更新日期：2026-12-08。狀態：**已修正、待驗收**。卡片：`REQ-20261208-agent-quota-script`。
+
+症狀與根因：原本的 `usage` 解析 pane 畫面，`quota status` 顯示操作者回報；coding 規劃提示沒有各候選的被動額度快照。可在舊版開 coding 任務查看規劃提示重現。期望能辨識資料時間、過期與未知，交由 Lead 衡量預計用量。
+
+### 各來源的可讀性（2026-12-08）
+
+下表的「本機觀察」來自本卡診斷階段的本機 macOS 抽查。「讀碼」涵蓋 statusline 顯示程式、既有 bridge 設定及本次 reader。「未知」保留尚無實測證據的部分。
+
+| Agent | 本機觀察 | 讀碼確認與本機限制 | 遠端 |
+| --- | --- | --- | --- |
+| Codex | rollout 的 token_count 含 primary／secondary、使用百分比、視窗分鐘數與 Unix 秒 reset。事件可缺額度，目錄日期也可能早於最近事件。 | 依 CODEX_HOME，從有界候選的有效事件取最新時間，過期視窗另標。與 CLI 畫面的一致性待驗收。 | unknown，未讀 rollout，帳號關係未知。 |
+| Claude | 現有統計及快取檔抽查未找到被動額度數值。 | statusline 程式讀 five_hour／seven_day 的 used_percentage。可選擇保存白名單欄位到 0600 快取；缺少快取為 unknown。真實 stdin、哪些方案會提供資料，以及 resets_at 的單位（reader 按 Unix 秒）待驗證。 | unknown，未讀快取，是否提供額度未知。 |
+| agy | 在 CLI cache 目錄未找到可辨識的額度快取，未檢查 sqlite／pb 內容。 | statusline 讀取 quota buckets 的 remaining_fraction／remaining_amount、reset_in_seconds 和 disabled。選用快取使用 capture time 推算 reset，只有絕對量時百分比為 null。真實快取待驗證。 | unknown，包括已設定 statusline 的機器，尚未讀取快取。 |
+| pi | 設定、模型目錄及最近 20 個 session 的抽查未見 provider 剩餘額度。 | 本機 LM Studio 依 provider 參數或模型前綴判別，標 not-applicable；其他 provider 為 unknown。 | unknown，未驗證 provider 是否有可被動讀取的來源。 |
+
+修正範圍：唯讀 CLI 輸出每台 machine 與 kind 的快照，pi 依 profile 分列。缺少選用快取時，預期只有本機 Codex 顯示數字。遠端候選一律註明 `remote reading not implemented`。快照僅供 coding Lead 規劃參考，bridge 繼續沿用既有派工規則。使用方式及快取寫法見兩份 README，欄位契約與讀取上限見 SPEC.md 的 Agent quota snapshot。
+
+**人工規劃建議（僅文件，尚未校準）**：5 小時剩餘低於 25% 或每週剩餘低於 15% 時，避免大型指派；任一視窗低於 10% 時，盡量避免指派。只參考仍有效的數字，未知不代表不足。
+
+**自動化驗證（2026-12-08，本機 macOS，暫存 HOME／fixtures）**：`npm run typecheck`、`npm run lint` 通過。已驗證 CLI 設定優先順序及壞檔退回、本機與遠端候選、JSON 白名單與提示過濾。兩份 README 的 Python 片段另用暫存目錄確認 0600、重複取代、欄位過濾及寫入失敗時無輸出。暫時停用資料年齡的 stale 判斷，執行 `npm run build` 和 `node --test --test-name-pattern="stale boundaries" dist/test/agent-quota.test.js` 得到 1 項失敗（預期過期，實際有效，exit 1）。還原後重跑該測試及讀取上限測試，2 項通過。
+
+完整檢查（2026-12-08）：`npm test` 含 build 通過，2,586 項中 2,585 通過、0 失敗、1 跳過（Linux 專用鎖測試在 macOS 跳過）。去識別化檢查涵蓋新增行與新檔，唯一格式命中為隱私測試刻意植入的 .invalid 假信箱。
+
+**遠端 verify 與人工收尾（2026-12-08）：**task 內的 verify 派到 codex-pod，完整 `npm test` 有 38 項與本次無關的失敗（改動前的 main 也一樣；pod CPU 上限 1 顆、`run.sh` 測試的 `require is not defined` 等，另開唯讀調查卡 `REQ-20261208-pod-require-error`），task 以「no successful verification」結束。依使用者決定改在本機收尾：本機 `npm test` 2,586 項、2,585 通過、0 失敗、1 略過；暫時停用資料年齡的 stale 判斷時 `agent-quota` 測試 1 項失敗，還原後通過；本機實跑 `scripts/herdr-agent-quota` 讀到本機 Codex 的 5h／weekly 剩餘量，其餘為 unknown 或 not-applicable。
+
+**待驗收與交接**：尚未部署或重啟 bridge，執行中版本未驗收，既有任務與舊訊息不補送。合併涉及 scripts/，由 repo 擁有者處理。部署後先在同一時段執行 CLI 並對照 Codex 畫面，再用一張 coding 卡確認 Lead 提示。Claude／agy 需由使用者套用快取後對照實際 statusline。遠端讀取與 pi provider 證據待另卡調查。
+
 ## ISSUE-245：唯讀卡以本機 agy 當 Lead 時，卡在來源 repo 的資料夾信任提示
 
 2026-12-08。狀態：**待調查**（發生 1 次、已重現；設定層已繞過，程式未修）。

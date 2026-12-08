@@ -1,3 +1,4 @@
+import { collectAgentQuota, formatQuotaSummary } from "./agent-quota.js";
 import {
   machineBusyReason,
   remoteRoleWork,
@@ -2535,6 +2536,15 @@ async function startTeamTask(
   if (!runtime.tasks) throw new Error("Team Task Engine unavailable");
   // ISSUE-107：本任務啟動或重用的 profile Worker 的 pane → profile id，供回合後更新 pool 綁定。
   const profilePanes = new Map<string, string>();
+  let quotaSummary: string | undefined;
+  if (coding) {
+    try {
+      quotaSummary = formatQuotaSummary(collectAgentQuota({
+        profiles: runtime.pool?.profiles ?? runtime.config.agentProfiles,
+        machines: runtime.config.machines,
+      }));
+    } catch { /* Optional planning context must never block task start. */ }
+  }
   const running = runtime.tasks.run(
     {
       taskId,
@@ -2549,7 +2559,7 @@ async function startTeamTask(
       workers,
       replan: true,
       labelWorker: (worker, role) => runtime.herdr.labelWorkerRole(worker.pane_id, role),
-      ...(coding ? { coding: true } : {}),
+      ...(coding ? { coding: true, quotaSummary } : {}),
       ...(coding && cardId
         ? {
             precheckDelivery: async (repository, version) => {

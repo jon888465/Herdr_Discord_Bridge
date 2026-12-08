@@ -11,6 +11,7 @@ import { TeamTaskStore } from "../src/team-task-store.js";
 import { TeamTaskEngine } from "../src/team-task-engine.js";
 import {
   runTeamTask,
+  planningInstruction,
   parseAssignmentPlan,
   type OrchestrationEvent,
   type OrchestrationPort,
@@ -1499,4 +1500,12 @@ test("ISSUE-242 Lead 規劃或彙整以非 stop 結束：task 失敗訊息含停
     );
     assert.match(events.find((e) => e.type === "task_failed")?.detail ?? "", /stop reason: error/);
   }
+});
+
+test("only coding planning receives the optional quota snapshot", () => {
+  const input = { taskId: "quota", prompt: "Plan", lead, workers: [workerA] };
+  const quotaSummary = "Agent quota snapshot:\n- local codex: unknown (no rollout quota)";
+  assert.ok(planningInstruction({ ...input, coding: true, quotaSummary }).endsWith(quotaSummary));
+  assert.doesNotMatch(planningInstruction({ ...input, coding: true }), /Agent quota snapshot/);
+  assert.doesNotMatch(planningInstruction({ ...input, quotaSummary }), /Agent quota snapshot/);
 });

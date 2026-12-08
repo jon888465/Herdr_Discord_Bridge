@@ -499,3 +499,57 @@ remote agy reviewer 只預先信任 bridge 管理的那個 checkout 目錄，見
 machine、agent、已知 model 與各維度來源。完整契約、重試語意與 merge／重啟後仍須完成的
 三張實機驗收卡見 docs/card-role-assignment.md、docs/known-issues.md 的 ISSUE-138；
 單元測試不能取代實機驗收。
+
+## 查詢 Agent 剩餘額度
+
+執行 `npm run build` 後，用 `scripts/herdr-agent-quota` 輸出唯讀 JSON 快照。指令沿用 bridge 設定與 Herdr plugin 備援位置，不送出請求。未啟用選用快取時，預期只有本機 Codex 有數字。請查看資料時間與各視窗的 `stale`。本機 LM Studio pi profile 顯示 `not-applicable`，其餘 pi provider 與遠端候選顯示 `unknown`。coding Lead 會在規劃時收到摘要。
+
+**選用 statusline 快取。** 自行維護 Python statusline 時，可加入下列函式，在解析 stdin 為 `data` 後呼叫 `cache_quota("claude", data)` 或 `cache_quota("agy", data)`，保留原有顯示與 stdout。函式只寫擷取時間與額度欄位，在同目錄建立 0600 暫存檔後原子取代 `~/.claude/quota-cache.json` 或 `~/.gemini/antigravity-cli/quota-cache.json`。Agent 提供額度才更新，寫入失敗不影響顯示。由使用者自行套用，repo 不修改 Agent 設定。
+
+```python
+def cache_quota(kind, data):
+    import datetime, json, math, os, pathlib, re, tempfile
+    tmp = None
+    try:
+        if kind == "claude":
+            folder, key = ".claude", "rate_limits"
+            fields = ("used_percentage", "resets_at")
+        elif kind == "agy":
+            folder, key = ".gemini/antigravity-cli", "quota"
+            fields = ("remaining_fraction", "remaining_amount", "reset_in_seconds")
+        else:
+            return
+        windows = {}
+        for name, raw in data[key].items():
+            if kind == "claude" and name not in ("five_hour", "seven_day"):
+                continue
+            if kind == "agy" and not (re.fullmatch(r"[A-Za-z0-9._-]{1,32}", name)
+                                      and name.endswith(("-5h", "-weekly"))):
+                continue
+            if not isinstance(raw, dict):
+                continue
+            values = {k: raw[k] for k in fields if type(raw.get(k)) in (int, float)
+                      and math.isfinite(raw[k])}
+            if kind == "agy" and type(raw.get("disabled")) is bool:
+                values["disabled"] = raw["disabled"]
+            if values:
+                windows[name] = values
+        if not windows:
+            return
+        directory = pathlib.Path.home() / folder
+        with tempfile.NamedTemporaryFile(mode="w", dir=directory, delete=False) as out:
+            tmp = out.name
+            os.fchmod(out.fileno(), 0o600)
+            json.dump({"capturedAt": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                       key: windows}, out, allow_nan=False)
+        os.replace(tmp, directory / "quota-cache.json")
+        tmp = None
+    except Exception:
+        pass
+    finally:
+        if tmp is not None:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+```
