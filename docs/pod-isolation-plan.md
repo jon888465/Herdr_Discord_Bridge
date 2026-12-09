@@ -1,6 +1,6 @@
 # Pod 隔離執行 agent：規劃
 
-2026-11-13；2026-12-04 補「bridge 移出 macOS，由 agent 操作 bridge」的評估。**規劃文件，尚未實作**（第 1 階段已由操作者在自己的叢集手動套用，規則不在本 repo，見下）。本文只寫一般性架構，不放任何位址、主機名、帳號或實際部署配置（公開 repo，PR 歷史無法刪除）。
+2026-11-13；2026-12-04 補「bridge 移出 macOS，由 agent 操作 bridge」的評估；2026-12-09 補 openab/auth-proxy 調查，並把 pod 公網出站改為未確認。**規劃文件，尚未實作**（第 1 階段已由操作者在自己的叢集手動套用，規則不在本 repo，見下）。本文只寫一般性架構，不放任何位址、主機名、帳號或實際部署配置（公開 repo，PR 歷史無法刪除）。
 
 目標：agent 跑在 Kubernetes pod，bridge 仍是唯一調度者；agent 即使被 prompt injection 或自己出錯，也碰不到內網、叢集控制面與長期憑證。
 
@@ -86,7 +86,33 @@ agent 自己的登入憑證（例如 agy 的 OAuth 憑證）存放在 pod 的持
 - 評估能否改為由外部注入、或使用範圍更小、可撤銷的憑證。
 - 一旦懷疑外洩，流程是撤銷後重新登入，不是清歷史。
 
-目前只確認風險存在，沒有解法；需要使用者決定是否接受或投入改造。
+目前只確認風險存在，沒有解法；需要使用者決定是否接受或投入改造。候選參考見下節「openab/auth-proxy 調查」：它的憑證代換只支援 API key，不能直接解決訂閱制登入憑證的問題。
+
+## openab/auth-proxy 調查（2026-12-09，只讀文件與程式，未實際執行）
+
+來源：GitHub `openabdev/auth-proxy` main 分支的 `README.md`、`deploy/k8s/pod.yaml`、`docs/session-plane.md`、`deploy/k8s/netinit/netinit.sh`、`docs/recipes/` 目錄，以及作者的開發紀錄 `https://notes.pahud.dev/auth-proxy-dev-log/`（記錄的是較舊的 commit，與 main 不一致時以 main 為準）。`docs/design/phase1.md` 只讀到前約三分之二。沒有 clone、build 或部署。
+
+### 它怎麼讓 agent 拿不到真正的 key
+
+- **兩把假的 key：**呼叫者金鑰（`apk_` 加 64 個十六進位字元）放在 base URL 路徑 `http://127.0.0.1:18080/ap/<caller-key>/<route>`，從 Secret 唯讀掛給 agent 容器；替身憑證（`aps_` 加 64 個十六進位字元）由 runtime 在註冊 session 時產生，放進 CLI 原本放 key 的環境變數（範例是 `KIRO_API_KEY`）。proxy 兩者都只存 sha256。
+- **proxy 換上真正的 key：**每次請求都查 session 登記表（不快取），通過後從只掛在 proxy 容器的 Secret 讀出真正的 key，再以 TLS 送往上游。agent 到 proxy 是 loopback 明文，所以不需要解 TLS 就能換 header。
+- **時效：**租約 15 分鐘，runtime 每 30 秒統一續約；絕對上限 12 小時，是寫死的常數，目前不能設定。撤銷是同步的，程序結束或重啟也會撤銷。
+- **pod 內依 UID 分權：**agent、proxy、runtime、egress 各用不同 UID，`shareProcessNamespace: false`。root init 容器 `netinit` 只加 `NET_ADMIN`，在 OUTPUT 鏈依 UID 寫入 iptables／ip6tables 規則：agent UID 只能連 loopback 的 proxy 與 egress 兩個埠，其他（含 DNS）一律拒絕；runtime UID 只能回應已建立的連線。`netcheck` 比對實際規則與快照、`netprobe` 以 agent UID 實際試連，任一失敗 proxy 就回 503。
+- **session 控制 socket：**權限 0660、群組為 runtime，agent 容器不掛載；runtime 先取一次性、30 秒有效的 nonce，再以只掛給 runtime 的 Ed25519 金鑰簽名證明身分。開發紀錄描述的舊版是 0666、沒有簽名，main 已改。
+- **非模型流量（ap-egress）：**只接受 CONNECT，自己解析 DNS 並連到驗證過的位址；拒絕 IP 字面值，以及解析到私有網段、loopback、link-local 的名稱；不解 TLS、不加憑證。附帶的白名單只有 GitHub 與 npm registry。
+
+### 限制
+
+- **只支援 API key。**憑證來源是 Kubernetes Secret 裡的 key，沒有 OAuth refresh 的實作；`docs/recipes/` 只有 kiro-cli，沒有 Claude Code 或 Codex 的設定。「broker 持有 refresh token、agent 只拿替身 access token」只是設計目標。設計文件中列出訂閱登入不在範圍的原文段落沒有讀到。
+- 只以 kiro-cli、假的上游與假的憑證測過；沒有接過真正的上游，也沒在叢集上跑完 12 小時過期。
+- 沒有 release，image 仍是佔位值，CI 只能手動觸發。namespace 需要 PSA `privileged`（init 容器要 `NET_ADMIN`）。
+- 作者自列：runtime 被攻破時可讀簽名金鑰並自行簽 hello；同 UID 的程序可互相花用替身憑證；簽名比對不是 constant-time；WebSocket 回 501；過期紀錄從不清理。
+
+### 對本專案的意義
+
+- **憑證代換目前用不上：**本專案的 pod 用 agy、codex 的訂閱制 OAuth 登入。改用它等於改成按用量計費的 API key，且 Codex、Claude Code 的設定沒有人驗證過。「agent 登入憑證」的風險仍沒有解法。
+- **網路隔離可以借用：**agent 用獨立 UID、iptables owner 規則只准連 loopback 的 proxy、DNS 交給 egress、egress 拒絕 IP 字面值與私有網段、自我檢查失敗就停止服務。這套不依賴 OAuth，也直接回答第 2 階段的最大風險「agent CLI 不尊重 `HTTPS_PROXY`」：直連在 iptables 層就被拒絕，不會繞過 proxy。
+- **架構差異：**它是一個 pod 一個 agent 容器；本專案是長駐 pod，經 ssh 與 herdr 跑多個 agent，另有 sshd。UID 與容器怎麼切、herdr 與 ssh 的流量怎麼放行，要另外設計，沒有實測。
 
 ## 與 DeerFlow 的比較
 
@@ -128,7 +154,7 @@ agent 自己的登入憑證（例如 agy 的 OAuth 憑證）存放在 pod 的持
 
 | 項目 | 現況 |
 |---|---|
-| 網路 | 第 1 階段：擋私有網段、叢集 API、link-local；**公網出站全開**，沒有網域白名單（第 2 階段未做） |
+| 網路 | 第 1 階段：擋私有網段、叢集 API、link-local。公網出站**未確認**：操作者的沙盒卡描述 agy-pod 只能經 egress proxy 的網域白名單出站，但實機驗收沒有結果（ISSUE-241）；codex-pod 是否經 proxy，repo 沒有紀錄。兩者都沒實測前，以「可能全開」評估風險 |
 | 叢集憑證 | 不掛 service account token |
 | GitHub 憑證 | pod 上沒有；程式碼經 bundle 送入，PR 階段 reviewer 用匿名 https |
 | agent 登入憑證 | 長期 OAuth 憑證放在持久儲存，agent 讀得到，沒有解法（見「agent 登入憑證」） |
@@ -145,13 +171,13 @@ agent 自己的登入憑證（例如 agy 的 OAuth 憑證）存放在 pod 的持
 | review／verify／diagnose（唯讀） | 可接受 | 就是現有隔離的設計對象；最壞情況是外洩程式碼（公開 repo）與 agent 登入憑證 |
 | 遠端 Lead（ISSUE-225 第 1、2 階段） | 尚可 | Lead 在 pod 上唯讀，只回指派計畫 JSON，由 bridge 解析執行；被誘導最多排出壞計畫，後面仍有不同種類的 verify／review、PR、CI |
 | implement／fixer（寫入；第 3、4 階段未完成） | 需先補強 | 寫入結果以 patch 帶回 bridge 主機的 worktree，之後在 bridge 主機上跑 `npm test` 與本機 verify：產生程式的 pod 有隔離，**執行程式的 bridge 主機沒有** |
-| 有控制權的 Lead（監控、改卡、派工、開發） | 目前不可行 | 需要下 bridge 指令與改卡片，等於開一條 pod 往 bridge 的控制通道，打破 hub-and-spoke；加上公網全開與可寫的長駐家目錄，一次 prompt injection 就能持續操控整套流程 |
+| 有控制權的 Lead（監控、改卡、派工、開發） | 目前不可行 | 需要下 bridge 指令與改卡片，等於開一條 pod 往 bridge 的控制通道，打破 hub-and-spoke；加上公網出站可能全開（未確認，見上表）與可寫的長駐家目錄，一次 prompt injection 就能持續操控整套流程 |
 
 ### 隔離 pod 擋不住的路徑
 
 1. **L2 自動 merge：**非敏感路徑（例如一般 `src/`）的 PR 在 L2 會自動 merge。implement 寫入惡意程式並騙過 review、verify、CI，就會進主線，之後以 bridge 的身分執行。與 agent 跑在哪裡無關。
 2. **長駐 pod 被汙染：**前一個任務改了 agent 設定、skill 目錄或 shell 設定，會影響下一個任務（含 reviewer）。agent 帳號對自己的家目錄（含 agent 設定）可寫，又放在持久儲存，「skill 唯讀」目前擋不住；非 root 只擋得住改系統檔，擋不住改自己的設定。
-3. **公網出站：**agent 登入憑證與任務內容可以直接送往任意外部網站。
+3. **公網出站：**若沒有網域白名單，agent 登入憑證與任務內容可以直接送往任意外部網站；即使有白名單，仍可經白名單內的網域（例如 GitHub）送出，而且 proxy 不解 TLS、看不到內容。
 4. **pod 產生的程式在 bridge 主機上執行：**見上表 implement／fixer。
 
 ### bridge 主機由 agent 操作時的前置條件
@@ -187,7 +213,8 @@ agent 與 bridge 若以同一個身分跑在同一台機器，agent 讀得到 `p
 
 ## 未驗證項目
 
-- 各 agent CLI（agy 等）是否支援經 proxy 出站。
+- 各 agent CLI（agy 等）是否支援經 proxy 出站（若改用 auth-proxy 式的 UID 加 iptables 規則，不支援的 CLI 會直接連不上，而不是繞過 proxy）。
+- agy-pod、codex-pod 目前實際的出站設定（ISSUE-241）。
 - proxy 白名單的完整網域清單（需觀察 log 才知道）。
 - NetworkPolicy 對 proxy 的行為在目前叢集 CNI 的實測。
 - token manager 與 bridge 的認證方式與租約回收。
