@@ -1,5 +1,40 @@
 # Known Issues
 
+## ISSUE-251：沒有 Discord bot token，bridge 無法啟動（需要「無 Discord 模式」）
+
+2026-12-09。狀態：**已修正、待驗收**（含 review 退回 r1–r3 的修正；原始碼、build、自動化測試完成；尚未在實際 bridge 以 `scripts/run.sh` 驗收，也未部署或重啟任何 bridge）。
+
+**使用者可見症狀：**Herdr 與 Core runtime 在沒有 Discord bot token 時都以「Discord is disabled or its bot token is missing」結束，只有 `--dry-run` 能執行；單一實例鎖也以 bot token 產生 key。想只用 console／card／autopick／PR 輪詢的人必須先建 Discord bot。
+
+**預期行為：**設定明確寫布林 `discord.enabled: false` 時，bridge 以「無 Discord 模式」啟動；`enabled` 為 true 或未寫但沒有 token 時仍以明確錯誤結束（避免設定寫錯而默默降級）。
+
+**已確認根因（讀碼與 2026-12-09 測試）：**`src/main.ts` 兩個 runtime 都在啟動前要求 `discord.enabled` 與 token；`src/config.ts` 在 token 為空時把 `enabled` 改寫成 false，無法區分「明確關閉」與「漏設 token」；`acquireInstanceLock` 只吃 token。
+
+**修正範圍（2026-12-09，原始碼）：**
+- `src/config.ts`：新增 `discord.disabledByConfig`，只有布林 `enabled === false` 才成立（字串 `"false"`、未寫、true 都不算）；成立時不使用任何 token（包含環境變數）。
+- `src/instance-lock.ts`：無 Discord 時以 config／state 目錄當 key（不含 token），Herdr 與 Core 共用同一把鎖；原 bot 鎖 key 不變；錯誤訊息與鎖名不含 key 或 token。
+- `src/discord-disabled.ts`（新）：停用版 Discord 替身（不建立 discord.js Client、不登入）；送訊息類方法一律以固定訊息「bridge 未啟用 Discord」拒絕。
+- `src/main.ts`：兩個 runtime 啟動時各印一行無 Discord 提示；Herdr 照常啟動 console／card、autopick、card loop、PR／CI／merge 輪詢、流程紀錄、遠端 machine、`notify: agent:` 通知，略過白名單與 messageContent 檢查與 Stream 還原；Core 只做原有 Core 初始化（不新增 console／card 等功能），持有鎖並保持程序，SIGINT／SIGTERM 正常釋放鎖後結束。
+- `src/card-notify.ts`：`discord:` 通知在無 Discord 時略過，只記固定短句「Discord 未啟用，通知略過」，不呼叫 Discord、不寫 try／error 紀錄、不重試。其他 Discord 路徑（PR／CI 報告、卡片被刪除通知、格式錯誤卡片診斷、agent transition／核准恢復貼文）無 Discord 時改記 console 或略過。
+- `herdr-discord-send`：兩個 runtime 都啟動 send socket，回「bridge 未啟用 Discord」，CLI 非零（1）結束。
+- Discord 專屬核准（按鈕與 thread 回覆）明確不可用：`onApproval` 入口守衛丟「Discord 核准不可用；未放行」，不放行；無 Discord 時沒有送出核准提示，Claude PermissionRequest hook 在入口立即結束、不輸出決定（r1–r3 後修正，見下）。
+- `scripts/run.sh`：Core 前置檢查在 `discord.enabled` 為布林 false 時放行（不再因環境 token 拒絕；Core 啟動本來就清除 token 環境變數）。
+- 範例 `config.example.jsonc`、`README.md`、`README.zh-TW.md`、`SPEC.md` 已同步。
+
+**驗證（2026-12-09，本機 macOS，未部署）：**
+- 新增 `test/no-discord.test.ts`（7 項）：config 區分明確關閉與漏設 token、環境 token 不被使用；無 Discord 鎖擋第二個、錯誤不含 key、釋放後可再取、與 bot 鎖互不影響；停用版 Discord 與核准守衛；card-notify 略過；以子行程跑 `dist/src/index.js`（預載 stub 讓 `Client.login` 留下記號並失敗）：Herdr（假 Herdr socket）與 Core（假 Core server）都實際進入啟動路徑、記號檔不存在、提示只印一次、輸出不含 token、`herdr-discord-send` 非零並回明確錯誤、兩 runtime 對同一份設定互斥、Core SIGTERM 後鎖可再取；漏設 token（未寫、true、字串 false）兩個 runtime 仍以明確錯誤結束且不登入。
+- 暫時還原（隔離副本，非本工作樹）：還原 config 旗標、card-notify 降級分支與 send 守衛後，4 項測試失敗（config、card-notify、兩個 runtime 子行程）；完整修正下 7 項全部通過。
+- 2026-12-09 本機 macOS 完整檢查：`npm run typecheck` 通過；`npm run lint` 通過（314 個 TypeScript 檔）；`npm test`（含 build）2631 項、2630 通過、0 失敗、1 略過（含既有 Discord 路徑測試；此為 r1–r3 修正前的結果）；**r1–r3 修正後（2026-12-09）：**`npm run typecheck` 通過、`npm test`（含 build）2636 項、2635 通過、0 失敗、1 略過。build 為本機 `tsc`；未部署、未重啟。
+
+**review 退回 r1–r3（2026-12-09，本機 macOS）：重現、修正與斷言**
+- **r1（重現）：**停用版 Discord 對 `reply`／`editProgress`／`postOutput`／`postFiles` 一律丟「bridge 未啟用 Discord」，console 的 `help`、`card list`、`ask` 與 autopick（同樣用 `createConsoleContext`，`channelId` 為 `local-console`）在無 Discord 時全部失敗。修正前斷言：`handleCommand("help")` 對 console／autopick context 都 rejects。**修正：**`src/discord-disabled.ts` 對本機 `local-console` message 沿用 `DiscordAdapter` 相同的 `message.reply`／`edit`／`channel.send` 語意（不碰 Client）；非本機 message 仍回報停用。修正後斷言：兩種 context 的 `help` 輸出含 `card`、`card list` 輸出「沒有卡片」；本機 `editProgress`／`postOutput`／`postFiles` 輸出到 console；遠端目的地四個方法仍以固定訊息拒絕。
+- **r2（重現）：**殘留 `routing.json` thread route 加上 idle／done，`relayDirectMarkers` 仍 `readAgent`，有標記時進 `postDirect` 失敗並記「Direct relay failed」。**修正：**`relayDirectMarkers` 在讀畫面前於無 Discord 時直接 return（保留其他 transition 處理）；`deliverToAgentThread` 直接回 `ok:false`＋停用訊息。修正後斷言：`readAgent` 0 次、無 `console.error`。
+- **PermissionRequest hook 入口：**上一輪只證實等待者會逾時。`startHookServer` 新增 `approvalAvailable` 選項，無 Discord 時 PermissionRequest 請求立即結束連線、不輸出決定（Claude 回到 TUI 提示，不誤授權）、不登記等待者；沒有新增核准管道。入口層測試：無 Discord 在 2 秒內回空輸出且 broker 無等待者；有 Discord 仍保持等待並可被 `decide` 放行。
+- **修正前斷言說明：**r1／r2 的「修正前」失敗行為來自 review 的讀碼與停用版 Proxy 實作；本輪未另以暫時還原實際執行新測試確認失敗（未驗證，列為下一步）。
+- **r3：**`test/no-discord.test.ts` 新增 5 項（console／autopick 經 `handleCommand`、本機輸出方法與遠端拒絕、殘留路由 relay、hook 入口、`scripts/run.sh --core` 以 stub `herdr-core` 驗證明確關閉放行與漏設 token＋環境 token 拒絕，輸出不含 token）。
+
+**未驗證項目與下一步：**尚未實機驗收。驗收：在不含 token 的設定下以 `scripts/run.sh` 啟動 bridge，從 console 建一張測試卡跑到 PR，確認 `notify: agent:` 通知送達；另在 Core 實機確認無 Discord 啟動與關閉。Core 無 Discord 時沒有任何輸入管道（Core 本來就沒有 console／card），只是可啟動並持有鎖。已存在的殘留 `notify: discord:` 卡片與 thread 路由只會被略過，不會補送。無 Discord 時舊 `notify: discord:` 通知事件被記為已處理，之後重新啟用 Discord 也不會補發。
+
 ## ISSUE-250：從容器外進入 codex-pod 的 session（ssh／exec）無法對任何行程送信號，連自己的子行程也殺不掉
 
 2026-12-09。狀態：**待調查**（現象已實測確認；疊加標籤的成因未確認；沒有修正）。

@@ -28,6 +28,8 @@ herdr plugin config-dir herdr-discord-bridge
 cp config.example.jsonc <confiig-dr>/config.json
 ```
 
+**不用 Discord 執行（ISSUE-251）：**在 `config.json` 寫 `"discord": { "enabled": false }`（必須是布林 false）即可不設 bot token 啟動。bridge 不會登入 Discord、不使用環境變數中的 token，啟動時印一次提示。Herdr runtime 的 console／`card` 指令、autopick 與 card loop、PR／CI／merge 輪詢、卡片流程紀錄、遠端 machine、`notify: agent:` 通知照常；`notify: discord:` 通知略過（只記固定短句、不重試），`herdr-discord-send` 以非零結束並回「bridge 未啟用 Discord」，Discord 專屬核准不可用（不會放行）。Core runtime 只做原有的 Core 初始化、持有單一實例鎖（以 config／state 目錄為 key，與 Herdr runtime 共用）並在 SIGINT／SIGTERM 正常關閉。`enabled` 為 true 或未寫而缺 token 時仍會明確報錯。狀態：僅原始碼、build 與自動化測試；實機驗收待做。
+
 在 `config.json` 填入 Discord bot token，以及明確的 guild/channel/user allowlist（任一份留空代表該維度全部拒絕，ISSUE-159）。也可以使用 `HERDR_DISCORD_BOT_TOKEN` 或 `DISCORD_BOT_TOKEN` 環境變數。不要把真實設定檔或 token commit 進 Git。等待上限有兩個獨立設定（ISSUE-124）：`approvalTimeoutMs`（預設 900000 毫秒）只管批准提示的有效期；`teamTurnTimeoutMs`（預設 3600000 毫秒（1 小時））是 Team 任務每個回合的等待上限，大卡跑不完請調它。必須在 Discord Developer Portal 開啟 Message Content Intent。若要讓沒有其他 bot 在線的已綁定 thread 免 mention，另需開啟 Server Members Intent 與 Presence Intent，並設定 `discord.soloThreadNoMention: true`。
 
 啟動 bridge：

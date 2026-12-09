@@ -7,10 +7,18 @@ import { join } from "node:path";
 // An OS-owned local IPC endpoint is used only as a lock, never as a command API.
 export async function acquireInstanceLock(
   token: string,
+  options: { noDiscordKey?: string } = {},
 ): Promise<() => Promise<void>> {
+  // 無 Discord 模式：以 config／state 目錄當 key（不含 token），兩種 runtime 共用同一把鎖。
   const botId = Buffer.from(token.split(".")[0], "base64url").toString("utf8");
   const key = createHash("sha256")
-    .update(/^\d{15,25}$/.test(botId) ? botId : token)
+    .update(
+      options.noDiscordKey !== undefined
+        ? `no-discord:${options.noDiscordKey}`
+        : /^\d{15,25}$/.test(botId)
+          ? botId
+          : token,
+    )
     .digest("hex")
     .slice(0, 40);
   const name = `herdr-discord-bridge-${key}`;
@@ -68,7 +76,9 @@ export async function acquireInstanceLock(
     const error = cause as NodeJS.ErrnoException;
     throw new Error(
       error.code === "EADDRINUSE"
-        ? "Another bridge instance for this Discord bot is already running (or a local IPC lock remains). Stop the existing instance before starting another."
+        ? options.noDiscordKey !== undefined
+          ? "Another bridge instance for this config is already running (or a local IPC lock remains). Stop the existing instance before starting another."
+          : "Another bridge instance for this Discord bot is already running (or a local IPC lock remains). Stop the existing instance before starting another."
         : `Cannot acquire bridge instance lock (${error.code || "unknown error"}).`,
     );
   }

@@ -17,6 +17,8 @@ import {
 
 export interface DiscordConfig {
   enabled: boolean;
+  /** 設定檔明確寫 discord.enabled=false（布林）；與「token 漏設」不同，只有它能進無 Discord 模式。 */
+  disabledByConfig?: boolean;
   botToken: string;
   allowedGuildIds: string[];
   allowedChannelIds: string[];
@@ -83,6 +85,7 @@ const DEFAULTS: Config = {
   allowedWorkspaceIds: [],
   discord: {
     enabled: true,
+    disabledByConfig: false,
     botToken: "",
     allowedGuildIds: [],
     allowedChannelIds: [],
@@ -329,6 +332,7 @@ export function loadConfig(): Config {
     discord: {
       ...DEFAULTS.discord,
       ...discordSource,
+      disabledByConfig: discordSource.enabled === false,
       allowedGuildIds: stringArray(
         discordSource.allowedGuildIds,
         DEFAULTS.discord.allowedGuildIds,
@@ -375,7 +379,13 @@ export function loadConfig(): Config {
   if (soloNoMention !== undefined)
     cfg.discord.soloThreadNoMention = soloNoMention;
 
-  cfg.discord.enabled = cfg.discord.enabled && cfg.discord.botToken.length > 0;
+  if (cfg.discord.disabledByConfig) {
+    // 明確關閉：即使環境變數提供 token 也不使用，避免意外登入。
+    cfg.discord.enabled = false;
+    cfg.discord.botToken = "";
+  } else
+    cfg.discord.enabled =
+      cfg.discord.enabled && cfg.discord.botToken.length > 0;
   return cfg;
 }
 

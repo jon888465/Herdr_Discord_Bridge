@@ -66,6 +66,13 @@ import {
 } from "./hook-events.js";
 import { acquireInstanceLock } from "./instance-lock.js";
 import { startSendServer } from "./send-ipc.js";
+import {
+  DISCORD_DISABLED_MESSAGE,
+  DISCORD_DISABLED_NOTICE,
+  assertDiscordApprovalAvailable,
+  createDisabledDiscord,
+  isDiscordDisabled,
+} from "./discord-disabled.js";
 import { PROGRESS_UPDATE_MS, formatElapsed } from "./progress-time.js";
 import {
   ATTACHMENT_RETENTION_MS,
@@ -281,6 +288,31 @@ async function runBridge(): Promise<void> {
       );
       return;
     }
+    if (config.discord.disabledByConfig === true) {
+      // 無 Discord 模式：不登入、不建立 Discord Client；只做 Core 初始化、持有鎖與正常關閉。
+      const release = await acquireInstanceLock("", {
+        noDiscordKey: noDiscordLockKey(),
+      });
+      try {
+        console.log(DISCORD_DISABLED_NOTICE);
+        await startCoreBridge(config, core, { discord: createDisabledDiscord() });
+        const stopSend = await startSendServer(async () => ({
+          ok: false,
+          message: DISCORD_DISABLED_MESSAGE,
+        })).catch((error) => {
+          console.error(`Send socket unavailable: ${safeError(error)}`);
+          return () => undefined;
+        });
+        holdProcessUntilSignal(async () => {
+          stopSend();
+          await release();
+        });
+      } catch (error) {
+        await release();
+        throw error;
+      }
+      return;
+    }
     if (!config.discord.enabled || !config.discord.botToken)
       throw new Error(
         "Discord is disabled or its bot token is missing in plugin config/env",
@@ -296,17 +328,39 @@ async function runBridge(): Promise<void> {
   }
   const dryRun = process.argv.includes("--dry-run");
   if (dryRun) return startBridge(config, true);
-  if (!config.discord.enabled || !config.discord.botToken)
+  const noDiscord = config.discord.disabledByConfig === true;
+  if (!noDiscord && (!config.discord.enabled || !config.discord.botToken))
     throw new Error(
       "Discord is disabled or its bot token is missing in plugin config/env",
     );
-  const release = await acquireInstanceLock(config.discord.botToken);
+  const release = noDiscord
+    ? await acquireInstanceLock("", { noDiscordKey: noDiscordLockKey() })
+    : await acquireInstanceLock(config.discord.botToken);
   try {
     await startBridge(config, false);
   } catch (error) {
     await release();
     throw error;
   }
+}
+
+/** 無 Discord 模式的單一實例鎖 key：config／state 目錄，不含任何 token。 */
+function noDiscordLockKey(): string {
+  return `${configDirectory()}|${stateDirectory()}`;
+}
+
+/** Core 無 Discord 模式沒有 Gateway 連線撐住程序：保持程序存活，收到 SIGINT／SIGTERM 才釋放並結束。 */
+function holdProcessUntilSignal(release: () => Promise<void>): void {
+  const timer = setInterval(() => undefined, 60_000);
+  let stopping = false;
+  const stop = () => {
+    if (stopping) return;
+    stopping = true;
+    clearInterval(timer);
+    void release().finally(() => process.exit(0));
+  };
+  process.once("SIGINT", stop);
+  process.once("SIGTERM", stop);
 }
 
 async function startBridge(
@@ -378,11 +432,10 @@ async function startBridge(
     statePath(config),
     config.maxTrackedApprovals,
   );
-  const discord = new DiscordAdapter(
-    config.discord,
-    routing,
-    config.approvalTimeoutMs,
-  );
+  const noDiscord = config.discord.disabledByConfig === true;
+  const discord = noDiscord
+    ? createDisabledDiscord()
+    : new DiscordAdapter(config.discord, routing, config.approvalTimeoutMs);
   const approvalFollowups = new Map<string, ApprovalFollowup>();
   const streamResume = new StreamResumeStore(
     join(stateDirectory(), "active-streams.json"),
@@ -426,16 +479,17 @@ async function startBridge(
     );
     return;
   }
-  if (!config.discord.enabled)
+  if (!noDiscord && !config.discord.enabled)
     throw new Error(
       "Discord is disabled or its bot token is missing in plugin config/env",
     );
-  const emptyAllowlists = emptyDiscordAllowlists(config.discord);
+  if (noDiscord) console.log(DISCORD_DISABLED_NOTICE);
+  const emptyAllowlists = noDiscord ? [] : emptyDiscordAllowlists(config.discord);
   if (emptyAllowlists.length)
     console.error(
       `Discord 白名單是空的：${emptyAllowlists.join("、")}。留空代表該維度全部拒絕（ISSUE-159），請在 config 或環境變數明確列出 ID。`,
     );
-  if (!config.discord.messageContent) {
+  if (!noDiscord && !config.discord.messageContent) {
     throw new Error(
       "Discord messageContent must be enabled because /herdr commands and thread replies use Gateway message content",
     );
@@ -512,6 +566,7 @@ async function startBridge(
     }
   });
   discord.onApproval(async (approval, text, userId) => {
+    assertDiscordApprovalAvailable(discord);
     if (inAllowlist(config.discord.allowedUserIds, userId)) {
       const target = (await herdr.listAgentsWithWorkspaceNames()).find(
         (a) => a.terminal_id === approval.terminalId,
@@ -573,6 +628,7 @@ async function startBridge(
   });
   try {
     await discord.start();
+    if (!noDiscord)
     void resumeStreams({
       config,
       herdr,
@@ -715,7 +771,9 @@ async function startBridge(
     herdr,
     config.allowedWorkspaceIds,
   );
-  const stopHooks = await startHookServer().catch((error) => {
+  const stopHooks = await startHookServer(undefined, undefined, undefined, {
+    approvalAvailable: !isDiscordDisabled(discord),
+  }).catch((error) => {
     console.error(`Hook socket unavailable: ${safeError(error)}`);
     return () => undefined;
   });
@@ -742,7 +800,9 @@ async function startBridge(
     void discord.stop();
   }, routing);
   console.log(
-    "herdr-discord-bridge: Discord Gateway connected, Herdr watcher started, pane console ready (type help)",
+    noDiscord
+      ? "herdr-discord-bridge: Herdr watcher started, pane console ready (type help); no Discord"
+      : "herdr-discord-bridge: Discord Gateway connected, Herdr watcher started, pane console ready (type help)",
   );
   if (config.autoOpenCardBoard)
     void ensureCardBoardPane(runHerdrCli, process.env, {
@@ -3369,7 +3429,7 @@ function startPullRequestSync(
             console.log(report.text);
             continue;
           }
-          if (report.origin)
+          if (report.origin && !isDiscordDisabled(discord))
             await discord.postToOrigin(report.origin, report.text);
           else console.log(report.text);
         } catch (error) {
@@ -3787,7 +3847,9 @@ function startAutopick(runtime: Runtime): () => void {
               const target = parseNotifyTarget(destination);
               if (!target)
                 throw new Error("invalid trusted notification route");
-              if (target.kind === "discord")
+              if (target.kind === "discord" && isDiscordDisabled(runtime.discord))
+                console.log("卡片拒絕診斷：Discord 未啟用，通知略過");
+              else if (target.kind === "discord")
                 await runtime.discord.postToOrigin(
                   { channelId: target.thread, threadId: target.thread },
                   message,
@@ -3840,7 +3902,11 @@ function startCardSync(
       try {
         const origin = tasks.store.get(missing.taskId).origin;
         const text = missingCardMessage(missing);
-        if (!origin || origin.guildId === "local-console")
+        if (
+          !origin ||
+          origin.guildId === "local-console" ||
+          isDiscordDisabled(discord)
+        )
           console.log(`Card deleted while its task runs:\n${text}`);
         else await discord.postToOrigin(origin, text);
         assignments.markNotified(
@@ -4939,10 +5005,12 @@ const relayedMarkers = new Map<string, Set<string>>();
  * 使用者直接在 Herdr 對 Agent 說「傳給 Discord」時，Agent 輸出的標記由 bridge 代送到
  * 已對應的 Discord thread（ISSUE-037）。沒有對應 Discord 目的地則不送。
  */
-async function relayDirectMarkers(
+export async function relayDirectMarkers(
   agent: AgentRecord,
   runtime: Pick<Runtime, "herdr" | "routing" | "discord">,
 ): Promise<void> {
+  // 無 Discord：殘留的 thread 路由不再使用，不讀畫面、不送、不記錄失敗。
+  if (isDiscordDisabled(runtime.discord)) return;
   const targets = mappingsForAgent(agent, runtime.routing.allMappings());
   if (!targets.length && !agentOrigin(agent.terminal_id)) return;
   const screen = await runtime.herdr.readAgent(agent.pane_id, "visible", 500);
@@ -4968,6 +5036,8 @@ export async function deliverToAgentThread(
   filePaths: string[],
   runtime: Pick<Runtime, "routing" | "discord">,
 ): Promise<{ ok: boolean; message: string }> {
+  if (isDiscordDisabled(runtime.discord))
+    return { ok: false, message: DISCORD_DISABLED_MESSAGE };
   const targets = mappingsForAgent(agent, runtime.routing.allMappings());
   // 沒有 thread 對應：改送回最近把 prompt 派給此 Agent 的 Discord 對話（通常是私訊）。
   const origin = targets.length ? undefined : agentOrigin(agent.terminal_id);
@@ -5002,6 +5072,8 @@ async function handleSendRequest(
   request: import("./send-ipc.js").SendRequest,
   runtime: Pick<Runtime, "config" | "herdr" | "routing" | "discord">,
 ): Promise<{ ok: boolean; message: string }> {
+  if (isDiscordDisabled(runtime.discord))
+    return { ok: false, message: DISCORD_DISABLED_MESSAGE };
   const text = (request.text || "").trim();
   const files = request.files || [];
   if (text.length > 8000 || files.length > 10)
@@ -5027,6 +5099,7 @@ async function handleTransition(
   const closed = runtime.routing.deactivateForTerminal(
     transition.agent.terminal_id,
   );
+  if (isDiscordDisabled(runtime.discord)) return;
   for (const approval of closed) {
     if (transition.to !== "blocked")
       await runtime.discord.postRecovery(approval, transition.to);
@@ -5065,7 +5138,8 @@ async function handleRemoved(
     removed.terminalId,
   )) {
     permissionBroker.cancel(approval.paneId);
-    await runtime.discord.postRecovery(approval, "exited");
+    if (!isDiscordDisabled(runtime.discord))
+      await runtime.discord.postRecovery(approval, "exited");
   }
 }
 
@@ -5369,6 +5443,7 @@ function startCardNotifications(
     }),
     now: nowSeconds,
     startedAt: nowSeconds(),
+    discordEnabled: !isDiscordDisabled(discord),
     prUrl: (id) => lazyCardPullRequests().forCard(id).at(-1)?.url,
     discord: (thread, text) =>
       discord.postToOrigin({ channelId: thread, threadId: thread }, text, {

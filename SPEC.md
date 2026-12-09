@@ -448,6 +448,23 @@ Linux 使用 abstract Unix socket，Windows 使用 named pipe，程序退出由 
 舊程序已退出後清除殘留 socket。不能防止舊版未實作鎖的 bridge 或另一台主機
 重複登入；首次升級仍須處理舊程序。dry-run 不登入 Discord，因此不取得 bot 鎖。
 
+### 無 Discord 模式（ISSUE-251，2026-12-09）
+
+**啟動條件：**只有 config 檔明確寫布林 `discord.enabled: false` 才進入無 Discord 模式（字串 `"false"`、未寫、true 都不算）。此時不建立 Discord Client、不登入，即使環境變數提供 token 也不使用，輸出與鎖檔不含 token。`enabled` 為 true 或未寫而沒有 token 時，Herdr 與 Core 都維持原錯誤「Discord is disabled or its bot token is missing」並以非零結束，不默默降級。有 Discord 時的行為不變；`--dry-run` 行為不變。兩種 runtime 啟動時各印一次無 Discord 提示。
+
+**單一實例：**不依賴 token，以 config 與 state 目錄為 key（`no-discord` 命名空間，與 bot 鎖互不相同）；Herdr 與 Core 對同一份設定共用同一把鎖，第二個實例立即失敗（訊息為中性字樣，不含 key），結束後可再取得。
+
+**照常運作（Herdr）：**console／card 指令（含 autopick 的本機 context，輸出、進度與檔案沿用本機 console 語意；真正需要 Discord 的目的地仍回報停用）、autopick 與 card loop、PR／CI／merge 輪詢、卡片流程紀錄、遠端 machine、`notify: agent:` 通知。略過 Discord 白名單與 messageContent 檢查及 Discord 串流還原。
+**Core：**只完成原有 Core 初始化（health、targets 與設定檢查）、持有鎖、保持程序，SIGINT／SIGTERM 正常釋放後結束；Core 本來就沒有 console／card／autopick／PR 輪詢，本模式不新增任何 Herdr 專屬功能。
+
+**降級行為：**
+- `notify: discord:<thread>`：不送出、不呼叫 Discord、不重試，卡片流程只記固定短句「Discord 未啟用，通知略過」（不含內容）；事件視為已處理，之後啟用 Discord 也不補發。PR／CI 報告、卡片被刪除通知與格式錯誤卡片診斷改寫 console 或略過；殘留的 thread 路由不再被使用。
+- `herdr-discord-send`：兩個 runtime 都回「bridge 未啟用 Discord」，CLI 以非零（1）結束。
+- Discord 專屬核准（按鈕、thread 回覆）明確不可用：回報「Discord 核准不可用；未放行」，不放行；無 Discord 時也不送出核准提示，Claude PermissionRequest hook 請求在入口立即結束、不輸出決定（回到 TUI 提示，不放行），不登記等待者。
+- `scripts/run.sh --core` 在 `discord.enabled` 為布林 false 時放行前置檢查。
+
+**驗收狀態：**見 `docs/known-issues.md` ISSUE-251。自動化測試覆蓋兩個 runtime 的啟動路徑（login 以預載 stub 偵測、未被呼叫）、漏設 token、鎖競爭、通知、CLI 與核准；實機驗收（`scripts/run.sh` 不含 token 設定、console 建卡跑到 PR、`notify: agent:` 送達）尚未完成。
+
 ## 8. 驗證與完成定義
 
 Repository 必須通過：
