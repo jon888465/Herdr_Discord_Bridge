@@ -1587,7 +1587,7 @@
 
 ## ISSUE-175：遠端 codex 當作者時，「獨立審查」因作者 session 身分不明而失敗，整個 task 被標 failed
 
-更新日期：2026-12-09。狀態：**已修正、待驗收**（遠端 codex 當卡片 PR 階段 reviewer 的部分：原始碼已修、本機測試通過，**尚未部署重啟、尚未用沙盒卡實機驗收**，見下方「PR reviewer 接線修正（2026-12-09）」）。先前 2026-12-08：重新開啟（部分），遠端 codex 當**卡片 PR 階段的 reviewer** 實測失敗（見下方「遠端 codex 當 PR reviewer 實測」）。遠端 codex 當 implement 作者的部分維持已驗收（2026-11-19，devbox 的 codex，獨立審查閘門通過一次）。先前：已驗收（未驗收項目含遠端 codex 當 reviewer）；更早：已修正、待驗收。根因已由讀碼與 devbox 唯讀檢查確認，沒有另外做實機重現。
+更新日期：2026-12-09。狀態：**已驗收**（遠端 codex 當卡片 PR 階段 reviewer 與 fixer：PR #464 於 2026-12-09 07:22 UTC 部署後，沙盒卡在 codex-pod 實機各通過 1 次，見下方「PR reviewer／fixer 實機驗收」；其他 machine 與失敗路徑未驗）。先前 2026-12-08：重新開啟（部分），遠端 codex 當**卡片 PR 階段的 reviewer** 實測失敗（見下方「遠端 codex 當 PR reviewer 實測」）。遠端 codex 當 implement 作者的部分維持已驗收（2026-11-19，devbox 的 codex，獨立審查閘門通過一次）。先前：已驗收（未驗收項目含遠端 codex 當 reviewer）；更早：已修正、待驗收。根因已由讀碼與 devbox 唯讀檢查確認，沒有另外做實機重現。
 
 **使用者可見症狀（2026-11-19，第九次實機驗收，devbox 的 codex 當 implement 作者）：**implement 成功、正式驗收也通過，但 `review-independent-session` 失敗：「unknown author identity cannot establish an independent review」，task 整體 `failed`：「one or more Assignments failed; synthesis is partial; no passing review for the current version」。Lead 的收尾說「作者紀錄缺少 known session 身分，無法證明 reviewer 與作者為獨立 session」。
 
@@ -1636,7 +1636,13 @@
   - 本機 macOS：`npm run typecheck`、`npm run lint`（312 個 TypeScript 檔）通過；`npm test` 2,624 項，2,623 通過、0 失敗、1 略過。
   - codex-pod Herdr pane（以 pod 上的 Herdr 另開 workspace 的 pane 執行，標籤 `cri-containerd.apparmor.d`、可終止子行程，避開 ISSUE-250）：`npm ci --include=dev`、`npm run typecheck`、`npm run lint` 退出碼 0；`npm test` 退出碼 0，2,624 項全過、0 失敗、0 略過，約 15 分鐘。
   - 上方較早的「codex-pod 完整測試」與本機數字是修正 F5 之前的版本，以本段為準。
-- **還沒驗：**(1) `cardCodexResolvers` 現在有單元測試（reviewer-only machine、未知 machine、無 HerdrHub，SSH 為替身），但真實的 HerdrHub 與 SSH 連線沒有實測；(2) wubuntu、codex-pod 上 reviewer 探測回合的 nonce 是否在回合結束時已寫入 rollout、能查到唯一 session：只有 task 路徑在 2026-11-19 devbox 實測過；(3) 遠端 codex fixer 沒有實機證據；(4) 部署重啟後，用一張 `roles.reviewer` 指定遠端 codex 的沙盒卡跑到 PR 階段，確認 review 正常進行並得到判定：尚待實機驗收，本卡不要求完成。部署重啟前，遠端 codex 當 PR reviewer 仍會失敗。
+- **PR reviewer／fixer 實機驗收（2026-12-09，本機 macOS、bridge `0de8ba8`（07:22 UTC 部署）、遠端 machine `codex-pod`；沙盒卡 `REQ-20261209-issue175-remote-reviewer-live`，沙盒專案暫時由 L0 改為 L1、驗收後還原）：通過，reviewer、fixer 各 1 個樣本。**
+  - task（本機 agy implement、claude haiku review、codex verify）07:26–07:28 UTC 完成，開出沙盒 PR #14。L1 依設計只開 PR、由人 review／merge，不自動跑 PR 階段 loop，因此以 console 手動 `card review`／`card fix` 觸發。
+  - 第 1 輪 `card review`（08:17）：`role_assigned` 記 reviewer 為 codex（gpt-6-luna）、`machine=codex-pod`；review 完成並給出判定 `inconclusive`（驗收條件含 diff 無法判斷的流程條件，與身分無關）。
+  - 調整驗收條件（要求檔案第二行）後第 2 輪（08:30）：reviewer 同為 codex-pod 的 codex，判定 `changes_requested`。
+  - `card fix`（08:31）：`role_assigned` 記 fixer 為 codex（gpt-6-luna）、`machine=codex-pod`；08:32 `fix_applied`（1 筆 fixed、0 筆略過），產生新 commit。
+  - 三次都沒有出現「reviewer／遠端 fixer 的 session 不明」；修正前（2026-12-08）同一位置在第一步就被拒絕。fixer 的 commit 沒有推送，沙盒 PR #14 已關閉不合併，沙盒 policy 已還原 L0。
+- **還沒驗：**(1) wubuntu 等其他 machine 上的 reviewer／fixer（codex-pod 已於 2026-12-09 實機通過，真實的 HerdrHub 與 SSH 查詢路徑也因此走過一次）；(2) 失敗路徑（遠端查詢失敗、掃描截斷、session 與作者相同）只有單元測試，沒有實機重現；(3) 遠端 codex 的 `CODEX_HOME` 與 bridge 的 SSH 環境不一致時，會找不到而回傳不明（fail closed），沒有實測。
 
 **未驗證／下一步（以下是驗收前寫的；(1) 已完成，見上方「實機驗收」）：**(1) 已完成；(2) 遠端 codex 當 reviewer 是否也會因此改善（沒測）；(3) `main.ts` 的接線沒有單元測試，只有型別檢查與上述測試；(4) 腳本用 GNU／BSD 都有的 `find -mmin -size -maxdepth`，只在 Linux 的 devbox 實測；(5) 遠端的 codex 若用了不同的 `CODEX_HOME` 而 bridge 的 SSH 環境沒有設，會找不到而回傳不明（fail closed）。
 
