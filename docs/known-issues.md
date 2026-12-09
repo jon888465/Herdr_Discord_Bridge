@@ -24,7 +24,7 @@
 
 **影響範圍：**
 - 受影響：從容器外進入的 session，包括 bridge 用 ssh 對遠端 machine 執行的一次性指令、人工 ssh 進 pod 跑的測試。
-- 推測不受影響：bridge 在 pod 上真正跑 Agent 的 Herdr pane（`herdr server` 的子行程，標籤正常）。旁證：2026-12-08 卡片 verify 在 Herdr pane 內跑完整 `npm test` 時，`ISSUE-240` 與 `instance-lock` 這兩項不在 38 項失敗內（見 ISSUE-247）。未另外在 pane 內實測 kill。
+- 不受影響（2026-12-09 實測，見下方）：bridge 在 pod 上真正跑 Agent 的 Herdr pane（`herdr server` 的子行程，標籤正常）。旁證：2026-12-08 卡片 verify 在 Herdr pane 內跑完整 `npm test` 時，`ISSUE-240` 與 `instance-lock` 這兩項不在 38 項失敗內（見 ISSUE-247）。未另外在 pane 內實測 kill。
 - ISSUE-247 驗收時在 ssh session 內看到的 3 項失敗與兩次卡死屬於本 issue，不是測試本身的問題。
 
 **修正範圍：**無（尚未處理）。可能方向（都涉及節點或部署設定，由使用者決定）：
@@ -33,11 +33,12 @@
 - 自訂 Localhost AppArmor profile，額外允許同容器內互送信號（需要在節點載入 profile）。
 - 在 pod 上跑驗證改在 Herdr pane 內執行（例如卡片 verify），避開 ssh session。
 
+**Herdr pane 內實測（2026-12-09，唯讀卡 `REQ-20261209-issue247-pod-acceptance`，Lead 為 codex-pod 的 codex）：不受影響。**pane 內 shell 的標籤是 `cri-containerd.apparmor.d (enforce)`（沒有疊加）；bash 對背景 `sleep 30` 送 `SIGTERM`，`kill` 退出碼 0，`wait` 回傳 143；node `child.kill("SIGKILL")` 回傳 `true`，子行程以 `SIGKILL` 結束。同一 pane 內的完整 `npm test` 沒有卡住（見 ISSUE-247）。
+
 **未驗證／下一步：**
-1. 在 codex-pod 的 Herdr pane 內實測 `kill` 子行程，確認 pane 不受影響。
-2. 檢查 agy-pod 是否相同。
-3. 查疊加標籤的成因。
-4. 2026-12-09 卡在 `instance-lock.test.js` 的那次 ssh 測試執行無法終止，會留到 pod 下次重建。
+1. 檢查 agy-pod 是否相同。
+2. 查疊加標籤的成因。
+3. 2026-12-09 卡在 `instance-lock.test.js` 的那次 ssh 測試執行無法終止，會留到 pod 下次重建。
 
 ## ISSUE-249：restart 測試的 create-local 案例會執行真的 hook 安裝程式
 
@@ -67,7 +68,7 @@
 
 ## ISSUE-247：遠端 machine（codex-pod）上完整 npm test 有 38 項與改動無關的失敗
 
-2026-12-08。狀態：**已修正、待驗收**（原始碼、測試與文件已改，本機驗證通過；codex-pod 與 agy-pod 已於 2026-12-08 08:58 UTC 在啟動腳本的 apt 安裝清單加入 `jq` 並重建；codex-pod 未重跑完整 `npm test`，bridge 未部署或重啟）。
+2026-12-09。狀態：**已修正、待驗收**（部分驗收：2026-12-09 codex-pod 的 Herdr pane 內完整 `npm test` 由 38 項失敗降為 3 項，見下方「codex-pod 驗收」；原始碼、測試與文件已改，本機驗證通過；codex-pod 與 agy-pod 已於 2026-12-08 08:58 UTC 在啟動腳本的 apt 安裝清單加入 `jq` 並重建；codex-pod 未重跑完整 `npm test`，bridge 未部署或重啟）。
 
 **使用者可見症狀：**卡片 task 內的 verify 派到遠端 machine 時，完整 `npm test` 失敗、拖很久，task 以「no successful verification」結束，即使改動本身沒問題。2026-12-08 卡 `REQ-20261208-agent-quota-script` 的 verify 在 codex-pod 上：2,578 項中 38 項失敗，改動前的 main 也一樣，本機 macOS 全過；verify 重跑約 40 分鐘。同日 wubuntu 的 pi 當作者時也在遠端記到 18 項失敗（PR #454，本機複驗全過）。
 
@@ -110,7 +111,20 @@
 
 **codex-pod 驗收嘗試（2026-12-09，`f3743e1`，ssh session 內執行）：**未完成。`npm ci`、build 成功；原 38 項中 `run.sh`／Core／restart／jq 類在卡住前都沒有失敗。另有 3 項失敗（`ISSUE-240` 兩項、`instance-lock` 的 Linux owner-killed）與兩次卡死（`herdr-pty`、`instance-lock`），原因是 ssh session 無法對子行程送信號，見 ISSUE-250，不是本 issue 的測試問題。同時以 apt 重試重建了 codex-pod（第一次 apt 失敗後在容器內重試成功，restarts 0）。
 
-**未驗證／下一步：**codex-pod 仍待驗收：pod 已加入 `jq` 並重建（見上方狀態），在 codex-pod 以現有 CPU 配額跑完整 `npm test`，確認 38 項失敗消失或記錄剩下哪些。`test/cli-adapter.test.ts` 另有兩個 Claude Team turn 測試仍用 50／20 ms 真實期限，本次未改，慢機器上是否失敗未知。
+**codex-pod 驗收（2026-12-09，Herdr pane 內執行，唯讀卡 `REQ-20261209-issue247-pod-acceptance`，Lead 為 codex-pod 的 codex，快照含 `f3743e1`）：38 項失敗減為 3 項，部分通過。**環境：node v26.13.1、`/usr/bin/jq`、`nproc` 1、`/tmp/package.json` 不存在。`npm test`（含 build）14 分 45 秒跑完、沒有卡住：2,606 項，2,603 通過、3 失敗、0 略過。`run.sh` Herdr／Core matrix、restart、Grok、card-review 啟動等待、standalone、r7 等類別都沒有再失敗。剩下的 3 項：
+- `agent-ready`「a stale menu on the first re-reads after the skip key is polled until the screen changes」：預期就緒判定為 `true`，實際 `false`（新出現）。
+- `runtime-core-bridge`「Core Discord 列目標、runtime 狀態與 incomplete 畫面」：Core `hello` 握手逾時（`RUNTIME_UNREACHABLE`）。這一項也在 2026-12-08 那 38 項之中（當時只記類別），所以是**原本的失敗尚未消失**。
+- `runtime-core-bridge`「Core 白名單外與空白名單輸入拒絕，零 send／keys」：同樣在 `hello` 握手逾時（新出現）。
+
+推測（未確認）：三項都在等畫面重讀或 Core 握手的時間窗，可能仍是 1 顆 CPU 下的短期限問題。是否穩定重現未確認，下一步以唯讀卡在 pane 內單獨重跑。
+
+**3 項單獨重跑（2026-12-09 02:42–02:50 UTC，唯讀卡 `REQ-20261209-issue247-pod-rerun`，codex-pod 的 Herdr pane，各跑原始期限 5 次與放寬期限 5 次）：**
+- 「Core Discord 列目標…」：原始期限失敗 4/5，測試 RPC 期限放寬到 500 ms 後 5/5 通過。**偶發，期限問題。**
+- 「Core 白名單外與空白名單輸入拒絕…」：原始期限失敗 2/5，放寬後 5/5 通過。**偶發，期限問題。**
+- 兩項共用 `test/runtime-core-bridge.test.ts` 約 103 行的 50 ms RPC 期限（產品預設 5,000 ms，`src/runtime/core-adapter.ts` 約 93–103 行）。加診斷輸出重跑時直接記到 `operation=hello`、`reason=timeout`，失敗發生在 Core 握手、功能斷言之前。
+- 「a stale menu on the first re-reads…」（`test/agent-ready.test.ts`）：單獨跑原始與放寬期限都 5/5 通過，**沒有重現**。測試的確認窗口 30 ms、輪詢 1 ms（約 50–53 行；產品為 3,000／100 ms，`src/agent-ready.ts` 約 40–41 行）。推測只在完整測試、CPU 被佔滿時才失敗，未確認。
+
+**未驗證／下一步：**另開修正卡：提高 Core 測試共用 fixture 的 RPC 期限（逾時行為另以獨立案例驗證）；舊選單測試改用可控時鐘驗證讀取順序與期限邊界。只改測試，不改產品期限。修正後在 codex-pod 的 Herdr pane 內重跑完整 `npm test`。`test/cli-adapter.test.ts` 另有兩個 Claude Team turn 測試仍用 50／20 ms 真實期限，本次未改，慢機器上是否失敗未知。
 
 ## ISSUE-246：規劃 coding 角色時看不到候選 Agent 的剩餘額度
 
