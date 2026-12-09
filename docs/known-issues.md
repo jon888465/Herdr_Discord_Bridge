@@ -1,5 +1,44 @@
 # Known Issues
 
+## ISSUE-250：從容器外進入 codex-pod 的 session（ssh／exec）無法對任何行程送信號，連自己的子行程也殺不掉
+
+2026-12-09。狀態：**待調查**（現象已實測確認；疊加標籤的成因未確認；沒有修正）。
+
+**使用者可見症狀：**2026-12-09 在 codex-pod 用 ssh 執行完整 `npm test`（驗收 ISSUE-247）時，整套測試兩次卡死：`herdr-pty.test.js` 與 `instance-lock.test.js` 的逾時或「殺掉 owner 行程」案例失敗後，被測的子行程沒有結束，`node --test` 一直等待。`ISSUE-240` 的兩個「真實 `git fetch` 行程在預算內被終止」案例也失敗。從新的 ssh session、或從 NAS 以 `kubectl exec` 都無法結束那些行程（`kill` 回 Permission denied），最後靠重建 pod 才清掉。
+
+**預期行為：**容器內同一 uid 的行程能終止自己的子行程；在 pod 內跑的測試、Agent 的指令逾時與取消都能結束子行程。
+
+**重現（2026-12-09，codex-pod，ssh 登入的 session）：**
+- `node -e` 啟動 `sleep 30` 後 `child.kill("SIGKILL")`：丟出 `kill EACCES`。
+- bash 背景執行 `sleep 30 &` 後 `kill -TERM $!`：Permission denied，子行程仍在。
+- 兩者 uid 完全相同（`Uid: 10001 10001 10001 10001`），`CapEff` 為 0；`Seccomp: 2`（Pod 的 `seccompProfile: RuntimeDefault`，預設不擋 kill）。
+
+**已確認事實（各行程的 AppArmor 標籤，`/proc/<pid>/attr/current`）：**
+- PID 1 `tini`、root 的啟動腳本：`cri-containerd.apparmor.d (enforce)`。
+- 啟動腳本以 `setpriv` 降權成 agent 啟動的 `herdr server` 與其 pane 內的 shell：`cri-containerd.apparmor.d (enforce)`。
+- `sshd-session`（ppid 0，由容器外的 exec 啟動）與 ssh 登入後的所有行程：`cri-containerd.apparmor.d//&unconfined (enforce)`。
+
+所以降權成非 root（2026-12-02 的 `setpriv`／agent 帳號）本身沒有造成疊加；疊加只出現在從容器外進入的 session。
+
+**推論（未確認）：**containerd 預設的 AppArmor profile 只允許與同標籤的 peer 互送信號；疊加成 `//&unconfined` 後標籤不再相符，信號全被拒絕。核心 log（`dmesg`）在容器內不可讀，沒有直接看到 AppArmor 的拒絕紀錄。疊加的成因（runc／containerd 版本、節點的 AppArmor 4 設定或 exec 路徑）未查；pod 改非 root 之前是否已有同樣現象也未確認。
+
+**影響範圍：**
+- 受影響：從容器外進入的 session，包括 bridge 用 ssh 對遠端 machine 執行的一次性指令、人工 ssh 進 pod 跑的測試。
+- 推測不受影響：bridge 在 pod 上真正跑 Agent 的 Herdr pane（`herdr server` 的子行程，標籤正常）。旁證：2026-12-08 卡片 verify 在 Herdr pane 內跑完整 `npm test` 時，`ISSUE-240` 與 `instance-lock` 這兩項不在 38 項失敗內（見 ISSUE-247）。未另外在 pane 內實測 kill。
+- ISSUE-247 驗收時在 ssh session 內看到的 3 項失敗與兩次卡死屬於本 issue，不是測試本身的問題。
+
+**修正範圍：**無（尚未處理）。可能方向（都涉及節點或部署設定，由使用者決定）：
+- 查明疊加成因後對症修正（需要 NAS 節點的 root）。
+- Pod 改用 `appArmorProfile: Unconfined`（最快，但拿掉一層加固）。
+- 自訂 Localhost AppArmor profile，額外允許同容器內互送信號（需要在節點載入 profile）。
+- 在 pod 上跑驗證改在 Herdr pane 內執行（例如卡片 verify），避開 ssh session。
+
+**未驗證／下一步：**
+1. 在 codex-pod 的 Herdr pane 內實測 `kill` 子行程，確認 pane 不受影響。
+2. 檢查 agy-pod 是否相同。
+3. 查疊加標籤的成因。
+4. 2026-12-09 卡在 `instance-lock.test.js` 的那次 ssh 測試執行無法終止，會留到 pod 下次重建。
+
 ## ISSUE-249：restart 測試的 create-local 案例會執行真的 hook 安裝程式
 
 2026-12-08。狀態：**已修正、待驗收**（`create-local` 已帶 `--no-hooks`）。
@@ -68,6 +107,8 @@
 - F6：缺 `jq` 案例的隔離 PATH 沒有 `node`，假 CLI 無法啟動也就無法寫呼叫紀錄，零呼叫斷言驗不到「`jq` 檢查在所有 CLI 呼叫之前」。改為在隔離工具目錄加入只指向 `node` 執行檔本身的連結（不帶入可能也有 `jq` 的所在目錄）。反向對照：把 `run.sh` 的 `jq` 檢查暫時移到第一個 `jq` 使用處之前（CLI 呼叫之後），6 項「缺 jq 零呼叫」測試失敗，還原後 10 項通過。另測同樣的移動在修正前也會失敗（被訊息或退出碼斷言先抓到）；review 指出的情境是檢查移到「會忽略錯誤的 CLI 探測」之後，那時只有零呼叫斷言能抓到，需要 `node` 才有效。
 - F5：create-local 逾時時，診斷訊息附上隔離目錄裡 `herdr-server.log` 的尾段（假 Herdr server 的啟動錯誤只寫在那裡）。
 - `npm run typecheck`、`npm run lint`（310 個 TypeScript 檔）通過；`npm test` 2,606 項：2,605 通過、0 失敗、1 略過。
+
+**codex-pod 驗收嘗試（2026-12-09，`f3743e1`，ssh session 內執行）：**未完成。`npm ci`、build 成功；原 38 項中 `run.sh`／Core／restart／jq 類在卡住前都沒有失敗。另有 3 項失敗（`ISSUE-240` 兩項、`instance-lock` 的 Linux owner-killed）與兩次卡死（`herdr-pty`、`instance-lock`），原因是 ssh session 無法對子行程送信號，見 ISSUE-250，不是本 issue 的測試問題。同時以 apt 重試重建了 codex-pod（第一次 apt 失敗後在容器內重試成功，restarts 0）。
 
 **未驗證／下一步：**codex-pod 仍待驗收：pod 已加入 `jq` 並重建（見上方狀態），在 codex-pod 以現有 CPU 配額跑完整 `npm test`，確認 38 項失敗消失或記錄剩下哪些。`test/cli-adapter.test.ts` 另有兩個 Claude Team turn 測試仍用 50／20 ms 真實期限，本次未改，慢機器上是否失敗未知。
 
