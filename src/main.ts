@@ -153,7 +153,7 @@ import {
   worktreeState,
 } from "./worktree-fingerprint.js";
 import { syncPullRequests } from "./card-pr-sync.js";
-import { basename, join } from "node:path";
+import { basename, dirname, join, resolve as resolvePath } from "node:path";
 import { homedir, tmpdir } from "node:os";
 import { existsSync, realpathSync, statSync } from "node:fs";
 import { mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
@@ -346,7 +346,17 @@ async function runBridge(): Promise<void> {
 
 /** 無 Discord 模式的單一實例鎖 key：config／state 目錄，不含任何 token。 */
 function noDiscordLockKey(): string {
-  return `${configDirectory()}|${stateDirectory()}`;
+  // 目錄可能尚未建立：解析最近的既有上層，再接回尚未存在的尾段，別名與先後啟動都得到同一個 key。
+  const real = (dir: string): string => {
+    const absolute = resolvePath(dir);
+    try {
+      return realpathSync.native(absolute);
+    } catch {
+      const parent = dirname(absolute);
+      return parent === absolute ? absolute : join(real(parent), basename(absolute));
+    }
+  };
+  return `${real(configDirectory())}|${real(stateDirectory())}`;
 }
 
 /** Core 無 Discord 模式沒有 Gateway 連線撐住程序：保持程序存活，收到 SIGINT／SIGTERM 才釋放並結束。 */
@@ -1773,6 +1783,8 @@ async function discordControl(
   context: CommandContext,
   runtime: Runtime,
 ): Promise<void> {
+  if (runtime.config.discord.disabledByConfig === true)
+    throw new Error("bridge 未啟用 Discord（discord.enabled=false）");
   const userId = context.message.author.id;
   if (
     runtime.config.discord.allowedUserIds.length === 0 ||

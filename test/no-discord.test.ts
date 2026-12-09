@@ -138,8 +138,7 @@ test("card-notify: discord: 通知在無 Discord 時略過，只記固定短句�
   await notifier.tick();
   assert.deepEqual(calls, []);
   assert.equal(logs.length, 1);
-  assert.match(logs[0], /Discord 未啟用，通知略過/);
-  assert.ok(!logs[0].includes("12345") && !logs[0].includes("私密"));
+  assert.deepEqual(logs, ["Discord 未啟用，通知略過"]);
   const ledger = JSON.stringify(store.read(id));
   assert.ok(!/-try\d|-error\d|Discord failed/.test(ledger));
 });
@@ -171,6 +170,7 @@ function spawnBridge(
       HERDR_PLUGIN_CONFIG_DIR: dir,
       HERDR_PLUGIN_STATE_DIR: path.join(dir, "state"),
       HERDR_DISCORD_SEND_SOCKET: path.join(dir, "send.sock"),
+      HERDR_DISCORD_HOOK_SOCKET: path.join(dir, "hooks.sock"),
       ...env,
     },
     stdio: ["ignore", "pipe", "pipe"],
@@ -524,4 +524,88 @@ test("scripts/run.sh --core：明確關閉放行到 Core 檢查；漏設 token �
     assert.equal(missing.called, false);
     assert.ok(!missing.text.includes(TOKEN));
   }
+});
+
+test("無 Discord：兩個 token 環境變數都清空，Herdr 與 Core 仍能啟動且不登入", async (t) => {
+  for (const runtime of ["herdr", "core"]) {
+    const fake = await fakeCoreServer();
+    t.after(() => fake.close());
+    const dir = path.dirname(fake.socketPath);
+    fs.writeFileSync(
+      path.join(dir, "config.json"),
+      JSON.stringify({ discord: { enabled: false } }),
+    );
+    const env: Record<string, string> = {
+      HERDR_BRIDGE_RUNTIME: runtime,
+      HC_SOCKET: fake.socketPath,
+      HERDR_DISCORD_BOT_TOKEN: "",
+      DISCORD_BOT_TOKEN: "",
+    };
+    if (runtime === "herdr") env.HERDR_SOCKET_PATH = await fakeHerdr(t, dir);
+    const bridge = spawnBridge(dir, env);
+    t.after(() => bridge.stop());
+    await waitFor(bridge, /無 Discord 模式/);
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    assert.equal(bridge.child.exitCode, null, `${runtime}：${bridge.out()}`);
+    assert.equal(fs.existsSync(path.join(dir, "login-mark")), false);
+    await bridge.stop();
+  }
+});
+
+test("無 Discord：相對路徑、絕對路徑與 symlink 指到同一組目錄時鎖互斥", async (t) => {
+  const dir = fs.realpathSync(tempDir(t));
+  const alias = tempDir(t, "nd-alias-");
+  const link = path.join(alias, "link");
+  fs.symlinkSync(dir, link);
+  fs.writeFileSync(
+    path.join(dir, "config.json"),
+    JSON.stringify({ discord: { enabled: false } }),
+  );
+  const socket = await fakeHerdr(t, dir);
+  const env = { HERDR_SOCKET_PATH: socket };
+  const first = spawnBridge(dir, env);
+  t.after(() => first.stop());
+  await waitFor(first, /pane console ready/);
+  for (const aliasDir of [link, path.relative(process.cwd(), dir)]) {
+    const second = spawnBridge(dir, {
+      ...env,
+      HERDR_PLUGIN_CONFIG_DIR: aliasDir,
+      HERDR_PLUGIN_STATE_DIR: path.join(aliasDir, "state"),
+    });
+    assert.notEqual(await second.exited, 0, aliasDir);
+    assert.match(second.out(), /Another bridge instance for this config/);
+  }
+});
+
+test("無 Discord：持久化 thread 選擇與 discord status 都不影響本機行為", async (t) => {
+  const { routeConsoleCommand, createConsoleContext } = await import("../src/console.js");
+  const { handleCommand } = await import("../src/main.js");
+  const context = createConsoleContext(() => undefined);
+  const store = {
+    allMappings: () => [],
+    consoleThread: () => "stale-thread",
+  } as never;
+  const config = (disabledByConfig: boolean) =>
+    ({
+      discord: {
+        disabledByConfig,
+        allowedGuildIds: [],
+        allowedChannelIds: [],
+        allowedUserIds: ["console"],
+      },
+      allowedWorkspaceIds: [],
+    }) as never;
+  assert.equal(await routeConsoleCommand("card", ["list"], context, store, config(true)), context);
+  await assert.rejects(
+    routeConsoleCommand("card", ["list"], context, store, config(false)),
+    /Shared thread is unavailable/,
+  );
+  const runtime = {
+    config: config(true),
+    discord: createDisabledDiscord(),
+  } as unknown as Parameters<typeof handleCommand>[3];
+  await assert.rejects(
+    handleCommand("discord", ["status"], context, runtime),
+    /bridge 未啟用 Discord/,
+  );
 });

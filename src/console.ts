@@ -253,6 +253,8 @@ export async function routeConsoleCommand(
     );
     return null;
   }
+  // 無 Discord 模式：忽略持久化的 thread 選擇，一律用本機 context。
+  if (config.discord.disabledByConfig === true) return context;
   const selected = store.consoleThread();
   if (!selected || command === "help") return context;
   if (

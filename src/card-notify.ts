@@ -322,7 +322,8 @@ export function createCardNotifier(deps: NotifyDeps) {
           );
 
           if (target.kind === "discord" && deps.discordEnabled === false) {
-            finish("Discord 未啟用，通知略過");
+            record(card.id, done, "Discord 未啟用，通知略過");
+            log("Discord 未啟用，通知略過");
             continue;
           }
           if (target.kind === "discord") {
