@@ -187,6 +187,7 @@ import { runTeamTurn } from "./team-turn.js";
 import { createTurnHookFinal } from "./turn-hook-final.js";
 import {
   configDirectory,
+  configFilePath,
   loadConfig,
   statePath,
   stateDirectory,
@@ -296,13 +297,7 @@ async function runBridge(): Promise<void> {
       try {
         console.log(DISCORD_DISABLED_NOTICE);
         await startCoreBridge(config, core, { discord: createDisabledDiscord() });
-        const stopSend = await startSendServer(async () => ({
-          ok: false,
-          message: DISCORD_DISABLED_MESSAGE,
-        })).catch((error) => {
-          console.error(`Send socket unavailable: ${safeError(error)}`);
-          return () => undefined;
-        });
+        const stopSend = await startDisabledSendServer();
         holdProcessUntilSignal(async () => {
           stopSend();
           await release();
@@ -344,7 +339,7 @@ async function runBridge(): Promise<void> {
   }
 }
 
-/** 無 Discord 模式的單一實例鎖 key：config／state 目錄，不含任何 token。 */
+/** 無 Discord 模式的單一實例鎖 key：設定檔正規路徑，不含任何 token。 */
 function noDiscordLockKey(): string {
   // 目錄可能尚未建立：解析最近的既有上層，再接回尚未存在的尾段，別名與先後啟動都得到同一個 key。
   const real = (dir: string): string => {
@@ -356,7 +351,25 @@ function noDiscordLockKey(): string {
       return parent === absolute ? absolute : join(real(parent), basename(absolute));
     }
   };
-  return `${real(configDirectory())}|${real(stateDirectory())}`;
+  // 只依實際設定檔的正規路徑：同一份 config.json 換 state 目錄也取得同一把鎖。
+  return real(configFilePath());
+}
+
+/**
+ * 無 Discord 模式的 send socket：預設路徑由同一 OS 使用者的所有 bridge 共用，
+ * 無 Discord 的 bridge 佔住它會讓之後啟動的 Discord bridge 無法綁定。
+ * 因此只在明確指定 HERDR_DISCORD_SEND_SOCKET 時才綁定並回報停用；否則不綁定，
+ * CLI 看到無 socket 的明確錯誤。
+ */
+async function startDisabledSendServer(): Promise<() => void> {
+  if (!process.env.HERDR_DISCORD_SEND_SOCKET) return () => undefined;
+  return startSendServer(async () => ({
+    ok: false,
+    message: DISCORD_DISABLED_MESSAGE,
+  })).catch((error) => {
+    console.error(`Send socket unavailable: ${safeError(error)}`);
+    return () => undefined;
+  });
 }
 
 /** Core 無 Discord 模式沒有 Gateway 連線撐住程序：保持程序存活，收到 SIGINT／SIGTERM 才釋放並結束。 */
@@ -787,8 +800,11 @@ async function startBridge(
     console.error(`Hook socket unavailable: ${safeError(error)}`);
     return () => undefined;
   });
-  const stopSend = await startSendServer((request) =>
-    handleSendRequest(request, { config, herdr, routing, discord }),
+  const stopSend = await (isDiscordDisabled(discord)
+    ? startDisabledSendServer()
+    : startSendServer((request) =>
+        handleSendRequest(request, { config, herdr, routing, discord }),
+      )
   ).catch((error) => {
     console.error(`Send socket unavailable: ${safeError(error)}`);
     return () => undefined;

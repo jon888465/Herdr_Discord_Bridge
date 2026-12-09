@@ -609,3 +609,53 @@ test("無 Discord：持久化 thread 選擇與 discord status 都不影響本機
     /bridge 未啟用 Discord/,
   );
 });
+
+test("F7：同一份 config.json 只改 HERDR_PLUGIN_STATE_DIR，第二個 bridge 仍被鎖擋住", async (t) => {
+  const dir = tempDir(t);
+  fs.writeFileSync(
+    path.join(dir, "config.json"),
+    JSON.stringify({ discord: { enabled: false } }),
+  );
+  const socket = await fakeHerdr(t, dir);
+  const env = { HERDR_SOCKET_PATH: socket };
+  const first = spawnBridge(dir, env);
+  t.after(() => first.stop());
+  await waitFor(first, /pane console ready/);
+  const second = spawnBridge(dir, {
+    ...env,
+    HERDR_PLUGIN_STATE_DIR: path.join(dir, "other-state"),
+  });
+  assert.notEqual(await second.exited, 0);
+  assert.match(second.out(), /Another bridge instance for this config/);
+});
+
+test("F8：無 Discord 的 Core 不綁定預設 send socket，不擋後來的 Discord bridge", async (t) => {
+  const fake = await fakeCoreServer();
+  t.after(() => fake.close());
+  const dir = path.dirname(fake.socketPath);
+  fs.writeFileSync(
+    path.join(dir, "config.json"),
+    JSON.stringify({ discord: { enabled: false }, runtime: "core" }),
+  );
+  const home = tempDir(t, "nd-home-");
+  const env = {
+    HC_SOCKET: fake.socketPath,
+    HERDR_BRIDGE_RUNTIME: "core",
+    HOME: home,
+    HERDR_DISCORD_SEND_SOCKET: "",
+  };
+  const core = spawnBridge(dir, env);
+  t.after(() => core.stop());
+  await waitFor(core, /無 Discord 模式/);
+  await new Promise((resolve) => setTimeout(resolve, 500));
+  assert.equal(
+    fs.existsSync(path.join(home, ".config", "herdr-discord-bridge", "send.sock")),
+    false,
+  );
+  const { startSendServer } = await import("../src/send-ipc.js");
+  const stop = await startSendServer(
+    async () => ({ ok: true, message: "ok" }),
+    path.join(home, ".config", "herdr-discord-bridge", "send.sock"),
+  );
+  stop();
+});

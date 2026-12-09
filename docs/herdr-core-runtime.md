@@ -114,7 +114,7 @@ r7-f1 的 launcher 問題以實際可用的 `herdr plugin pane open --env HERDR_
 
 `herdr.space`／`herdr.tab`（2026-11-12 加入）：Herdr Desktop 只顯示帶這兩個標籤的 Core terminal（Desktop 文件：「Terminals without the labels stay out of Herdr's screens」；不認識的 id 會變成新 space／tab，space 以第一個 terminal 所在資料夾命名）。run.sh 以專案路徑的 sha256 前 32 hex 產生固定 id（`sp…`／`tb…`），同一專案每次啟動都落在同一個 space／tab；本機實測對已在跑的 t7 補上標籤後，Desktop 立即建立以專案資料夾命名的 space 並把 t7 放進去，同時把 terminal 的 `keep` 設為 true（Desktop adoption 的行為）。keep 的後果：bridge 程式結束後 terminal 可能變成同標籤的 shell 繼續 live，因此重複檢查對每個同專案 bridge terminal 都 `get` 一次讀 `foreground.name`，不是 `node` 就印 `Stale Core bridge terminal <address>: … Run herdr-core kill <address>` 並 exit 1，不自動 kill；`foreground` 欄位缺少時維持原本「視為既有 bridge」的保守判定。
 
-script 印 Core bridge terminal: address，只確認 terminal 建立；程序可能因設定、bot lock 或 Discord 登入失敗而結束，須另驗。Core 分支完全不呼叫 herdr。同一 bot 的 OS instance lock 跨 backend 防重，不替操作者關閉已執行的 bridge。
+script 印 Core bridge terminal: address，只確認 terminal 建立；程序可能因設定、bot lock 或 Discord 登入失敗而結束，須另驗。Core 分支完全不呼叫 herdr。同一 bot 的 OS instance lock 跨 backend 防重，不替操作者關閉已執行的 bridge。`discord.enabled: false`（ISSUE-251）時，`run.sh --core` 放行無 token 的設定，Core 程序以 `config.json` 正規路徑（不含 state 目錄）為 key 持有無 Discord 鎖，且不綁定預設 send socket（每個 OS 使用者共用，避免擋住 Discord bridge；CLI 回報沒有 send socket）。
 
 Core 本身有 server start/status/stop/restart CLI，沒有 server.start RPC。schema/manual：stop 停止 Core 與程式，kept terminal 待下一次啟動給新 shell；restart 保存畫面、保留程式，下一個 Core 接管。holder 管 terminal 程序；同 build holder 接受新 terminals，舊 holder 可排空。macOS GUI 通常透過 launchd 啟動 Core，SSH 啟動可直接執行；這些屬 Core 生命週期，不是 script 已驗證的功能。run.sh 不 stop/restart server；停止 bridge 應先核對其 Core identity/address/project 與程序身分，不能用 server stop 或清理另一 runtime 代替。
 

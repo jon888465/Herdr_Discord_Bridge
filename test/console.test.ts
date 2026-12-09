@@ -118,3 +118,37 @@ test("card is a recognised command in the console and in the Discord short form"
     rest: "card import",
   });
 });
+
+test("無 Discord 模式：threads／thread 先回報停用，不列出路由也不寫入選擇", async () => {
+  const { mkdtempSync, rmSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const { RoutingStore } = await import("../src/routing.js");
+  const { createConsoleContext, routeConsoleCommand } =
+    await import("../src/console.js");
+  const dir = mkdtempSync(join(tmpdir(), "bridge-nodiscord-route-"));
+  const store = new RoutingStore(join(dir, "routing.json"));
+  const config = {
+    allowedWorkspaceIds: ["w1"],
+    discord: {
+      allowedGuildIds: ["g"],
+      allowedChannelIds: ["c"],
+      disabledByConfig: true,
+    },
+  } as unknown as Parameters<typeof routeConsoleCommand>[4];
+  const out: string[] = [];
+  const local = createConsoleContext((line: string) => out.push(line));
+  try {
+    store.bind(
+      { guildId: "g", channelId: "c", threadId: "t1", userId: "u" },
+      { workspaceId: "w1", paneId: "w1:p1" },
+    );
+    await routeConsoleCommand("threads", [], local, store, config);
+    await routeConsoleCommand("thread", ["t1"], local, store, config);
+    assert.ok(out.join("\n").includes("Discord 未啟用"));
+    assert.ok(!out.join("\n").includes("t1"));
+    assert.equal(store.consoleThread(), undefined);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
