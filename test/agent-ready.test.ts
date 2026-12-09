@@ -1,6 +1,7 @@
 import test, { type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { doneAsReady, waitUntilReady } from "../src/agent-ready.js";
+import type { ReadyDeps } from "../src/agent-ready.js";
 import type { AgentStartPort } from "../src/agent-start.js";
 import type { AgentRecord } from "../src/types.js";
 
@@ -140,26 +141,70 @@ test("a status that stays blocked well after the skip still fails as blocked", a
 
 // ISSUE-184：2026-11-20 實測，多個 codex 同時啟動時，送鍵後「立即重讀」仍可能讀到舊選單（重畫要幾百毫秒），
 // 單一次重讀會把已經成功跳過的 Agent 判成還卡在選單。送鍵後要在確認窗口內持續重讀。
+function confirmClock(deps: ReadyDeps) {
+  let elapsed = 0;
+  const polls: number[] = [];
+  const request = deps.panePort.request;
+  const calls: [string, number][] = [];
+  deps.panePort.request = (method, params, options) => {
+    calls.push([method, elapsed]);
+    return request(method, params, options);
+  };
+  deps.skipConfirmPollMs = 10;
+  deps.now = () => elapsed;
+  deps.sleep = async (ms) => {
+    polls.push(ms);
+    elapsed += ms;
+  };
+  return { calls, polls };
+}
+
 test("a stale menu on the first re-reads after the skip key is polled until the screen changes", async (t) => {
   quiet(t);
-  const { deps, calls } = fixture([
+  // Keep the separate startup readiness deadline stable as well.
+  t.mock.timers.enable({ apis: ["Date"] });
+  const { deps } = fixture([
     { read: { text: update } },
     { read: { text: update } },
     { read: { text: update } },
     { read: { text: bannerAfterSkip } },
   ]);
+  const { calls, polls } = confirmClock(deps);
   const result = await waitUntilReady(deps, pane, agent("codex", "blocked"));
   assert.equal(result.ok, true);
-  assert.equal(calls.filter((c) => c.method === "pane.send_keys").length, 1);
+  assert.deepEqual(polls, [10, 10]);
+  assert.deepEqual(calls, [
+    ["agent.read", 0],
+    ["pane.send_keys", 0],
+    ["agent.read", 0],
+    ["agent.read", 10],
+    ["agent.read", 20],
+  ]);
 });
 
 test("a menu that never goes away within the confirm window still fails and never sends a second key", async (t) => {
   quiet(t);
-  const { deps, calls } = fixture([{ read: { text: update } }]);
+  const { deps } = fixture([
+    { text: update },
+    { text: update },
+    { text: update },
+    { text: update },
+    { text: update },
+    { text: bannerAfterSkip },
+  ]);
+  const { calls, polls } = confirmClock(deps);
   const result = await waitUntilReady(deps, pane, agent("codex", "blocked"));
   assert.equal(result.ok, false);
   assert.equal(!result.ok && result.reason, blockedReason);
-  assert.equal(calls.filter((c) => c.method === "pane.send_keys").length, 1);
+  assert.deepEqual(polls, [10, 10, 10]);
+  assert.deepEqual(calls, [
+    ["agent.read", 0],
+    ["pane.send_keys", 0],
+    ["agent.read", 0],
+    ["agent.read", 10],
+    ["agent.read", 20],
+    ["agent.read", 30],
+  ]);
 });
 
 const blockedReason =

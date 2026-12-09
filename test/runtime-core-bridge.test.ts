@@ -100,7 +100,7 @@ async function fixture(allowed: string[] = ["t1"]) {
     else process.env.HERDR_PLUGIN_CONFIG_DIR = oldDirectory;
   }
   const discord = new FakeDiscord();
-  const adapter = new CoreAdapter(fake.socketPath, 50);
+  const adapter = new CoreAdapter(fake.socketPath);
   return {
     fake,
     directory,
@@ -316,7 +316,7 @@ test("Core health 失敗不啟動 Discord、不連舊 Herdr", async () => {
     await assert.rejects(
       startCoreBridge(
         f.config,
-        new CoreAdapter(path.join(f.directory, "missing.sock"), 50),
+        new CoreAdapter(path.join(f.directory, "missing.sock")),
         { discord: f.discord, directory: f.directory },
       ),
       (error: unknown) =>
