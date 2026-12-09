@@ -68,7 +68,7 @@
 
 ## ISSUE-247：遠端 machine（codex-pod）上完整 npm test 有 38 項與改動無關的失敗
 
-2026-12-09。狀態：**已修正、待驗收**（部分驗收：2026-12-09 codex-pod 的 Herdr pane 內完整 `npm test` 由 38 項失敗降為 3 項，見下方「codex-pod 驗收」；原始碼、測試與文件已改，本機驗證通過；codex-pod 與 agy-pod 已於 2026-12-08 08:58 UTC 在啟動腳本的 apt 安裝清單加入 `jq` 並重建；codex-pod 未重跑完整 `npm test`，bridge 未部署或重啟）。
+更新日期：2026-12-09。狀態：**已驗收**（本卡的完整測試驗收）。先前在 codex-pod 的 Herdr pane 跑完整 `npm test`，失敗由 38 項降為 3 項。本次修正版於同一環境完整執行一次，0 項失敗。codex-pod 與 agy-pod 已於 2026-12-08 08:58 UTC 在啟動腳本的 apt 安裝清單加入 `jq` 並重建。
 
 **使用者可見症狀：**卡片 task 內的 verify 派到遠端 machine 時，完整 `npm test` 失敗、拖很久，task 以「no successful verification」結束，即使改動本身沒問題。2026-12-08 卡 `REQ-20261208-agent-quota-script` 的 verify 在 codex-pod 上：2,578 項中 38 項失敗，改動前的 main 也一樣，本機 macOS 全過；verify 重跑約 40 分鐘。同日 wubuntu 的 pi 當作者時也在遠端記到 18 項失敗（PR #454，本機複驗全過）。
 
@@ -116,7 +116,7 @@
 - `runtime-core-bridge`「Core Discord 列目標、runtime 狀態與 incomplete 畫面」：Core `hello` 握手逾時（`RUNTIME_UNREACHABLE`）。這一項也在 2026-12-08 那 38 項之中（當時只記類別），所以是**原本的失敗尚未消失**。
 - `runtime-core-bridge`「Core 白名單外與空白名單輸入拒絕，零 send／keys」：同樣在 `hello` 握手逾時（新出現）。
 
-推測（未確認）：三項都在等畫面重讀或 Core 握手的時間窗，可能仍是 1 顆 CPU 下的短期限問題。是否穩定重現未確認，下一步以唯讀卡在 pane 內單獨重跑。
+推測（未確認）：三項都在等畫面重讀或 Core 握手的時間窗，可能仍是 1 顆 CPU 下的短期限問題。當時尚未確認是否穩定重現，後續以唯讀卡在 pane 內單獨重跑，結果如下。
 
 **3 項單獨重跑（2026-12-09 02:42–02:50 UTC，唯讀卡 `REQ-20261209-issue247-pod-rerun`，codex-pod 的 Herdr pane，各跑原始期限 5 次與放寬期限 5 次）：**
 - 「Core Discord 列目標…」：原始期限失敗 4/5，測試 RPC 期限放寬到 500 ms 後 5/5 通過。**偶發，期限問題。**
@@ -124,7 +124,50 @@
 - 兩項共用 `test/runtime-core-bridge.test.ts` 約 103 行的 50 ms RPC 期限（產品預設 5,000 ms，`src/runtime/core-adapter.ts` 約 93–103 行）。加診斷輸出重跑時直接記到 `operation=hello`、`reason=timeout`，失敗發生在 Core 握手、功能斷言之前。
 - 「a stale menu on the first re-reads…」（`test/agent-ready.test.ts`）：單獨跑原始與放寬期限都 5/5 通過，**沒有重現**。測試的確認窗口 30 ms、輪詢 1 ms（約 50–53 行；產品為 3,000／100 ms，`src/agent-ready.ts` 約 40–41 行）。推測只在完整測試、CPU 被佔滿時才失敗，未確認。
 
-**未驗證／下一步：**另開修正卡：提高 Core 測試共用 fixture 的 RPC 期限（逾時行為另以獨立案例驗證）；舊選單測試改用可控時鐘驗證讀取順序與期限邊界。只改測試，不改產品期限。修正後在 codex-pod 的 Herdr pane 內重跑完整 `npm test`。`test/cli-adapter.test.ts` 另有兩個 Claude Team turn 測試仍用 50／20 ms 真實期限，本次未改，慢機器上是否失敗未知。
+**剩餘 3 項的修正（2026-12-09）：**
+
+- `test/runtime-core-bridge.test.ts` 共用 fixture 與不存在 socket 的健康檢查均沿用 CoreAdapter 預設的 5,000 ms。不存在的 socket 驗證 `RUNTIME_UNREACHABLE`、Discord 未啟動且未呼叫假 Core；正常本機連線錯誤立即結束。斷線案例在 `terminal.send` 主動關閉 socket；其餘案例也不靠 50 ms 逾時。既有獨立 Core transport 逾時測試讓假 Core 保持不回應，沒有需要先成功的握手。
+- `src/agent-ready.ts` 新增可選的 `ReadyDeps.now`／`sleep`，只用於送出跳過鍵後的確認窗口。預設仍用 `Date.now()`／`setTimeout`，產品的 3,000 ms 確認窗口、100 ms 重讀間隔、就緒等待與狀態寬限均維持原行為。`test/agent-ready.test.ts` 逐次斷言讀取／送鍵順序與虛擬時間：20 ms 的最後一次窗口內重讀看到選單消失則成功；30 ms 仍看到選單則回報 blocked，只送一次鍵。成功案例另凍結就緒等待使用的真實日期來源，避免其 1,000 ms 界限受機器速度影響。
+
+**本機驗證（2026-12-09，macOS，Node v26.12.0）：**`npm ci`、`npm run typecheck`、`npm run lint`、`git diff --check` 均通過。完整 `npm test`（含 build）共 2,606 項，2,605 通過、0 失敗、0 取消、1 略過，exit 0。
+
+**codex-pod 完整測試驗收（2026-12-09，Herdr pane）：**本卡 task 的 verify 將本次測試與程式修正版本的快照複製到 `/tmp`，依序執行 `npm ci`、`npm run typecheck`、`npm run lint` 與完整 `npm test`（含 build），全部 exit 0。共 2,606 項，2,606 通過、0 失敗、0 略過、0 取消，兩個 Core 案例與舊選單輪詢案例皆通過。驗證後僅更新本文件。這是單次完整執行，沒有重跑，尚無法確認偶發失敗是否已永久消失。
+
+**本機反向對照（2026-12-09，隔離的編譯輸出副本）：**
+
+- `node --test --test-name-pattern='Core Discord 列目標|Core 白名單外' dist/test/runtime-core-bridge.test.js`。假 Core 的 `hello` 回應延遲 150 ms 時，預設期限 2 項通過、0 失敗（exit 0）；恢復舊 50 ms 後 0 通過、2 失敗（exit 1），兩項均記到 `operation=hello`／`reason=timeout`。
+- `node --test --test-name-pattern='a menu that never goes away' dist/test/agent-ready.test.js`。原邊界 1 項通過（exit 0）；副本暫時允許在期限整點開始下一輪輪詢後，1 項失敗（exit 1），多讀到下一筆已消失的畫面，誤判為就緒。兩份副本均已清除。
+
+**其他短真實期限候選（2026-12-09，掃描 `test/`，以毫秒計，本卡未改）：**以下風險是讀碼判斷，除上方既有紀錄外，尚未在慢機器重現。單純縮短輪詢間隔，或只記錄參數而未啟動計時器的 fixture，不視為短期限。
+
+| 測試位置 | 數值 | 慢機器風險 |
+| --- | --- | --- |
+| `test/cli-adapter.test.ts:317`、`:344` | 50／20 | 50 須成功擷取 Claude 回覆；20 須走到指定的拒絕路徑，提前逾時可能改變原因。 |
+| `test/codex-update-startup.test.ts:112`、`:135` | 30／30 | Lead 和 pool Worker 正向案例需完成就緒等待。 |
+| `test/agent-launch.test.ts:164` | 50 | 共用啟動 fixture；起始非 idle 的案例進入實時等待，立即回傳 idle／blocked 的路徑風險較低。 |
+| `test/card-role-flow.test.ts:91` | 10 | 共用 review／fix 就緒期限；進入輪詢的案例可能在驗證身分前逾時。 |
+| `test/card-fix-flow.test.ts:103` | 60 | working → idle 正向案例需要多次輪詢，可能提前逾時；常駐 working 的案例預期逾時。 |
+| `test/card-review-flow.test.ts:149` | 60 | 啟動等待邊界案例已用假時鐘；共用 fixture 若在其他未凍結時鐘的案例進入多次輪詢，仍可能提前逾時。 |
+| `test/card-review-wiring.test.ts:228` | 40 | 現有 fixture 直接回 idle 或 blocked，通常不進入倒數；日後加 working 路徑才會依賴此期限。 |
+| `test/agent-ready.test.ts:53` | 30 | 本卡兩個確認窗口案例用可控時鐘；持續顯示選單的其他案例仍用實時 30 ms，斷言只要求 blocked 與至少一次重讀，較慢不會使選單提早消失。 |
+| `test/fresh-worker-settle.test.ts:88` | 40 | 預期逾時且仍為 working，風險低。 |
+| `test/team-orchestration.test.ts:87`、`:130`、`:288` | 40／80／20 | 40 預期在發給 Worker 前拒絕，逾時也可能符合該斷言；80 須先取得 Lead 計畫才會檢查舊回報；20 須完成完整任務。後兩項有提前逾時風險。 |
+| `test/runtime-core-transport.test.ts:91`、`:103` | 40／40 | JSON 案例可能在收到壞資料前逾時；disconnect／wrong-id 預期相同錯誤碼，可能掩蓋提前逾時；假 Core 不回應的 timeout 路徑與不存在 socket 的案例風險低。 |
+| `test/herdr.test.ts:101` | 20 | 不存在的 socket 預期連線失敗；若計時器先觸發，錯誤可能不符斷言；另有獨立的 500 ms 實時上限。 |
+| `test/hook-events.test.ts:183` | 100 | 權限請求預期在短期限內結束；接著只等 50 ms 就檢查 broker 已清理。慢機器可能延遲 broker 收到斷線。 |
+| `test/remote-checkout.test.ts:186` | 50 | 假命令等待 5 秒，測試預期逾時，風險低。 |
+| `test/remote-checkout.test.ts:200` | 100 | 真實 socket 不存在且預期拒絕，風險低。 |
+| `test/autopick-wiring.test.ts:481` | 0 | 預期立即逾時，無慢機器競爭。 |
+
+同一輪另檢視固定短睡眠。`test/hook-events.test.ts:87,170,178,185`（50 ms）、`test/pi-hook-extra-targets.test.ts:53,72,101`（100 ms）與 `test/team-task-engine.test.ts:847,850`（80 ms）值得後續檢查，因為睡眠後即觀察非同步副作用，慢機器可能尚未完成。`test/cli-adapter.test.ts:107`（10 ms）、`test/card-role-r1.test.ts:117,508`（100／20 ms）及 `test/team-turn.test.ts:786,1295,1322,1352,1363,1463`（100 ms）已有可控時鐘，短期限本身不依賴 runner 速度。
+
+**超過 100 ms 的候選（2026-12-09，僅列為後續）：**
+
+- `test/machine-control-channel.test.ts:220` 的 `timeoutMs` 為 150 ms，`:249`、`:467`、`:527` 均為 120 ms。
+- `test/card-fix-wiring.test.ts:80` 的 `readyTimeoutMs` 為 200 ms。
+- `test/remote-agy-trust.test.ts:179` 的 `readyTimeoutMs` 與 `timeoutMs` 均為 200 ms。
+
+**未驗證項目／下一步：**本卡的 codex-pod 完整測試驗收已完成。執行中的 bridge 未部署或重啟，舊訊息不會補送，Discord／Herdr／CLI 端到端未驗收。後續可另卡在 codex-pod 的 Herdr pane 重複執行完整測試，累積偶發失敗的觀測樣本，並逐項檢查上述候選。
 
 ## ISSUE-246：規劃 coding 角色時看不到候選 Agent 的剩餘額度
 

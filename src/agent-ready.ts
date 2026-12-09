@@ -14,6 +14,9 @@ export interface ReadyDeps {
   /** 送出更新選單的跳過鍵後，等畫面不再是選單的上限（預設 3 秒）與重讀間隔（預設 100 毫秒）。 */
   skipConfirmMs?: number;
   skipConfirmPollMs?: number;
+  /** Optional clock and delay used only to confirm the update menu dismissal. */
+  now?: () => number;
+  sleep?: (ms: number) => Promise<void>;
   /** 訊息裡稱呼被等的 Agent（預設 reviewer；autopick 的 Lead 用 Lead）。 */
   role?: string;
   /** Startup must observe this kind before reporting ready (profile detection can lag). */
@@ -143,15 +146,19 @@ async function skipKnownUpdate(
     skip = { kind: entry.kind, paneId, key: entry.skipKey };
     // 送鍵後立即重讀可能還是舊畫面：多個 codex 同時啟動時，重畫要幾百毫秒（ISSUE-184，2026-11-20 實測 6 個同時啟動有 5 個
     // 立即重讀仍是選單）。在確認窗口內持續重讀，選單消失就繼續；窗口結束仍在才算沒跳過。讀取失敗照舊直接失敗。
-    const confirmDeadline = Date.now() + (deps.skipConfirmMs ?? SKIP_CONFIRM_MS);
+    const now = deps.now ?? Date.now;
+    const sleep =
+      deps.sleep ??
+      ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+    const confirmDeadline = now() + (deps.skipConfirmMs ?? SKIP_CONFIRM_MS);
     const confirmPollMs = deps.skipConfirmPollMs ?? SKIP_CONFIRM_POLL_MS;
     let after = await readScreen();
     while (
       after !== undefined &&
       entry.match.every((text) => after!.includes(text)) &&
-      Date.now() < confirmDeadline
+      now() < confirmDeadline
     ) {
-      await new Promise((resolve) => setTimeout(resolve, confirmPollMs));
+      await sleep(confirmPollMs);
       after = await readScreen();
     }
     // 選單要「整組字樣都還在」才算沒消失：跳過後 codex 會在頂端留下「Update available!」橫幅，
