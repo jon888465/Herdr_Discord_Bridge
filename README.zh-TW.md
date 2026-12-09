@@ -76,6 +76,8 @@ herdr plugin pane open \
 ./scripts/run.sh -rg   # 從 GitHub 重新安裝 main 並啟動
 ```
 
+`run.sh` 的所有後端與模式都需要 `jq`；缺少時印「需要 jq；請先安裝。」並在呼叫 npm、herdr、herdr-core 之前以 exit 1 結束，`--help` 仍可使用。
+
 如果 Herdr server 尚未啟動，`run.sh` 會先自動啟動 headless server 並等待 socket ready，再執行 bridge pane 流程；不需要先手動輸入 `herdr`，也不會停止既有 Herdr server。
 
 Herdr 後端的三種模式固定使用名為 `bridge` 的專用 workspace 之 tab 1；不存在時以專案 cwd 建立並保留 focus，同名多個則拒絕。其他 Agent pane 留在原位置。若其他 workspace 仍有舊 bridge，script 會列出 pane ID 並停止，需先明確搬移或停止舊 bridge，避免兩個 bot 程序同時執行。只替換專用 tab 中明確標示且無 Agent 的 bridge pane，不修改 plugin 設定或 Discord token。

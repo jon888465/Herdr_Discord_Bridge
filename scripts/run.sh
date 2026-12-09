@@ -45,6 +45,8 @@ if [[ "$help_requested" == 1 ]]; then
   usage
   exit 0
 fi
+# Herdr／Core 回應都用 jq 解析；缺少時要在任何 npm／runtime 呼叫與輪詢前停下（ISSUE-247）。
+command -v jq >/dev/null 2>&1 || { echo "需要 jq；請先安裝。" >&2; exit 1; }
 
 # REQ-20261127-hook-install：local build 之後檢查並安裝各 CLI 的 hook（本機與 config 裡的遠端 machine）。
 # 只新增、先備份、已安裝就不動；失敗只回報，不擋啟動。`scripts/run.sh --no-hooks` 可略過；

@@ -34,12 +34,15 @@ function runFixture(
     customDirs?: boolean;
     noConfigFile?: boolean;
     pluginInstall?: "config" | "config+state";
+    noJq?: boolean;
   } = {},
 ) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "run backend "));
   try {
     const bin = path.join(directory, "bin");
     fs.mkdirSync(bin);
+    // 假 CLI 沒有副檔名；固定成 CommonJS，不受上層 "type": "module" 影響。
+    fs.writeFileSync(path.join(bin, "package.json"), '{"type":"commonjs"}');
     fs.mkdirSync(path.join(directory, "scripts"));
     fs.writeFileSync(
       path.join(directory, "scripts/run.sh"),
@@ -147,6 +150,27 @@ process.exit(99);
 `;
     for (const cli of ["herdr", "herdr-core", "npm"])
       fs.writeFileSync(path.join(bin, cli), source, { mode: 0o700 });
+    let searchPath = `${bin}:${process.env.PATH}`;
+    if (settings.noJq) {
+      // 只放 run.sh 需要的工具，整個系統 PATH（可能含 jq）都不帶入。
+      const tools = path.join(directory, "tools");
+      fs.mkdirSync(tools);
+      for (const tool of [
+        "cat", "dirname", "env", "grep", "head",
+        "nohup", "sed", "sleep", "tail",
+      ]) {
+        const found = process.env
+          .PATH!.split(path.delimiter)
+          .map((entry) => path.join(entry, tool))
+          .find((file) => fs.existsSync(file));
+        assert.ok(found, `找不到測試需要的工具 ${tool}`);
+        fs.symlinkSync(found, path.join(tools, tool));
+      }
+      // 假 CLI 靠 node 執行；隔離 PATH 也要能跑起來，零呼叫斷言才驗得到 jq 檢查在所有 CLI 呼叫之前
+      // （PR #460 review F1／F3／F6）。只連結 node 本身，不帶入它所在的目錄（可能也有 jq）。
+      fs.symlinkSync(process.execPath, path.join(tools, "node"));
+      searchPath = `${bin}:${tools}`;
+    }
     const result = spawnSync(
       "/bin/bash",
       [path.join(directory, "scripts/run.sh"), ...args],
@@ -161,7 +185,7 @@ process.exit(99);
           HC_SOCKET: undefined,
           HC_SESSION: undefined,
           ...settings.env,
-          PATH: `${bin}:${process.env.PATH}`,
+          PATH: searchPath,
           TEST_CONFIG: configDir,
           TEST_CALLS: log,
           TEST_SCENARIO: scenario,
@@ -170,7 +194,11 @@ process.exit(99);
         timeout: 16000,
       },
     );
-    assert.equal(result.error, undefined, result.error?.message);
+    assert.equal(
+      result.error,
+      undefined,
+      `run.sh 子程序失敗：${result.error?.message} status=${result.status}\nstdout: ${result.stdout?.slice(-2000)}\nstderr: ${result.stderr?.slice(-2000)}`,
+    );
     const calls = fs
       .readFileSync(log, "utf8")
       .trim()
@@ -316,7 +344,7 @@ for (const args of [
 ])
   test(`run.sh 拒絕 ${args.join(" ")} 且零副作用`, () => {
     const result = runFixture(args);
-    assert.equal(result.status, 2);
+    assert.equal(result.status, 2, result.stderr);
     assert.match(
       result.stderr,
       /Usage: scripts\/run.sh \[--herdr\|--core\] \[-r\|-rg\]/,
@@ -326,7 +354,7 @@ for (const args of [
 for (const flag of ["--help", "-h"])
   test(`run.sh ${flag} 零副作用`, () => {
     const result = runFixture([flag]);
-    assert.equal(result.status, 0);
+    assert.equal(result.status, 0, result.stderr);
     assert.match(result.stdout, /Backend defaults to --herdr/);
     assert.deepEqual(result.calls, []);
   });
@@ -342,7 +370,7 @@ for (const [args, customDirs] of [
       customDirs,
       env: { HERDR_DISCORD_BOT_TOKEN: fakeEnvironmentToken },
     });
-    assert.equal(result.status, 1);
+    assert.equal(result.status, 1, result.stderr);
     assert.match(result.stderr, /Core bridge config not found: /);
     assert.ok(
       result.stderr.includes(path.join(result.configDir, "config.json")),
@@ -407,7 +435,7 @@ for (const [pluginInstall, args] of [
       customDirs: true,
       pluginInstall,
     });
-    assert.equal(result.status, 1);
+    assert.equal(result.status, 1, result.stderr);
     const home = result.home;
     const pluginConfigDir = `${home}/.config/herdr/plugins/config/herdr-discord-bridge`;
     const pluginStateDir = `${home}/.local/state/herdr/plugins/herdr-discord-bridge`;
@@ -445,7 +473,7 @@ test("herdr status server 在第一行之後還有大量輸出時，仍判定伺
 
 test("Core 未 build 時提示 -r 且零 CLI 呼叫", () => {
   const result = runFixture(["--core"], "running", false);
-  assert.equal(result.status, 1);
+  assert.equal(result.status, 1, result.stderr);
   assert.match(result.stderr, /--core -r/);
   assert.deepEqual(result.calls, []);
 });
@@ -467,7 +495,7 @@ test("Core 明確未啟動才 start 一次", () => {
 for (const scenario of ["permission", "incompatible", "bad-status"])
   test(`Core ${scenario} 不可當未啟動`, () => {
     const result = runFixture(["--core"], scenario);
-    assert.equal(result.status, 1);
+    assert.equal(result.status, 1, result.stderr);
     assert.equal(
       result.calls.some((call) => call.args.includes("start")),
       false,
@@ -480,7 +508,7 @@ for (const scenario of ["permission", "incompatible", "bad-status"])
 for (const scenario of ["existing", "compact"])
   test(`Core ${scenario} 同專案 bridge 拒絕且不關資源`, () => {
     const result = runFixture(["--core"], scenario);
-    assert.equal(result.status, 1);
+    assert.equal(result.status, 1, result.stderr);
     assert.match(result.stderr, /t8/);
     assert.equal(
       result.calls.some((call) => ["run", "kill", "rm"].includes(call.args[0])),
@@ -495,7 +523,7 @@ for (const scenario of ["existing", "compact"])
   });
 test("Core 同專案 bridge terminal 的程式已結束（keep 留下 shell）時視為 stale 並拒絕", () => {
   const result = runFixture(["--core"], "stale");
-  assert.equal(result.status, 1);
+  assert.equal(result.status, 1, result.stderr);
   assert.match(result.stderr, /Stale Core bridge terminal t8: .*now runs bash/);
   assert.match(result.stderr, /herdr-core kill t8/);
   assert.equal(
@@ -522,7 +550,7 @@ for (const scenario of ["finished", "other-project"])
 for (const scenario of ["bad-list", "bad-run"])
   test(`Core ${scenario} 回應不完整明確失敗`, () => {
     const result = runFixture(["--core"], scenario);
-    assert.equal(result.status, 1);
+    assert.equal(result.status, 1, result.stderr);
     if (scenario === "bad-list")
       assert.equal(
         result.calls.some((call) => call.args[0] === "run"),
@@ -533,7 +561,7 @@ for (const scenario of ["bad-list", "bad-run"])
 test("Core readiness 等待有界，未就緒不 run 且只 start 一次", () => {
   const started = Date.now();
   const result = runFixture(["--core"], "never-ready");
-  assert.equal(result.status, 1);
+  assert.equal(result.status, 1, result.stderr);
   assert.match(result.stderr, /within 10 seconds/);
   assert.ok(Date.now() - started < 13000);
   assert.equal(
@@ -605,8 +633,36 @@ for (const field of ["HERDR_DISCORD_BOT_TOKEN", "DISCORD_BOT_TOKEN"])
     const result = runFixture(["--core"], "running", true, {
       env: { [field]: "fake-env-secret" },
     });
-    assert.equal(result.status, 1);
+    assert.equal(result.status, 1, result.stderr);
     assert.match(result.stderr, /Core 模式需把 token 放在 config 檔/);
     assert.deepEqual(result.calls, []);
     assert.doesNotMatch(result.stderr, /fake-env-secret/);
+  });
+
+for (const args of [
+  [],
+  ["-r"],
+  ["-rg"],
+  ["--herdr"],
+  ["--core"],
+  ["--core", "-r"],
+])
+  test(`缺 jq 時明確報錯且零 CLI 呼叫 ${args.join(" ") || "default"}`, () => {
+    const result = runFixture(args, "stopped", true, { noJq: true });
+    assert.equal(result.status, 1, result.stderr);
+    assert.match(result.stderr, /需要 jq；請先安裝/);
+    assert.deepEqual(result.calls, []);
+    assert.equal(result.childEnv, undefined);
+  });
+for (const [args, status] of [
+  [["--help"], 0],
+  [["-h"], 0],
+  [["--bogus"], 2],
+  [["--core", "-rg"], 2],
+] as const)
+  test(`缺 jq 不改變 help／無效參數的退出碼 ${args.join(" ")}`, () => {
+    const result = runFixture([...args], "running", true, { noJq: true });
+    assert.equal(result.status, status, result.stderr);
+    assert.doesNotMatch(result.stderr, /需要 jq/);
+    assert.deepEqual(result.calls, []);
   });

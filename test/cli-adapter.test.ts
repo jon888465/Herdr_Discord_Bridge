@@ -71,7 +71,9 @@ for (const [name, render] of [
   ["boxed", grokBox],
   ["unboxed", grokPlain],
 ] as const) {
-  test(`Grok ${name} turn survives timestamps and wrapped markers`, async () => {
+  // 期限 10 ms（200 是讀取行數）。用注入的時鐘，結果不依賴機器速度。
+  for (const elapsed of [9, 10])
+  test(`Grok ${name} turn survives timestamps and wrapped markers (${elapsed} ms of 10)`, async () => {
     const { runTeamTurn } = await import("../src/team-turn.js");
     const agent = {
       pane_id: "p",
@@ -82,9 +84,17 @@ for (const [name, render] of [
       agent_status: "idle" as const,
     };
     let output = grokBox("old answer");
+    let now = 0;
+    const clock = {
+      now: () => now,
+      sleep: async (ms: number) => {
+        now += ms;
+      },
+    };
     const port = {
       readAgent: async () => output,
       promptAgent: async (_target: string, prompt: string) => {
+        now += elapsed;
         const begin = prompt.match(/BRIDGE_BEGIN_[a-f0-9]+/)![0];
         const end = prompt.match(/BRIDGE_END_[a-f0-9]+/)![0];
         output = render(
@@ -94,10 +104,11 @@ for (const [name, render] of [
       waitAgent: async () => agent,
       listAgentsWithWorkspaceNames: async () => [agent],
     };
-    assert.equal(
-      (await runTeamTurn(agent, "probe", port, 10, 200)).text,
-      "GROK_ADAPTER_OK",
-    );
+    const turn = runTeamTurn(agent, "probe", port, 10, 200, {
+      promptRetry: { clock },
+    });
+    if (elapsed < 10) assert.equal((await turn).text, "GROK_ADAPTER_OK");
+    else await assert.rejects(turn, /no verified completion/);
   });
 }
 

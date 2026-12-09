@@ -1,4 +1,4 @@
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import type { Card } from "../src/card.js";
 import type { AgentStartPort } from "../src/agent-start.js";
@@ -347,12 +347,28 @@ test("findings, downgrades and the per-criterion results of a usable reply are c
 
 const working = (status: string) => reviewer({ agent_status: status });
 
-test("an Agent that is still starting up (working) is waited for until it is idle, and then the review goes on with the fresh record", async () => {
-  const { deps, log } = setup({
+/** 用受控時鐘跑啟動等待（setup 的期限 60 ms、間隔 5 ms），結果不依賴機器速度。 */
+async function runWithClock(t: TestContext, { deps, log }: Setup) {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+  let settled = false;
+  const run = runCardReview(deps, input()).finally(() => {
+    settled = true;
+  });
+  for (let step = 0; step < 100 && !settled; step++) {
+    await new Promise((resolve) => setImmediate(resolve));
+    t.mock.timers.tick(5);
+  }
+  assert.ok(settled, `啟動等待沒有結束；最後的呼叫：${log.slice(-10).join(", ")}`);
+  return run;
+}
+
+test("an Agent that is still starting up (working) is waited for until it is idle, and then the review goes on with the fresh record", async (t) => {
+  const run = setup({
     start: () => working("working"),
     listing: [[working("working")], [working("working")], [working("idle")]],
   });
-  const result = await runCardReview(deps, input());
+  const { log } = run;
+  const result = await runWithClock(t, run);
   assert.ok(result.ok, result.ok ? "" : result.error);
   assert.equal(result.ok && result.batch.verdict, "pass");
   assert.ok(log.includes("runTurn"));
@@ -360,12 +376,13 @@ test("an Agent that is still starting up (working) is waited for until it is idl
   assert.ok(log.includes("pane.close"));
 });
 
-test("an Agent whose status is still unknown right after start is waited for too", async () => {
-  const { deps, log } = setup({
+test("an Agent whose status is still unknown right after start is waited for too", async (t) => {
+  const run = setup({
     start: () => working("unknown"),
     listing: [[working("idle")]],
   });
-  const result = await runCardReview(deps, input());
+  const { log } = run;
+  const result = await runWithClock(t, run);
   assert.equal(result.ok && result.batch.verdict, "pass");
   assert.ok(log.includes("runTurn"));
 });
@@ -376,12 +393,13 @@ test("an Agent that is already idle is not polled at all", async () => {
   assert.equal(log.includes("listAgents"), false);
 });
 
-test("an Agent that turns out to be blocked while starting stops the wait at once, naming start-up prompts as the usual cause", async () => {
-  const { deps, log } = setup({
+test("an Agent that turns out to be blocked while starting stops the wait at once, naming start-up prompts as the usual cause", async (t) => {
+  const run = setup({
     start: () => working("working"),
     listing: [[working("working")], [working("blocked")]],
   });
-  const result = await runCardReview(deps, input());
+  const { log } = run;
+  const result = await runWithClock(t, run);
   assert.ok(result.ok);
   assert.equal(result.ok && result.batch.verdict, "inconclusive");
   const reason = result.ok ? (result.inconclusiveReason ?? "") : "";
@@ -391,12 +409,13 @@ test("an Agent that turns out to be blocked while starting stops the wait at onc
   assert.equal(log.includes("pane.close"), false);
 });
 
-test("an Agent that never becomes idle in time gives inconclusive with its last status, not a guess about trust prompts", async () => {
-  const { deps, log } = setup({
+test("an Agent that never becomes idle in time gives inconclusive with its last status, not a guess about trust prompts", async (t) => {
+  const run = setup({
     start: () => working("working"),
     listing: [[working("working")]],
   });
-  const result = await runCardReview(deps, input());
+  const { log } = run;
+  const result = await runWithClock(t, run);
   assert.ok(result.ok);
   assert.equal(result.ok && result.batch.verdict, "inconclusive");
   const reason = result.ok ? (result.inconclusiveReason ?? "") : "";
@@ -407,12 +426,30 @@ test("an Agent that never becomes idle in time gives inconclusive with its last 
   assert.ok(log.includes("pane.close"));
 });
 
-test("a reviewer pane that disappears while it is being waited for is reported, and the close is still attempted", async () => {
-  const { deps, log } = setup({
+for (const [idleAt, verdict] of [
+  [12, "pass"],
+  [13, "inconclusive"],
+] as const)
+  test(`the start-up wait boundary: idle on listing ${idleAt} gives ${verdict}`, async (t) => {
+    const run = setup({
+      start: () => working("working"),
+      listing: [
+        ...Array.from({ length: idleAt - 1 }, () => [working("working")]),
+        [working("idle")],
+      ],
+    });
+    const result = await runWithClock(t, run);
+    assert.equal(result.ok && result.batch.verdict, verdict);
+    assert.equal(run.log.filter((entry) => entry === "listAgents").length, 12);
+  });
+
+test("a reviewer pane that disappears while it is being waited for is reported, and the close is still attempted", async (t) => {
+  const run = setup({
     start: () => working("working"),
     listing: [[]],
   });
-  const result = await runCardReview(deps, input());
+  const { log } = run;
+  const result = await runWithClock(t, run);
   assert.ok(result.ok);
   assert.equal(result.ok && result.batch.verdict, "inconclusive");
   assert.match(result.ok ? (result.inconclusiveReason ?? "") : "", /不見|消失|不在/);
