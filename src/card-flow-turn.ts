@@ -4,6 +4,7 @@
 // 不回退到本機、前回合 session 或 Herdr agent_session。
 
 import type { AgentRecord } from "./types.js";
+import type { OrchestrationPort } from "./team-orchestration.js";
 import type { TeamTurnContext, runTeamTurn } from "./team-turn.js";
 
 type TeamTurnResult = Awaited<ReturnType<typeof runTeamTurn>>;
@@ -49,12 +50,13 @@ export interface CardFlowTurnDeps {
   runTeamTurn: (
     agent: AgentRecord,
     prompt: string,
-    herdr: never,
+    herdr: OrchestrationPort,
     timeoutMs: number,
     lines: number,
     context: TeamTurnContext,
   ) => Promise<TeamTurnResult>;
-  herdr: unknown;
+  /** 與 runTeamTurn 相同的 Herdr 型別：正式接線與測試替身都受型別檢查（PR #464 review F8）。 */
+  herdr: OrchestrationPort;
   outputLines: number;
   resolvers: CodexSessionResolvers;
   /** 其餘 context（hookFinal、onReportResend、beforePromptAttempt 等），依 agent 產生。 */
@@ -66,7 +68,7 @@ export function makeCardFlowRunTurn(deps: CardFlowTurnDeps) {
     const turn = await deps.runTeamTurn(
       agent,
       prompt,
-      deps.herdr as never,
+      deps.herdr,
       timeoutMs,
       deps.outputLines,
       {
