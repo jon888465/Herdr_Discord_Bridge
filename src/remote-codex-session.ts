@@ -11,13 +11,16 @@ const ROLLOUT_NAME = /^rollout-.*-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{
 const SLACK_MS = 5000;
 
 // $1 nonce、$2 回合開始到現在的秒數。只看 $CODEX_HOME（預設 ~/.codex）/sessions 底下最近寫入、小於 64 MiB 的 rollout，
-// 含 nonce 的才輸出；候選檔超過 200 個（掃描被截斷）輸出一行 T、輸出超過 20 行也視為截斷，呼叫端一律當作「不明」
+// 含 nonce 的才輸出；候選檔超過 200 個（掃描被截斷）輸出一行 T、輸出超過 20 行也視為截斷；目錄遍歷（`find`）或候選檔讀取（`grep`／`head`）出錯輸出一行 E，呼叫端一律當作「不明」
 // （截斷可能藏著第二個 session，不能採用所見的唯一結果）；第一行含 `"subagent"` 的標 S（子 agent），其餘標 R。sessions 是符號連結就當作沒有。
 export const CODEX_SESSION_SCRIPT =
   'd="${CODEX_HOME:-$HOME/.codex}/sessions"; [ -d "$d" ] && [ ! -L "$d" ] || exit 0; m=$(( ($2 + 59) / 60 + 1 )); ' +
-  `find "$d" -maxdepth 4 -type f -name 'rollout-*.jsonl' -mmin "-$m" -size -65536k 2>/dev/null | head -n 201 | ` +
-  '{ n=0; while IFS= read -r f; do n=$((n+1)); if [ "$n" -gt 200 ]; then echo T; break; fi; grep -q -F -- "$1" "$f" 2>/dev/null || continue; ' +
-  `if head -n 1 -- "$f" 2>/dev/null | head -c 65536 | grep -q -F '"subagent"'; then s=S; else s=R; fi; ` +
+  `list=$(find "$d" -maxdepth 4 -type f -name 'rollout-*.jsonl' -mmin "-$m" -size -65536k 2>/dev/null) || { echo E; exit 0; }; ` +
+  'printf \'%s\\n\' "$list" | head -n 201 | ' +
+  '{ n=0; while IFS= read -r f; do [ -n "$f" ] || continue; n=$((n+1)); if [ "$n" -gt 200 ]; then echo T; break; fi; ' +
+  'grep -q -F -- "$1" "$f" 2>/dev/null; rc=$?; if [ "$rc" -eq 1 ]; then continue; elif [ "$rc" -ne 0 ]; then echo E; break; fi; ' +
+  `l=$(head -n 1 -- "$f" 2>/dev/null) || { echo E; break; }; ` +
+  `if printf '%s' "$l" | head -c 65536 | grep -q -F '"subagent"'; then s=S; else s=R; fi; ` +
   'printf \'%s %s\\n\' "$s" "${f##*/}"; done; } | head -n 21';
 
 /**
@@ -43,7 +46,7 @@ export async function findRemoteCodexSession(
   }
   const real = new Set<string>();
   const lines = stdout.split("\n").filter(Boolean);
-  if (lines.length > 20 || lines.includes("T")) return undefined;
+  if (lines.length > 20 || lines.includes("T") || lines.includes("E")) return undefined;
   for (const line of lines) {
     const flag = line[0];
     if (!line || line[1] !== " " || (flag !== "R" && flag !== "S")) continue;

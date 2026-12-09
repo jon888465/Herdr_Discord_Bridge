@@ -2,7 +2,7 @@
 import test, { type TestContext } from "node:test";
 import { equal, deepEqual as eq } from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdir, mkdtemp, realpath, rename, rm, symlink, utimes, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, realpath, rename, rm, symlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CODEX_SESSION_SCRIPT, findRemoteCodexSession } from "../src/remote-codex-session.js";
@@ -119,4 +119,20 @@ test("a truncation marker or more than 20 output lines is unknown even with exac
   eq(await run(line), { kind: "id", value: ID(6) });
   equal(await run(`${line}T\n`), undefined);
   equal(await run(`${line}${`S ${rollout(ID(7))}\n`.repeat(20)}`), undefined);
+});
+
+test("an error marker from the remote scan is unknown even with exactly one real session", async () => {
+  const exec: RemoteExec = async () => ({ code: 0, stdout: `R ${rollout(ID(6))}\nE\n` });
+  equal(await findRemoteCodexSession(exec, NONCE, Date.now() - 1000), undefined);
+});
+
+test("real sh: an unreadable candidate file makes the scan unknown even when another rollout matches", async (t) => {
+  if (process.getuid?.() === 0) return t.skip("root can read everything");
+  const { day, exec, put, usable } = await pod(t);
+  if (!usable) return;
+  await put(ID(6), meta());
+  await put(ID(7), meta());
+  await chmod(join(day, rollout(ID(7))), 0o000);
+  t.after(() => chmod(join(day, rollout(ID(7))), 0o600));
+  equal(await findRemoteCodexSession(exec, NONCE, Date.now() - 1000), undefined);
 });
