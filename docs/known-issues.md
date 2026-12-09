@@ -1680,7 +1680,7 @@
 
 ## ISSUE-172：CI 偶發失敗：`F7: concurrent writers keep both entries`（remote agy 信任並行寫入）
 
-更新日期：2026-11-26。狀態：**重新開啟／待調查**（偶發，2026-11-19 與 2026-11-26 各一次；第二次留下診斷線索，原因仍未確認）。
+更新日期：2026-12-09。狀態：**重新開啟／待調查**（偶發，2026-11-19、2026-11-26、2026-12-09 各一次；第二、三次留下診斷線索，原因仍未確認）。
 
 **症狀（2026-11-19，GitHub Actions，ubuntu-latest、Node 22）：**純文件 PR 的 CI 在 `test/remote-agy-trust.test.ts` 的 `F7: concurrent writers keep both entries` 失敗：兩個並行的 `editRemoteAgyTrust`（用真的 sh 與 `mkdir` 鎖）寫入後，設定檔的 `trustedWorkspaces` 只剩一筆（預期兩筆，少了其中一個目錄），斷言 `deepStrictEqual`。同一次執行的 macOS 通過。最近 30 次 CI 只有這一次不是成功，所以是偶發。該 PR 只改文件，與這次的程式無關。
 
@@ -1696,6 +1696,8 @@
 **判讀（推論，未驗證）：**兩個寫入者的「讀取、比對雜湊、寫入」時間區間重疊卻都成功，表示它們沒有互斥——不是 ISSUE-143 F9 那種「過期鎖被兩個等待者同時回收」（這個測試沒有製造過期的鎖，而且兩者根本沒有等待），比較像是鎖的取得（`mkdir`）在這次的時序下沒有排他，或雜湊檢查與覆寫之間有可被插入的空隙（check-then-write 沒有被鎖保護到）。**這比第一次的猜測更偏向腳本的真缺陷，但我沒有讀腳本去確認，也沒有重現。**
 **影響（若是真缺陷）：**遠端 machine 上同時有兩張卡寫 agy 信任設定時，其中一筆可能被覆蓋掉，agy 在那個目錄會停在信任提示；這與 ISSUE-143 F9 的已知限制同類，但觸發條件更寬（不需要過期的鎖）。
 **CI 處理：**重跑 CI 的權限（個人存取權杖）不夠，這次以推新 commit（本次的紀錄更新）觸發重跑。
+**第三次（2026-12-09 07:11 UTC，GitHub Actions ubuntu-latest、Node 22，PR #464 head `44e19ad`）：**只改文件的 commit 觸發的 CI 在同一個測試失敗；同一 PR 前一個 head `d8b47d1` 的 CI 兩平台都通過，這個 PR 沒有改 `test/remote-agy-trust.test.ts` 或對應程式。診斷輸出：`results=[true,true]`，兩個寫入者都回報成功，但結果只剩一筆（`acme__repo__bbbbbbbbbb`），缺 `acme__repo__6aa2db3c25`。時序：w0 讀取 +0..+10 ms、w1 讀取 +2..+13 ms，兩者讀到同一 hash `f643c1de`；w0 寫入（expect=`f643c1de`）+10..+71 ms、w1 寫入（expect=`f643c1de`）+13..+73 ms，兩者都 code=0。也就是兩個寫入都以相同的預期 hash 成功，後寫者覆蓋了先寫者，比對後寫入的保護沒有擋下並行寫入。根因仍未確認（推測：鎖或 hash 比對與實際寫入之間不是原子的）。
+
 **下一步：**讀 `editRemoteAgyTrust` 的 sh 腳本與 `mkdir` 鎖，對照上面兩個寫入者的時序，判斷互斥為何沒成立；用這次的時序（兩邊都在 +0..+10ms 內讀、+8..+10ms 起寫）設計能穩定重現的測試；在那之前狀態維持待調查，**不要把它當成「重跑就好」**。
 
 ## ISSUE-171：遠端 machine 不能擔任 implement／fixer（寫入角色）
