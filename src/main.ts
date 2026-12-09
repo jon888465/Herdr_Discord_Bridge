@@ -168,6 +168,7 @@ import {
   findCodexSessionByNonce,
 } from "./response-stream.js";
 import { findRemoteCodexSession } from "./remote-codex-session.js";
+import { codexSessionFinderFor, makeCardFlowRunTurn, type CodexSessionResolvers } from "./card-flow-turn.js";
 import { AgentPool, type AgentProfile } from "./agent-pool.js";
 import {
   cancelDiscussion,
@@ -1037,19 +1038,16 @@ export async function handleCommand(
                       input,
                     ),
                   ),
-                runTurn: async (agent, prompt, timeoutMs) => {
-                  const turn = await runTeamTurn(
-                    agent,
-                    prompt,
-                    runtime.herdr,
-                    timeoutMs,
-                    runtime.config.outputLines,
-                    {
+                runTurn: makeCardFlowRunTurn({
+                  runTeamTurn,
+                  herdr: runtime.herdr,
+                  outputLines: runtime.config.outputLines,
+                  resolvers: cardCodexResolvers(runtime.herdr),
+                  baseContext: (agent) => ({
                       hookFinal: createTurnHookFinal(
                         runtime.config.hookTransport,
                         hookEvents,
                       ),
-                      observeSession: true,
                       onReportResend: cardReportResendRecorder(
                         card.id,
                         "fix",
@@ -1081,10 +1079,8 @@ export async function handleCommand(
                             },
                           }
                         : {}),
-                    },
-                  );
-                  return { state: turn.state, text: turn.text, ...(turn.session ? { session: turn.session } : {}) };
-                },
+                  }),
+                }),
                 state: (cwd) => worktreeState(defaultExec, cwd),
                 changedFiles: (cwd, from, to) =>
                   changedFilesBetween(defaultExec, cwd, from, to),
@@ -1147,19 +1143,16 @@ export async function handleCommand(
                       input,
                     ),
                   ),
-                runTurn: async (agent, prompt, timeoutMs) => {
-                  const turn = await runTeamTurn(
-                    agent,
-                    prompt,
-                    runtime.herdr,
-                    timeoutMs,
-                    runtime.config.outputLines,
-                    {
+                runTurn: makeCardFlowRunTurn({
+                  runTeamTurn,
+                  herdr: runtime.herdr,
+                  outputLines: runtime.config.outputLines,
+                  resolvers: cardCodexResolvers(runtime.herdr),
+                  baseContext: (agent) => ({
                       hookFinal: createTurnHookFinal(
                         runtime.config.hookTransport,
                         hookEvents,
                       ),
-                      observeSession: true,
                       onReportResend: cardReportResendRecorder(
                         card.id,
                         "review",
@@ -1189,10 +1182,8 @@ export async function handleCommand(
                             },
                           }
                         : {}),
-                    },
-                  );
-                  return { state: turn.state, text: turn.text, ...(turn.session ? { session: turn.session } : {}) };
-                },
+                  }),
+                }),
                 fingerprint: (cwd) => worktreeFingerprint(defaultExec, cwd),
               },
             },
@@ -2375,6 +2366,26 @@ export function remoteReviewInjection(herdr: HerdrClient): { remote?: RemoteRevi
   return { remote };
 }
 
+/**
+ * ISSUE-175：依實際執行 agent 的 machine 查 codex session 的 resolver（task、PR reviewer、PR fixer 共用）。
+ * 遠端查詢只用 reviewer 等級的 exec（remoteReviewDeps：machine 設定＋唯讀 SSH），不需要 `write: true`。
+ */
+export function cardCodexResolvers(
+  herdr: HerdrClient,
+  buildDeps: (hub: HerdrHub) => Pick<RemoteReviewDeps, "machine" | "exec"> = remoteReviewDeps,
+): CodexSessionResolvers {
+  return {
+    machineOf: machineOfActor,
+    findLocal: findCodexSessionByNonce,
+    hasRemote: () => herdr instanceof HerdrHub,
+    findRemote: async (machine, nonce, since) => {
+      const deps = buildDeps(herdr as HerdrHub);
+      const config = deps.machine(machine);
+      return config ? findRemoteCodexSession(deps.exec(config), nonce, since) : undefined;
+    },
+  };
+}
+
 /** 遠端 reviewer 讀當下清單，不用斷線快取；本機走原本的路徑。 */
 export function liveAgentList(herdr: HerdrClient, agent: AgentRecord): Promise<AgentRecord[]> {
   const machine = machineOfActor(agent);
@@ -2584,17 +2595,7 @@ async function startTeamTask(
       ...(coding && remoteReviewers.length ? { remoteReviewers } : {}),
       ...(remoteRoles.length ? { remoteRoles } : {}),
       // ISSUE-175：遠端 codex 的 rollout 在遠端機器上，本機找不到，作者／reviewer 的 session 會變成「不明」而讓獨立審查失敗。
-      findCodexSession: async (worker, nonce, since) => {
-        const machine = machineOfActor(worker);
-        if (machine === "local" || !(runtime.herdr instanceof HerdrHub)) return findCodexSessionByNonce(nonce, since);
-        try {
-          const deps = remoteWriteDeps(runtime.herdr);
-          const config = deps.machine(machine);
-          return config ? await findRemoteCodexSession(deps.exec(config), nonce, since) : undefined;
-        } catch {
-          return undefined;
-        }
-      },
+      findCodexSession: (worker, nonce, since) => codexSessionFinderFor(cardCodexResolvers(runtime.herdr), worker)(nonce, since),
       ...(roleSnapshot
         ? {
             roleSnapshot,

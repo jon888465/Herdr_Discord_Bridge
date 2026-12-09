@@ -1587,7 +1587,7 @@
 
 ## ISSUE-175：遠端 codex 當作者時，「獨立審查」因作者 session 身分不明而失敗，整個 task 被標 failed
 
-更新日期：2026-12-08。狀態：**重新開啟（部分）**：遠端 codex 當**卡片 PR 階段的 reviewer** 實測失敗（2026-12-08，見下方「遠端 codex 當 PR reviewer 實測」），待修。遠端 codex 當 implement 作者的部分維持已驗收（2026-11-19，devbox 的 codex，獨立審查閘門通過一次）。先前：已驗收（未驗收項目含遠端 codex 當 reviewer）；更早：已修正、待驗收。根因已由讀碼與 devbox 唯讀檢查確認，沒有另外做實機重現。
+更新日期：2026-12-09。狀態：**已修正、待驗收**（遠端 codex 當卡片 PR 階段 reviewer 的部分：原始碼已修、本機測試通過，**尚未部署重啟、尚未用沙盒卡實機驗收**，見下方「PR reviewer 接線修正（2026-12-09）」）。先前 2026-12-08：重新開啟（部分），遠端 codex 當**卡片 PR 階段的 reviewer** 實測失敗（見下方「遠端 codex 當 PR reviewer 實測」）。遠端 codex 當 implement 作者的部分維持已驗收（2026-11-19，devbox 的 codex，獨立審查閘門通過一次）。先前：已驗收（未驗收項目含遠端 codex 當 reviewer）；更早：已修正、待驗收。根因已由讀碼與 devbox 唯讀檢查確認，沒有另外做實機重現。
 
 **使用者可見症狀（2026-11-19，第九次實機驗收，devbox 的 codex 當 implement 作者）：**implement 成功、正式驗收也通過，但 `review-independent-session` 失敗：「unknown author identity cannot establish an independent review」，task 整體 `failed`：「one or more Assignments failed; synthesis is partial; no passing review for the current version」。Lead 的收尾說「作者紀錄缺少 known session 身分，無法證明 reviewer 與作者為獨立 session」。
 
@@ -1619,10 +1619,24 @@
 
 **遠端 codex 當 PR reviewer 實測（2026-12-08，本機 macOS、bridge 03:07 UTC 部署的 `116ffc4`；遠端 machine `wubuntu`；卡 `REQ-20261208-issue243-readonly-notify`，PR #454）：失敗，1 次。**
 - 卡片 `roles.reviewer: wubuntu:codex`。05:46:59 UTC wubuntu 上的 codex reviewer 啟動並回了一次 Stop，bridge 隨即拒絕：「reviewer 的 session 不明，無法確認與作者是不同 session，不採用這次 review」，loop 以「遠端 review 失敗：review 中斷」停下（05:47:23），PR 階段的 review 沒有進行。
-- 讀碼確認：這個訊息來自 `src/card-review-flow.ts` 的 `assertIndependentSessions`，只看 reviewer pane 的 `agent_session`。依 ISSUE-088，codex 的 `agent_session` 不可信、Herdr 也常常沒有值，所以遠端 codex reviewer 一定過不了。對照遠端 fixer（`src/card-fix-remote.ts` 的 `independentFixerSession`）：codex 會先送一個探測回合（nonce），用觀察到的 session 判斷；PR reviewer 路徑沒有這一步。task 內的遠端 codex review／verify 與本次無關，未另外實測。
-- 改卡片 `roles.reviewer` 為本機 codex 後重跑 `card loop`（05:49:55）**無效**，仍派到 wubuntu 的 codex 並以同一原因停下：PR 階段的角色取自 task 開始時凍結的角色快照（`src/card-review-wiring.ts` 的 `reviewCardPullRequest`），已開始的 task 改卡片 `roles` 不會生效。該 PR 改由人工 review 後合併（PR #454）。開卡時不要把遠端 codex 指定為 PR reviewer，直到本項修正。
+- 當時的推論（**2026-12-09 更正：以下兩項推論都是錯的，只保留「實測」的失敗事實**）：我們當時讀碼後推論 reviewer「只看 reviewer pane 的 `agent_session`」且「PR reviewer 沒有探測回合」，並以「遠端 fixer 可用」對照；實際上 reviewer 路徑有探測回合與 nonce，真正根因是 `runTurn` 沒接遠端查詢，見下方「PR reviewer 接線修正」，遠端 fixer 可用也不成立。拒絕訊息來自 `src/card-review-flow.ts` 的 `assertIndependentSessions`；依 ISSUE-088，codex 的 `agent_session` 不可信，所以遠端 codex reviewer 過不了這一關（這部分與實測一致）。task 內的遠端 codex review／verify 與本次無關，未另外實測。
+- 改卡片 `roles.reviewer` 為本機 codex 後重跑 `card loop`（05:49:55）**無效**，仍派到 wubuntu 的 codex 並以同一原因停下：PR 階段的角色取自 task 開始時凍結的角色快照（`src/card-review-wiring.ts` 的 `reviewCardPullRequest`），已開始的 task 改卡片 `roles` 不會生效。該 PR 改由人工 review 後合併（PR #454）。開卡時不要把遠端 codex 指定為 PR reviewer，直到本項修正（此建議只適用於尚未部署 2026-12-09 修正的 bridge；部署後仍待實機驗收）。
 - codex-pod 的 codex 同樣是遠端 codex，從程式推論會以同一原因失敗（未實測）。
-- 下一步：在遠端 PR reviewer 路徑比照 fixer 加上 codex 的 nonce 探測，或改用 ISSUE-175 的遠端 rollout nonce 搜尋取得 reviewer session；修正後以遠端 codex 當 reviewer 的卡片實機驗收。
+- 下一步：已於 2026-12-09 修正原始碼（見下方「PR reviewer 接線修正」），待部署重啟與實機驗收。
+
+**PR reviewer 接線修正（2026-12-09，已實作於原始碼；未部署、未實機驗收）：**
+- **根因（讀碼確認）：**PR 階段 reviewer 與 fixer 的 `runTurn`（修正前：`src/main.ts` 約 1040–1087 行為 fixer、約 1150–1195 行為 reviewer）傳給 `runTeamTurn` 的 context 都沒有 `findCodexSession`，所以 `src/team-turn.ts:293-295` 退回只查本機 `~/.codex/sessions` 的 `findCodexRolloutByNonce`；遠端 codex 的 rollout 在遠端，探測回合（`src/card-review-flow.ts:361-370`）與 review 回合（`card-review-flow.ts:454`）的 session 都是空的，`assertIndependentSessions`（`card-review-flow.ts:139-141`）拒絕。整個 `src/` 只有 task 路徑（`src/main.ts` 的 `findCodexSession`）接了遠端搜尋。2026-12-08 PR #454 的失敗就是這一條，**歷史紀錄保留，上方「實測」段不改**。
+- **更正 2026-12-08 的推論：**「遠端 fixer 路徑可用」不成立：遠端 fixer（`src/card-fix-remote.ts` 的 `independentFixerSession`）與 PR reviewer 共用同一種只查本機的 `runTurn`，遠端 codex fixer 從程式判斷同樣會失敗；2026-11-19 devbox 的 codex fixer 成功發生在 `independentFixerSession`（#435，2026-12-03）加入之前的舊路徑，不能當作它可用的證據。本卡只聚焦 PR reviewer，但因為兩者共用接線，fixer 的 `runTurn` 一併換成同一個函式（沒有另外擴充 fixer 行為）；**遠端 codex fixer 沒有實機證據**，未驗。
+- **修正：**新增 `src/card-flow-turn.ts`：`codexSessionFinderFor(resolvers, agent)` 依 `machineOfActor(agent)`（agent 實際所在的 machine）選 resolver：本機查本機 rollout；遠端用 `findRemoteCodexSession`（`src/remote-codex-session.ts`），查不到唯一 session 或任何例外都回傳「不明」，**不回退本機、不用前回合 session、不用 Herdr `agent_session`**；遠端 agent 沒有遠端通道（例如沒有 HerdrHub）時，仍提供「永遠回傳 undefined」的 finder（不能省略，否則 `runTeamTurn` 會自己改查本機）。`makeCardFlowRunTurn` 把它放進 `runTeamTurn` 的 `findCodexSession`，探測與 review 各回合用當回合自己產生的 nonce 獨立查證。`src/main.ts` 的 `cardCodexResolvers` 組裝 resolver（遠端只用 `remoteReviewDeps`：machine 設定＋唯讀 SSH exec，**不需要 `write: true`**，所以只開 reviewer 的 machine 也能查），fixer、PR reviewer、task 三處共用同一個 resolver。本機 codex、遠端非 codex（走 hook／`agent_session`，不進 codex nonce 搜尋）、task 作者與 `assertIndependentSessions` 規則都沒有改。
+- **review round 1 修正（2026-12-09，本機 macOS；未部署、未實機驗收）：**(F1) 遠端搜尋腳本候選檔超過 200 個或輸出超過 20 行時視為截斷，回傳「不明」，不採用所見的唯一結果（`src/remote-codex-session.ts`，`test/remote-codex-session.test.ts` 新增 2 項）。(F2) `test/card-flow-turn.test.ts` 的 reviewer 測試改用真的 `runTeamTurn` 搭配 Herdr 與遠端／本機查詢替身，nonce 由 `runTeamTurn` 自己產生。(F3) `SPEC.md` 把雙回合拒絕規則限定在 PR reviewer，遠端 fixer 只核對探測回合。(F4) 上方歷史推論標明已更正。紅綠：暫時把 `findCodexSession` 改成 `undefined`，`card-flow-turn` 14 項中 5 項失敗，已還原。檢查（2026-12-09，本機 macOS）：`npm run lint` 通過（312 個檔）；完整 `npm test` 2622 項、2621 pass、0 fail、1 skipped。這輪沒有重跑 codex-pod 的完整測試。
+- **review round 2 修正（2026-12-09，本機 macOS；未部署、未實機驗收）：**(F5) 遠端搜尋腳本不再吞掉錯誤：`find` 遍歷失敗、候選檔 `grep`／`head` 讀取失敗輸出 `E`，`findRemoteCodexSession` 視為「不明」（`test/remote-codex-session.test.ts` 新增 2 項，含真的 `sh` 加上一個 chmod 000 的候選檔；暫時拿掉 `E` 判斷，真 `sh` 那項失敗，已還原）。(F6) 上方 2026-12-08 推論段明確標成「當時的推論」並保留實測事實。檢查（2026-12-09）：`test/remote-codex-session.test.ts` 12 項全過；這輪沒有重跑完整 `npm test`。
+- **測試（2026-12-09，本機 macOS；第二輪，修正 review r1–r3）：**`test/card-flow-turn.test.ts` 共 14 項。(1) 經 `makeCardFlowRunTurn` → 真的 `runCardReview`：遠端 codex 兩個回合各用不同 nonce 查到遠端 session 且與作者不同而通過；探測查無 session、探測遠端查詢失敗（不呼叫本機）、探測等於作者、review 回合查無 session、review 回合等於作者，各自拒絕；本機 codex 只走本機查詢；**遠端 codex 沒有遠端通道時，即使本機有看似有效的 session 也拒絕，本機 finder 沒被呼叫（r1）**。(2) `cardCodexResolvers` 正式組裝（r3，SSH 用替身，`machineConfig` 用真的 `HerdrHub`）：沒有 `write: true` 的 reviewer-only machine 可查遠端 rollout；未知 machine 回傳 undefined 且不開 SSH；預設相依（`remoteReviewDeps`）對未知 machine 回傳 undefined；沒有 HerdrHub 時對遠端 codex 回傳永遠「不明」的 finder。(3) 遠端 agy 經正式 `makeCardFlowRunTurn` ＋ 真的 `runTeamTurn`：只送一個回合（沒有 codex 探測）、不呼叫任何 rollout 查詢、session 仍來自既有的 `agent_session`。(4) `test/team-turn.test.ts` 的接線比對改成 `fixCard:` 只切到 `reviewPullRequest:`、`reviewPullRequest:` 只切到 `openPullRequest:`，各 handler 獨立檢查（r2）。**紅綠證據（2026-12-09）：**(a) 暫時把 `fixCard:` 的 `resolvers` 改成 `undefined`，只有「Team engine and both card flows wire the shared hook lookup」失敗（1 fail）；還原後通過。(b) 同樣只改 `reviewPullRequest:` 的 `resolvers`，同一項失敗；還原後通過。兩處各自獨立使該測試失敗。(c) 暫時把「無遠端通道」改回 `return resolvers.findLocal`，`test/card-flow-turn.test.ts` 14 項中 2 項失敗（上述 r1 兩項），還原後 14 項全過。（先前一版的紅綠：把 `findCodexSession` 改成 `undefined`，當時 8 項中 5 項失敗。）**完整檢查（2026-12-09，本機 macOS，已還原）：**`npm run typecheck` 通過；`npm run lint` 通過（312 個檔）；完整 `npm test` 2620 項、2619 pass、0 fail、1 skipped。**前一輪（implement 後）的 task 內 verify 沒有在 codex-pod 的 Herdr pane 內執行 `npm test`：該 pane 無法確認是 codex-pod 的 Herdr pane，worker 因此未跑測試（沒有 pod 上的結果）；上面的數字都是本機結果，不是 pod 結果。**
+- **codex-pod 完整測試（2026-12-09）：**第一次嘗試（`codex-pod:w8:p1`）缺少 `tsc`，`npm test` 在 build 階段以 127 結束，未進入測試，沒有測試計數。之後在 codex-pod Herdr pane（`codex-pod:w9:p1`）執行 `npm ci --include=dev`（退出碼 0），再跑完整 `npm test`：退出碼 0，2620 通過、0 失敗、0 跳過。本機 macOS 同日完整測試另列：2620 項、2619 通過、0 失敗、1 跳過（兩者跳過數不同，各自獨立記錄）。這只代表原始碼與測試在 pod 上通過，不等於實機驗收；狀態維持「已修正、待驗收」。
+- **review round 3 人工處理與最終 HEAD 驗證（2026-12-09；未部署、未實機驗收）：**loop 第 3 輪後停下，F7–F9 由人工處理。(F8) `src/card-flow-turn.ts` 的 Herdr 依賴改用 `runTeamTurn` 的 `OrchestrationPort` 型別，拿掉 `unknown`／`never` 轉型；暫時在測試傳入空物件，`npm run typecheck` 以「缺少 promptAgent、waitAgent、readAgent」失敗，已還原。(F9) `docs/remote-write-roles.md` 首段改為 `cardReview.write` 的開放條件。(F7) 受測 commit `d8b47d1`（含 F5 的掃描修正與 F8、F9；之後只改本段文件）：
+  - 本機 macOS：`npm run typecheck`、`npm run lint`（312 個 TypeScript 檔）通過；`npm test` 2,624 項，2,623 通過、0 失敗、1 略過。
+  - codex-pod Herdr pane（以 pod 上的 Herdr 另開 workspace 的 pane 執行，標籤 `cri-containerd.apparmor.d`、可終止子行程，避開 ISSUE-250）：`npm ci --include=dev`、`npm run typecheck`、`npm run lint` 退出碼 0；`npm test` 退出碼 0，2,624 項全過、0 失敗、0 略過，約 15 分鐘。
+  - 上方較早的「codex-pod 完整測試」與本機數字是修正 F5 之前的版本，以本段為準。
+- **還沒驗：**(1) `cardCodexResolvers` 現在有單元測試（reviewer-only machine、未知 machine、無 HerdrHub，SSH 為替身），但真實的 HerdrHub 與 SSH 連線沒有實測；(2) wubuntu、codex-pod 上 reviewer 探測回合的 nonce 是否在回合結束時已寫入 rollout、能查到唯一 session：只有 task 路徑在 2026-11-19 devbox 實測過；(3) 遠端 codex fixer 沒有實機證據；(4) 部署重啟後，用一張 `roles.reviewer` 指定遠端 codex 的沙盒卡跑到 PR 階段，確認 review 正常進行並得到判定：尚待實機驗收，本卡不要求完成。部署重啟前，遠端 codex 當 PR reviewer 仍會失敗。
 
 **未驗證／下一步（以下是驗收前寫的；(1) 已完成，見上方「實機驗收」）：**(1) 已完成；(2) 遠端 codex 當 reviewer 是否也會因此改善（沒測）；(3) `main.ts` 的接線沒有單元測試，只有型別檢查與上述測試；(4) 腳本用 GNU／BSD 都有的 `find -mmin -size -maxdepth`，只在 Linux 的 devbox 實測；(5) 遠端的 codex 若用了不同的 `CODEX_HOME` 而 bridge 的 SSH 環境沒有設，會找不到而回傳不明（fail closed）。
 
@@ -1666,7 +1680,7 @@
 
 ## ISSUE-172：CI 偶發失敗：`F7: concurrent writers keep both entries`（remote agy 信任並行寫入）
 
-更新日期：2026-11-26。狀態：**重新開啟／待調查**（偶發，2026-11-19 與 2026-11-26 各一次；第二次留下診斷線索，原因仍未確認）。
+更新日期：2026-12-09。狀態：**重新開啟／待調查**（偶發，2026-11-19、2026-11-26、2026-12-09 各一次；第二、三次留下診斷線索，原因仍未確認）。
 
 **症狀（2026-11-19，GitHub Actions，ubuntu-latest、Node 22）：**純文件 PR 的 CI 在 `test/remote-agy-trust.test.ts` 的 `F7: concurrent writers keep both entries` 失敗：兩個並行的 `editRemoteAgyTrust`（用真的 sh 與 `mkdir` 鎖）寫入後，設定檔的 `trustedWorkspaces` 只剩一筆（預期兩筆，少了其中一個目錄），斷言 `deepStrictEqual`。同一次執行的 macOS 通過。最近 30 次 CI 只有這一次不是成功，所以是偶發。該 PR 只改文件，與這次的程式無關。
 
@@ -1682,6 +1696,8 @@
 **判讀（推論，未驗證）：**兩個寫入者的「讀取、比對雜湊、寫入」時間區間重疊卻都成功，表示它們沒有互斥——不是 ISSUE-143 F9 那種「過期鎖被兩個等待者同時回收」（這個測試沒有製造過期的鎖，而且兩者根本沒有等待），比較像是鎖的取得（`mkdir`）在這次的時序下沒有排他，或雜湊檢查與覆寫之間有可被插入的空隙（check-then-write 沒有被鎖保護到）。**這比第一次的猜測更偏向腳本的真缺陷，但我沒有讀腳本去確認，也沒有重現。**
 **影響（若是真缺陷）：**遠端 machine 上同時有兩張卡寫 agy 信任設定時，其中一筆可能被覆蓋掉，agy 在那個目錄會停在信任提示；這與 ISSUE-143 F9 的已知限制同類，但觸發條件更寬（不需要過期的鎖）。
 **CI 處理：**重跑 CI 的權限（個人存取權杖）不夠，這次以推新 commit（本次的紀錄更新）觸發重跑。
+**第三次（2026-12-09 07:11 UTC，GitHub Actions ubuntu-latest、Node 22，PR #464 head `44e19ad`）：**只改文件的 commit 觸發的 CI 在同一個測試失敗；同一 PR 前一個 head `d8b47d1` 的 CI 兩平台都通過，這個 PR 沒有改 `test/remote-agy-trust.test.ts` 或對應程式。診斷輸出：`results=[true,true]`，兩個寫入者都回報成功，但結果只剩一筆（`acme__repo__bbbbbbbbbb`），缺 `acme__repo__6aa2db3c25`。時序：w0 讀取 +0..+10 ms、w1 讀取 +2..+13 ms，兩者讀到同一 hash `f643c1de`；w0 寫入（expect=`f643c1de`）+10..+71 ms、w1 寫入（expect=`f643c1de`）+13..+73 ms，兩者都 code=0。也就是兩個寫入都以相同的預期 hash 成功，後寫者覆蓋了先寫者，比對後寫入的保護沒有擋下並行寫入。根因仍未確認（推測：鎖或 hash 比對與實際寫入之間不是原子的）。
+
 **下一步：**讀 `editRemoteAgyTrust` 的 sh 腳本與 `mkdir` 鎖，對照上面兩個寫入者的時序，判斷互斥為何沒成立；用這次的時序（兩邊都在 +0..+10ms 內讀、+8..+10ms 起寫）設計能穩定重現的測試；在那之前狀態維持待調查，**不要把它當成「重跑就好」**。
 
 ## ISSUE-171：遠端 machine 不能擔任 implement／fixer（寫入角色）

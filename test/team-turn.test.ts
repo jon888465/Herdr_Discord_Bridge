@@ -665,16 +665,22 @@ test("Team engine and both card flows wire the shared hook lookup", async () => 
     source,
     /createTurnHookFinal\(config\.hookTransport, hookEvents\)/,
   );
-  for (const name of ["fixCard:", "reviewPullRequest:"]) {
+  // 各 handler 只檢查自己的區段（到下一個 handler 為止），不會被相鄰 handler 的接線掩護。
+  const handlers: Array<[string, string]> = [
+    ["fixCard:", "reviewPullRequest:"],
+    ["reviewPullRequest:", "openPullRequest:"],
+  ];
+  for (const [name, next] of handlers) {
     const start = source.indexOf(name);
-    assert.ok(start >= 0);
-    const turn = source.slice(
-      start,
-      source.indexOf("return { state: turn.state", start),
-    );
+    assert.ok(start >= 0, name);
+    const end = source.indexOf(next, start);
+    assert.ok(end > start, `${name} → ${next}`);
+    // ISSUE-175：兩個流程的 runTurn 改由 makeCardFlowRunTurn 組成（共用 runTeamTurn、輸出行數、codex session resolver）。
+    const turn = source.slice(start, end);
     assert.match(
       turn,
-      /runTeamTurn\([\s\S]*runtime\.config\.outputLines,\s*\{\s*hookFinal: createTurnHookFinal\(\s*runtime\.config\.hookTransport,\s*hookEvents,/,
+      /makeCardFlowRunTurn\(\{\s*runTeamTurn,\s*herdr: runtime\.herdr,\s*outputLines: runtime\.config\.outputLines,\s*resolvers: cardCodexResolvers\(runtime\.herdr\),\s*baseContext: \(agent\) => \(\{\s*hookFinal: createTurnHookFinal\(\s*runtime\.config\.hookTransport,\s*hookEvents,/,
+      name,
     );
   }
 });
