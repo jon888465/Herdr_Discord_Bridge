@@ -88,6 +88,41 @@ agent 自己的登入憑證（例如 agy 的 OAuth 憑證）存放在 pod 的持
 
 目前只確認風險存在，沒有解法；需要使用者決定是否接受或投入改造。候選參考見下節「openab/auth-proxy 調查」：它的憑證代換只支援 API key，不能直接解決訂閱制登入憑證的問題。
 
+### 安全評估（2026-12-09，唯讀檢查與出站實測）
+
+**結論：所有訂閱制（OAuth）agent 都有同一類風險。**本機都存著長期有效的 refresh token，而 agent 與它執行的指令和憑證屬於同一個使用者身分，讀得到。檢查只看檔案權限、欄位名稱與長度，沒有讀出或記錄任何 token 值。
+
+| agent | 憑證位置 | 長期憑證 | 短期憑證格式 |
+|---|---|---|---|
+| agy（Google 登入） | `~/.gemini/antigravity-cli/antigravity-oauth-token`（agy-pod，權限 600） | refresh token（`1//` 開頭） | access token（`ya29.` 開頭，1 小時）；檔案另含帳號 email |
+| codex（ChatGPT 登入） | `~/.codex/auth.json`（codex-pod 與本機，權限 600） | refresh token（`rt.` 開頭） | access／id token 為 JWT（`eyJ` 開頭） |
+| claude（Anthropic 登入） | 本機 macOS Keychain（`Claude Code-credentials`），另有 `~/.claude/.credentials.json`（600） | OAuth refresh token（推定 `sk-ant-ort01-` 格式，未讀值確認） | access token（推定 `sk-ant-oat01-` 格式） |
+
+檔案裡都沒有記錄授權範圍（scope），所以外洩後能存取哪些服務未知。
+
+**出站實測（2026-12-09，agy-pod，只送 HEAD 請求、不帶憑證）：**pod 內已設定 `HTTPS_PROXY`。直連 example.com、oauth2.googleapis.com、github.com 都連不上；經 proxy 時 example.com 回 403（被白名單擋），oauth2.googleapis.com 與 github.com 可連。所以 agy-pod 的出站確實強制走 proxy、白名單有生效（見 ISSUE-241）。codex-pod 未實測。
+
+**風險：**
+
+| 威脅 | 現況 | 嚴重度 |
+|---|---|---|
+| 誰讀得到 | 任何以 agent 使用者身分執行的行程：agent 本身、它執行的工具指令、被 prompt injection 誘導的指令。權限 600 擋不住同一個使用者。 | 高 |
+| 外送管道（pod） | 直連被擋，但白名單內的 GitHub 可連。被誘導的 agent 可把 token 貼到 gist、issue 或 PR；proxy 不解 TLS，看不到內容。 | 中高 |
+| 經 bridge 外洩 | agent 的回報會寫進卡片、Discord 與 PR 留言；若 agent 把 token 印出來，就會出現在 Discord 或**公開 repo 的 PR**（無法刪除）。目前 bridge 沒有遮蔽 token 格式。 | 中 |
+| 持久化 | 家目錄是持久卷，重建 pod 不會讓外洩的 token 失效；能存取節點或叢集的人也讀得到該卷。 | 中 |
+| 本機 agent | 本機的 claude、codex、agy、pi 以操作者本人的 macOS 帳號執行，讀得到**所有** agent 的憑證，以及 SSH 金鑰、gh token 等；出站沒有白名單。遮蔽只能防止憑證意外出現在輸出，擋不住惡意讀取。 | 高 |
+| 外洩後影響 | 取決於授權範圍（未知）：若只限該 agent 服務，最壞是額度被盜用；若涵蓋雲端專案或其他服務，影響整個帳號。 | 未知 |
+
+**緩解（由投入小到大）：**
+1. pod 上的 agent 改用專用帳號登入，不綁雲端專案、雲端硬碟或付款方式，讓外洩影響只限於該 agent 的額度（建議優先）。
+2. 到各服務的帳號設定確認 agent 取得的授權範圍，讓「外洩後影響」可以評估。
+3. 收緊 pod 的網域白名單；GitHub 是最實際的外送管道，但遠端 PR review 需要從 GitHub clone，proxy 不解 TLS 也無法只放行特定 repo，取捨較大。
+4. bridge 對外輸出前遮蔽已知的 token 格式（卡片 `REQ-20261209-credential-redaction`）。
+5. 外洩應變：在服務的帳號設定撤銷該應用程式的存取權，再重新登入；只刪檔案沒有用。
+6. 長期：由代理人持有 refresh token、agent 只拿短效 token（auth-proxy 的設計目標，目前不支援 OAuth）。
+
+**未驗證：**各 token 的授權範圍；codex-pod 的出站；agent 自己的紀錄檔（例如 agy 的 `brain/`、`conversations/`、codex 的 rollout）是否會寫入 token。
+
 ## openab/auth-proxy 調查（2026-12-09，只讀文件與程式，未實際執行）
 
 來源：GitHub `openabdev/auth-proxy` main 分支的 `README.md`、`deploy/k8s/pod.yaml`、`docs/session-plane.md`、`deploy/k8s/netinit/netinit.sh`、`docs/recipes/` 目錄，以及作者的開發紀錄 `https://notes.pahud.dev/auth-proxy-dev-log/`（記錄的是較舊的 commit，與 main 不一致時以 main 為準）。`docs/design/phase1.md` 只讀到前約三分之二。沒有 clone、build 或部署。

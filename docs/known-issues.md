@@ -325,7 +325,7 @@
 
 ## ISSUE-241：agy-pod 經 egress proxy 出站的實機驗收未完成
 
-2026-12-09。狀態：**待調查**（實機驗收待補；2026-12-02 兩次沙盒卡都在流程中失敗，沒有取得 proxy 行為的結果）。
+2026-12-09。狀態：**待調查**（agy-pod 的出站限制已於 2026-12-09 以 ssh 實測確認生效；經卡片派工的完整驗收仍待補，2026-12-02 兩次沙盒卡都在流程中失敗）。
 
 **使用者可見症狀：**沒有使用者可見的錯誤。驗收沒有結果：沙盒卡 `REQ-20261202-agypod-proxy`、`REQ-20261202-agypod-proxy3`（另一張 `REQ-20261202-agypod-proxy2` 已取消）當時停在 `in_progress`，2026-12-08 盤點時改為 cancelled。
 
@@ -345,6 +345,8 @@
 **修正範圍：**無（尚未處理）。
 
 **測試：**無。沒有實機驗收結果。
+
+**agy-pod 出站實測（2026-12-09，ssh session 內，只送 HEAD 請求、不帶憑證）：**pod 內已設定 `HTTPS_PROXY`。直連 example.com、oauth2.googleapis.com、github.com 都連不上；經 proxy 時 example.com 回 403（白名單擋下），oauth2.googleapis.com 與 github.com 可連。所以 agy-pod 的公網出站確實強制走 egress proxy、白名單有生效，「文件不一致」一段中 agy-pod 的部分已由實測確認。implement 派到 agy-pod 的完整卡片驗收仍未完成；codex-pod 的出站未實測。詳見 `docs/pod-isolation-plan.md`「agent 登入憑證／安全評估」。
 
 **未驗證／下一步：**
 1. 先確認 agy-pod 目前的出站設定（是否強制經 proxy）。
