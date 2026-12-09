@@ -80,13 +80,21 @@ function harness(paneId: string, remoteResults: Record<number, Found | Error>, l
     },
     listAgentsWithWorkspaceNames: async () => [reviewerRecord],
   };
-  // 假的 runTeamTurn：每個回合各產生自己的 nonce，並呼叫 context.findCodexSession（真實 runTeamTurn 也是這樣用）。
-  const fakeRunTeamTurn = async (_agent: AgentRecord, prompt: string, _h: never, _t: number, _l: number, context: { findCodexSession?: (n: string, s: number) => Promise<Found> }) => {
-    turns += 1;
-    const nonce = turns.toString(16).padStart(32, "a");
-    const session = await context.findCodexSession?.(nonce, Date.now());
-    if (prompt.includes("<<<REVIEW_DATA")) reviewPrompts.push(nonce);
-    return { state: "done" as const, text: prompt.includes("<<<REVIEW_DATA") ? goodReply : "OK", ...(session ? { session } : {}) };
+  // 真的 runTeamTurn（會自己產生每回合的 nonce 並決定是否呼叫 context.findCodexSession），只替換 Herdr 與遠端／本機查詢。
+  // 若 runTeamTurn 不再使用注入的 finder，下面的 remoteCalls／localCalls 斷言會失敗。
+  let currentPrompt = "";
+  const herdrPort = {
+    promptAgent: async (_target: unknown, text: string) => {
+      currentPrompt = text;
+      turns += 1;
+      if (text.includes("<<<REVIEW_DATA")) reviewPrompts.push(text.match(/BRIDGE_BEGIN_([a-f0-9]+)/)![1]!);
+    },
+    waitAgent: async () => reviewerRecord,
+    readAgent: async () => {
+      const begin = currentPrompt.match(/BRIDGE_BEGIN_[a-f0-9]+/)?.[0] ?? "";
+      const end = currentPrompt.match(/BRIDGE_END_[a-f0-9]+/)?.[0] ?? "";
+      return `${begin}\n${currentPrompt.includes("<<<REVIEW_DATA") ? goodReply : "OK"}\n${end}`;
+    },
   };
   const deps: ReviewFlowDeps = {
     panePort,
@@ -94,8 +102,8 @@ function harness(paneId: string, remoteResults: Record<number, Found | Error>, l
     readyPollMs: 5,
     startAgent: async () => reviewerRecord,
     runTurn: makeCardFlowRunTurn({
-      runTeamTurn: fakeRunTeamTurn as never,
-      herdr: {},
+      runTeamTurn,
+      herdr: herdrPort,
       outputLines: 100,
       resolvers,
       baseContext: () => ({}),

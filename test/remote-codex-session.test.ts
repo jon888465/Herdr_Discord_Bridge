@@ -101,3 +101,22 @@ test("output parsing: only R lines with a valid rollout name count, and the same
   eq(await findRemoteCodexSession(async () => ({ code: 0, stdout: out }), NONCE, 0), { kind: "id", value: ID(6) });
   equal(await findRemoteCodexSession(async () => ({ code: 0, stdout: `R ${rollout(ID(6))}\nR ${rollout(ID(7))}\n` }), NONCE, 0), undefined);
 });
+
+test("real sh: more than 200 candidate files means the scan was truncated, so even a single visible match is unknown", async (t) => {
+  const { exec, put, day, usable } = await pod(t);
+  if (!usable) return;
+  await put(ID(6), meta());
+  eq(await findRemoteCodexSession(exec, NONCE, Date.now() - 1000), { kind: "id", value: ID(6) });
+  for (let i = 0; i < 205; i += 1) {
+    await writeFile(join(day, rollout(`02a1f29${String(i).padStart(3, "0")}-0000-7000-8000-000000000001`)), `${meta()}\nno nonce\n`);
+  }
+  equal(await findRemoteCodexSession(exec, NONCE, Date.now() - 1000), undefined);
+});
+
+test("a truncation marker or more than 20 output lines is unknown even with exactly one real session", async () => {
+  const line = `R ${rollout(ID(6))}\n`;
+  const run = (stdout: string) => findRemoteCodexSession(async () => ({ code: 0, stdout }), NONCE, Date.now());
+  eq(await run(line), { kind: "id", value: ID(6) });
+  equal(await run(`${line}T\n`), undefined);
+  equal(await run(`${line}${`S ${rollout(ID(7))}\n`.repeat(20)}`), undefined);
+});
