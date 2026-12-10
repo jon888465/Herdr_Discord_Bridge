@@ -49,6 +49,7 @@ import {
 import { ensureCardsDirectory } from "./card-directory.js";
 import { CardStore } from "./card-store.js";
 import { redactSecrets } from "./redact.js";
+import { redactOutbound } from "./redact-secrets.js";
 
 export interface CardCommandDeps {
   validateRoleCard?: (card: Card) => void;
@@ -306,13 +307,19 @@ function showCard(args: string[], deps: CardCommandDeps): string {
   // 只顯示人寫的部分；流程紀錄另外列出最新的幾筆。`## 決議` 是人或 Agent 自己寫的自由文字，
   // bridge 不會改寫它，在下面單獨顯示。
   const logStart = card.body.search(/^## 流程紀錄[ \t]*$/m);
-  const human = withoutSection(
-    withoutSection(
-      logStart < 0 ? card.body : card.body.slice(0, logStart),
-      "決議",
+  // 先遮蔽再截斷：截斷會留下 token 的殘段，事後規則辨識不出來。
+  const human = redactOutbound(
+    redactSecrets(
+      withoutSection(
+        withoutSection(
+          logStart < 0 ? card.body : card.body.slice(0, logStart),
+          "決議",
+        ),
+        "Review 發現",
+      ).trim(),
     ),
-    "Review 發現",
-  ).trim();
+    "card-command",
+  );
   const humanChars = Array.from(human);
   lines.push("", "── 內容 ──");
   lines.push(
@@ -321,7 +328,10 @@ function showCard(args: string[], deps: CardCommandDeps): string {
       : human,
   );
 
-  const decisions = section(card.body, "決議");
+  const rawDecisions = section(card.body, "決議");
+  const decisions = rawDecisions
+    ? redactOutbound(redactSecrets(rawDecisions), "card-command")
+    : rawDecisions;
   if (decisions) {
     const chars = Array.from(decisions);
     lines.push("", "── 決議 ──");
@@ -1315,7 +1325,9 @@ async function cleanupCard(
 ): Promise<string> {
   if (args[0] === "--stale") return cleanupStale(args.slice(1), deps);
   if (args.length !== 1)
-    throw new Error("usage: card cleanup <id> | card cleanup --stale [--confirm]");
+    throw new Error(
+      "usage: card cleanup <id> | card cleanup --stale [--confirm]",
+    );
   const id = args[0];
   if (!isCardId(id)) throw new Error(`${id} 不是合法的卡片 id`);
   // ISSUE-070：最新任務還在跑，移除 worktree 會連 Agent 的 pane 一起拿掉。
@@ -1377,10 +1389,15 @@ function cleanupStale(args: string[], deps: CardCommandDeps): string {
       : "沒有目錄已不存在的作用中 worktree 紀錄。",
     ...found.map(line),
     ...(found.length
-      ? ["確認後執行 `card cleanup --stale --confirm`（只改索引，不碰 git、Herdr、檔案與卡片）。"]
+      ? [
+          "確認後執行 `card cleanup --stale --confirm`（只改索引，不碰 git、Herdr、檔案與卡片）。",
+        ]
       : []),
     ...(unknown.length
-      ? [`另有 ${unknown.length} 筆無法確認目錄是否存在（不會標記）：`, ...unknown.map(line)]
+      ? [
+          `另有 ${unknown.length} 筆無法確認目錄是否存在（不會標記）：`,
+          ...unknown.map(line),
+        ]
       : []),
   ].join("\n");
 }
@@ -1568,5 +1585,5 @@ export async function runCardCommand(
       throw new Error(USAGE);
   }
   // 卡片可能來自 Mantis 等外部內容；顯示到 Discord 前一律過機敏遮蔽。
-  return redactSecrets(text);
+  return redactOutbound(redactSecrets(text), "card-command");
 }

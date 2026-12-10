@@ -1,3 +1,4 @@
+import { redactOutbound, type RedactExit } from "./redact-secrets.js";
 const ANSI_ESCAPE =
   /[\u001B\u009B][[\]()#;?]*(?:(?:(?:[a-zA-Z\d]*(?:;[-a-zA-Z\d/#&.:=?%@~_]+)*)?\u0007)|(?:(?:\d{1,4}(?:;\d{0,4})*)?[\dA-PR-TZcf-nq-uy=><~]))/g;
 
@@ -7,8 +8,13 @@ export function stripAnsi(value: string): string {
     .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, "");
 }
 
-export function splitDiscordText(value: string, maxLength = 1900): string[] {
-  const clean = stripAnsi(value).trim();
+export function splitDiscordText(
+  value: string,
+  maxLength = 1900,
+  exit: RedactExit = "discord-send",
+): string[] {
+  // 先遮蔽再切分：切分會把 token 切成兩半，之後規則就比對不到。
+  const clean = redactOutbound(stripAnsi(value), exit).trim();
   if (!clean) return ["(no output)"];
   const chunks: string[] = [];
   let remaining = clean;
@@ -64,7 +70,10 @@ export function agentHeader(
 
 /** 去 ANSI／換行、把欄位分隔符換掉，並以字元（非 UTF-16 單元）截斷，避免切壞 emoji。 */
 function headerField(value: string, max: number): string {
-  const clean = cleanBoxValue(value).replace(/│/g, "|").trim();
+  // 先遮蔽再截斷：截短後的 token 殘段（例如 24 字元）規則已辨識不出來。
+  const clean = redactOutbound(cleanBoxValue(value), "discord-header")
+    .replace(/│/g, "|")
+    .trim();
   const chars = Array.from(clean);
   return chars.length > max ? chars.slice(0, max - 1).join("") + "…" : clean;
 }

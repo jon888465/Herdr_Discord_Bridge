@@ -1,5 +1,41 @@
 # Known Issues
 
+## ISSUE-251：bridge 對外輸出前遮蔽 agent 登入憑證與常見 token 格式
+
+2026-12-10。狀態：**已修正、待驗收**（2026-12-10 獨立 review 判 `changes_requested` 而重新開啟；八項 finding 已在原始碼修正並通過本機自動化測試；尚未部署、尚未實機驗收；agy-pod 驗證仍受阻）。追蹤卡：`REQ-20261209-credential-redaction`。
+
+**分兩個 PR（2026-12-10）：**卡片 task 的成果共 25 個檔案，超過 PR 預檢上限 20，task 以「PR 預檢超限 MAX_REVIEW_FILES」結束（成果保留）。依使用者決定由人工拆成 PR A（遮蔽模組、Discord、通知、`card show`、PR／commit 拒絕）與 PR B（卡片帳本與事件、review 發現、handoff、team orchestration、coding report）。測試檔 `test/redact-exits.test.ts`、`test/redact-repair.test.ts` 依出口拆開；**PR B 合併前，B 組出口尚未遮蔽。**PR A 單獨驗證（2026-12-10，本機 macOS）：`npm run typecheck`、`npm run lint`（316 個 TypeScript 檔）通過；`npm test` 2,673 項，2,672 通過、0 失敗、1 略過。反向對照：拿掉 `format.ts:splitDiscordText` 與 `github.ts:createPullRequest` 的遮蔽／拒絕後，`redact-exits` 3 項失敗，還原後 5 項通過。
+
+**使用者可見症狀／風險：**agent 若在回覆、報告或工具輸出印出 Google／OpenAI／Anthropic／GitHub／Discord token，bridge 會原樣轉送 Discord、寫進卡片或放進 PR（公開 repo，無法刪除）。修正前 `redact.ts` 只用在 handoff 與卡片事件的偵測，一般 Discord 回覆路徑沒有遮蔽，且沒有 `ya29.`、`1//`、`rt.`、Discord bot token 與精確值規則。
+
+**預期行為：**已知格式換成 `[REDACTED:<類型>]`，其餘文字逐字不變；遮蔽只影響輸出副本；遮蔽時 console 只記出口名與類型。bridge 建立的 PR／commit 含 token 時是「送出前拒絕」，不是遮蔽後送出。
+
+**歷史（保留）：**
+- 第一輪實作（2026-12-10）：新模組 `src/redact-secrets.ts`；接上 `splitDiscordText`、`splitFinalMarkdown`、`main.ts` 串流預覽、`boundedHandoffSummary`、`bounded`、`parseCodingResult`、`card-review`、`card-events`、`CardStore.appendLog`、`createPullRequest`、thread 名稱。本機 `npm test`：2664 項，2663 過、0 失敗；`redact-secrets` 33 項、`redact-exits` 7 項；暫時拿掉 `splitDiscordText` 的遮蔽，`redact-exits` 2 項失敗，還原後 7/7 通過。
+- agy-pod 驗證（2026-12-10，快照 `b0e3cb9`）：`npm run typecheck`、`npm run lint`、`npm test` 三項都是 exit 127（`npm: command not found`，pod 沒有 Node.js／npm，也沒有 `node_modules`）。**受阻**，條件：pod 映像安裝 Node.js 22+ 與依賴，或改派有 Node 的機器；本輪沒有解除。
+- 獨立 review（codex-pod，2026-12-10，同一版本）：`changes_requested`，八項 finding，已用假值重現。**重新開啟。**
+
+**第二輪修正（2026-12-10，原始碼；各項 finding → 修正位置 → 測試，皆在 `test/redact-repair.test.ts`）：**
+1. `rd-commit`：`card-commit.ts:commitMessage`、`card-pr-flow.ts` 標題檢查改用 `screenSensitive`（新舊規則、含註冊精確值），在 `git add`／`commit`、`push`（新 PR 與既有 PR 分支）、`gh` 之前拒絕；測試用假 git／exec 確認零副作用、錯誤不含原值。
+2. `rd-findings`：`card-findings.ts` summary 命中整段省略、path 命中拒絕整批；測試從 `CardStore.recordFindings` 讀回 `.md`，正常 finding 逐字保留。
+3. `rd-journal`：`parseAssignmentPlan` 遮蔽 Lead `instruction`；舊 journal 轉交改由 `handoffTaskEvidence`（逐欄位遮蔽再序列化，含 `\n` 貼住 token 的情況）與 `publicText`（先遮蔽再截斷）。保留 `questions[].snapshot`、指紋、immutable、路由值。
+4. `rd-discord`：`agentHeader` 截短前先遮蔽（picker、recovery 共用）；model picker 選項、附件顯示檔名先遮蔽（附件內容與來源路徑不改）；`card show` 內文與決議在截斷前遮蔽。
+5. `rd-notify`：`card-notify.ts` 的通知文字在 Discord 與 Agent 兩個目的地共用同一份已遮蔽副本；測試用舊帳本（profile 名稱符合 token 格式）同時觀察兩端，帳本歷史不被改寫。
+6. `rd-preview`：`redactStreamPreview` 新增精確值前綴（≥4 字）與 Discord token 前段處理，`src/rt.ts` 這類正常文字逐字保留；底線 Markdown（`_…_`、`__…__`）不再讓 token 漏遮，外層標記保留。測試逐字元輸入精確值與 Discord token。
+7. `rd-audit`：新增 `screenSensitive`，省略（卡片事件）與拒絕（`appendLog`、PR、commit、findings）都記 `exit=… action=… types=<實際類型>`，不再是 `types=blocked`；測試攔截 console，確認無原值。
+8. `rd-evidence`：測試攔截真正的 Discord send／edit payload、真正的 `streamAgent` 進度編輯、落盤的卡片檔、journal 轉交與通知；正式精確值註冊（`registerBridgeSecrets`、`startMachineControlServer`）用真實函式走過；尾碼改用獨特假值斷言。暫時移除下列生產接線各一次，對應測試失敗，精確還原（sha 核對）後重跑通過：`main.ts` 串流預覽（`redact-repair` 1 失敗）、machine-control 註冊（1 失敗）、bot token 註冊（1 失敗）、`card-notify` 遮蔽（1 失敗）、`handoffTaskEvidence`（1 失敗）、`agentHeader`（2 失敗）、`card-findings` summary（1 失敗）、`card-commit` 標題（1 失敗）、Lead instruction（1 失敗）。
+
+**測試（2026-12-10，本機 macOS，第二輪）：**`npm run typecheck`、`npm run lint`（316 個 TypeScript 檔）退出碼 0。完整 `npm test`：2679 項，2678 過、0 失敗、1 略過；新增 `test/redact-repair.test.ts` 15 項（連同先前的 `redact-secrets` 33 項、`redact-exits` 7 項）。過程中一次失敗是既有 `card show` 測試期待舊標記 `[redacted token]`（已改為先套舊規則再套新規則，保留舊標記），另一次是 `concurrent handoff verification and cancellation cannot race in-flight dispatch` 在整套高負載時失敗，單獨重跑 3 次都通過，下一次整套也通過，判斷為與本改動無關的時間敏感測試，未另立 issue（再現時請重新開啟調查）。這些只是本機自動化結果，不是 Discord／Herdr／agy-pod 端到端驗收。
+
+**未驗證／缺口：**
+- 部署後以沙盒卡實機驗收（本卡不要求，尚未做）；預期：Discord、卡片 review／事件與 handoff 看到遮蔽標記或省略；含假 token 的 PR 標題／commit 是被拒絕且未公開。
+- agy-pod 的 Herdr pane 全套測試仍受阻（見上）。
+- 終端機軟換行是否切開 `visible` 畫面中的長 token 未實測。
+- 附件檔案內容、`questions[].snapshot`（journal 內維持原樣以保指紋）、`stream-resume.json`（本機 state）不遮蔽。
+- `main.ts` 其他 handoff 輸入未逐路確認；bot token 的 `runBridge` 呼叫點本身沒有整合測試（只測 `registerBridgeSecrets`）。
+- agent 自己下的 `gh`／`git`、主動讀取後經其他管道外送，遮蔽擋不住。
+- `sk-` 一般規則下限 20 字，`sk-learn-…` 類長連字詞可能誤遮。
+
 ## ISSUE-250：從容器外進入 codex-pod 的 session（ssh／exec）無法對任何行程送信號，連自己的子行程也殺不掉
 
 2026-12-09。狀態：**待調查**（現象已實測確認；疊加標籤的成因未確認；沒有修正）。

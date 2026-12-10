@@ -22,7 +22,7 @@ import {
   type Exec,
 } from "./github.js";
 import { levelFor, type LoadedPolicy } from "./policy.js";
-import { redactSecrets } from "./redact.js";
+import { screenSensitive } from "./redact-secrets.js";
 import { sensitivePathsIn } from "./sensitive-paths.js";
 
 export interface PrFlowDeps {
@@ -126,7 +126,7 @@ export async function openCardPullRequest(
     );
 
   const title = card.title.replace(/\s+/g, " ").trim();
-  if (redactSecrets(title) !== title)
+  if (screenSensitive(title, "pull-request", "rejected"))
     throw new Error(
       "卡片標題疑似含機敏資料，不會放進 PR 標題；請先修改卡片標題",
     );

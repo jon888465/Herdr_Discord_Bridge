@@ -108,7 +108,7 @@ agent 自己的登入憑證（例如 agy 的 OAuth 憑證）存放在 pod 的持
 |---|---|---|
 | 誰讀得到 | 任何以 agent 使用者身分執行的行程：agent 本身、它執行的工具指令、被 prompt injection 誘導的指令。權限 600 擋不住同一個使用者。 | 高 |
 | 外送管道（pod） | 直連被擋，但白名單內的 GitHub 可連。被誘導的 agent 可把 token 貼到 gist、issue 或 PR；proxy 不解 TLS，看不到內容。 | 中高 |
-| 經 bridge 外洩 | agent 的回報會寫進卡片、Discord 與 PR 留言；若 agent 把 token 印出來，就會出現在 Discord 或**公開 repo 的 PR**（無法刪除）。目前 bridge 沒有遮蔽 token 格式。 | 中 |
+| 經 bridge 外洩 | agent 的回報會寫進卡片、Discord 與 PR 留言；若 agent 把 token 印出來，就會出現在 Discord 或**公開 repo 的 PR**（無法刪除）。原始碼已加上遮蔽（ISSUE-251，2026-12-10；執行中的 bridge 尚未部署此版本，bridge 建立的 PR 含 token 時是送出前拒絕）。 | 中 |
 | 持久化 | 家目錄是持久卷，重建 pod 不會讓外洩的 token 失效；能存取節點或叢集的人也讀得到該卷。 | 中 |
 | 本機 agent | 本機的 claude、codex、agy、pi 以操作者本人的 macOS 帳號執行，讀得到**所有** agent 的憑證，以及 SSH 金鑰、gh token 等；出站沒有白名單。遮蔽只能防止憑證意外出現在輸出，擋不住惡意讀取。 | 高 |
 | 外洩後影響 | 取決於授權範圍（未知）：若只限該 agent 服務，最壞是額度被盜用；若涵蓋雲端專案或其他服務，影響整個帳號。 | 未知 |
@@ -117,7 +117,7 @@ agent 自己的登入憑證（例如 agy 的 OAuth 憑證）存放在 pod 的持
 1. pod 上的 agent 改用專用帳號登入，不綁雲端專案、雲端硬碟或付款方式，讓外洩影響只限於該 agent 的額度（建議優先）。
 2. 到各服務的帳號設定確認 agent 取得的授權範圍，讓「外洩後影響」可以評估。
 3. 收緊 pod 的網域白名單；GitHub 是最實際的外送管道，但遠端 PR review 需要從 GitHub clone，proxy 不解 TLS 也無法只放行特定 repo，取捨較大。
-4. bridge 對外輸出前遮蔽已知的 token 格式（卡片 `REQ-20261209-credential-redaction`）。
+4. bridge 對外輸出前遮蔽已知的 token 格式（卡片 `REQ-20261209-credential-redaction`，ISSUE-251）。**實作狀態（2026-12-10）：**原始碼與本機自動化測試完成（`src/redact-secrets.ts`；獨立 review 後重新開啟並修正八項，見 ISSUE-251；分 PR A／PR B 兩次合併，B 合併前卡片帳本、review 發現、handoff 等出口尚未遮蔽），執行中的 bridge 尚未部署、未實機驗收，agy-pod 全套測試受阻（pod 沒有 Node.js）。各出口預期：Discord、卡片 review／事件、通知、handoff、journal 是「遮蔽後送出或省略」；bridge 建立的 PR 標題／內文與 commit 是「含 token 時送出前拒絕」。只防意外輸出，擋不住 agent 主動讀取後外送。
 5. 外洩應變：在服務的帳號設定撤銷該應用程式的存取權，再重新登入；只刪檔案沒有用。
 6. 長期：由代理人持有 refresh token、agent 只拿短效 token（auth-proxy 的設計目標，目前不支援 OAuth）。
 

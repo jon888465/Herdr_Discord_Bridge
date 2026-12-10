@@ -790,7 +790,27 @@ Card 看板的 `project`（ISSUE-161，已實作，2026-11-16 實機驗收）：
 
 ## 機敏內容遮蔽（2026-11-02，ISSUE-056）
 
-`src/redact.ts` 的 `redactSecrets` 是 handoff 公開文字（`publicText`）與 handoff 摘要（`src/handoff-summary.ts` 的 `boundedHandoffSummary`）共用的遮蔽邏輯。涵蓋：私鑰區塊（含被截斷的）、`sk-`／`gh*_`／`github_pat_`／Slack／AWS access key、JWT、`Bearer`、名稱含 token／password／secret／api_key 等的 `name=value`，以及網址中的 `user:pass@` 與名稱像憑證的查詢參數。標記為 `[redacted private key]`、`[redacted token]`、`[redacted]`。順序是**先遮蔽再截斷**。這是黑名單式規則，**不保證完整**；它只用在 handoff 文字與摘要，一般回覆轉送到 Discord 的路徑沒有套用。待實際 handoff 驗收。
+`src/redact.ts` 的 `redactSecrets` 是 handoff 公開文字（`publicText`）與 handoff 摘要（`src/handoff-summary.ts` 的 `boundedHandoffSummary`）共用的遮蔽邏輯。涵蓋：私鑰區塊（含被截斷的）、`sk-`／`gh*_`／`github_pat_`／Slack／AWS access key、JWT、`Bearer`、名稱含 token／password／secret／api_key 等的 `name=value`，以及網址中的 `user:pass@` 與名稱像憑證的查詢參數。標記為 `[redacted private key]`、`[redacted token]`、`[redacted]`。順序是**先遮蔽再截斷**。這是黑名單式規則，**不保證完整**；此規則本身仍只用在 handoff 與卡片事件的偵測；一般輸出出口另由下節的 `redact-secrets.ts` 處理。待實際 handoff 驗收。
+
+## 對外輸出憑證遮蔽（2026-12-10，ISSUE-251，重新開啟後已修正八項 review finding；待部署與實機驗收）
+
+**分兩個 PR 合併（2026-12-10，PR 預檢上限 20 個檔案）：**PR A 含 `src/redact-secrets.ts`、Discord 出口（`format.ts`、`final-format.ts`、`discord.ts`、`main.ts` 串流預覽與精確值註冊、`machine-control-channel.ts`）、通知（`card-notify.ts`）、`card show`（`card-command.ts`）、PR／commit 送出前拒絕（`github.ts`、`card-pr-flow.ts`、`card-commit.ts`）。PR B 含卡片帳本與事件（`card-store.ts`、`card-events.ts`）、review 發現（`card-findings.ts`、`card-review.ts`）、handoff（`handoff-summary.ts`、`handoff-evidence.ts`、`main.ts` 的舊 journal 轉交）、`team-orchestration.ts`（`bounded`、Lead `instruction`）、`coding-workflow.ts`。**PR B 合併前，這些出口尚未遮蔽。**
+
+`src/redact-secrets.ts`：`redactOutbound(text, exit)` 把已知格式換成 `[REDACTED:<類型>]`，其餘文字逐字不變，只影響輸出副本；`redactStreamPreview` 另把串流結尾未完成的 token（已知前綴、註冊精確值的前綴 ≥4 字、Discord token 前段）換成 `[REDACTED:partial-token]`；路徑或副檔名裡的 `rt.`（如 `src/rt.ts`）不當前綴；`screenSensitive(text, exit, action)` 供「偵測後省略或拒絕」的出口（新規則加 `redact.ts` 舊規則任一命中即算敏感，並記實際類型）；`redactDeep` 先逐欄位遮蔽再序列化 JSON；`registerExactSecret(name, value)` 註冊精確值（≥16 字，空值或過短不註冊，長的先換）。`redact.ts` 與其政策不變。
+
+**規則（皆有長度下限與邊界）：**Google `ya29.`＋≥20、`1//`＋≥30（前一字元不得是字母數字或 `:/._-`，避免誤遮 URL）；OpenAI `rt.`＋≥40、`sk-`／`sk-proj-`＋≥20；Anthropic `sk-ant-`＋≥20（含 api03／oat01／ort01）；JWT（`eyJ` 開頭三段各 ≥10）；GitHub `ghp_ gho_ ghu_ ghs_ ghr_`＋≥20、`github_pat_`＋≥20；Discord bot token 三段，第一段須 base64 解出 17–20 位數字 id；邊界：token 前面可以貼著 Markdown 底線（`_…_`、`__…__`），前後底線留在標記外面，Markdown 結構不變；精確值：bridge 的 bot token（`runBridge` 於 `loadConfig` 後註冊）與 machine-control token（產生時註冊）。
+
+**出口（檔案：函式）：**`format.ts:splitDiscordText`（Discord 的 reply／editProgress／postOutput／postDirect／postToChannel／postToOrigin／postApprovalFollowup／postAgentTransition 都經過）；`final-format.ts:splitFinalMarkdown`（postRecoveredOutput、最終回覆）；`main.ts` 串流預覽（`redactStreamPreview` 先於 `rollingPreview`）；`discord.ts` thread 名稱；`handoff-summary.ts:boundedHandoffSummary`；`team-orchestration.ts:bounded`；`coding-workflow.ts:parseCodingResult` findings 摘要；`card-review.ts`；`card-events.ts` 的 reason／內文偵測（命中即省略）；`card-store.ts:appendLog`（含 token 即拒絕）；`github.ts:createPullRequest`（標題或內文含 token 即拒絕，不呼叫 `gh`；既有檢查不變）。順序一律「先遮蔽再切分／截斷」。bridge 沒有 `gh` 留言或 review 呼叫。
+
+**八項 review 修正的出口（2026-12-10）：**`card-commit.ts` 與 `card-pr-flow.ts` 的標題檢查改用 `screenSensitive`，命中即在 `git add`／`git commit`、`git push`（新舊 PR 分支）與 `gh` 之前拒絕，錯誤不含原值；`card-findings.ts` 的 summary 命中即整段省略、path 命中即拒絕整批（`CardStore.recordFindings` 內文因此不含 token）；`team-orchestration.ts:parseAssignmentPlan` 遮蔽 Lead 的 `instruction`（落 journal 與轉給 Worker 前；`id`／`workerPaneId` 等路由值不動，`questions[].snapshot` 與指紋、immutable 紀錄不動）；舊 journal 轉交由 `handoff-evidence.ts:handoffTaskEvidence`（逐欄位遮蔽再序列化）與 `publicText`（先遮蔽再截斷）處理；`format.ts:agentHeader` 在截短每個欄位前先遮蔽（Discord 標頭、model picker、recovery 訊息都用它），model picker 選項與 `discord.ts` 附件**顯示檔名**也先遮蔽（來源檔案路徑與附件內容不改）；`card-command.ts` 的 `card show` 在 1200／1000 字截斷前先遮蔽內文與決議；`card-notify.ts` 對 Discord 與 Agent pane 兩個目的地共用同一份已遮蔽文字（帳本歷史不改寫）。
+
+**稽核：**遮蔽時 `console.warn("[redact] exit=<出口> types=<類型,…>")`；省略或拒絕時 `exit=<出口> action=omitted|rejected types=<實際類型,…>`（舊規則命中記 `legacy-pattern`），不含原值，錯誤訊息也不回顯原值。
+
+**PR 各路徑的預期行為：**bridge 建立的 PR 標題與內文**不會把含 token 的內容送出**——不是「PR 看到遮蔽標記」，而是「送出前拒絕」：`card commit`（commit 訊息）、`card pr` 新 PR 與既有 PR 分支 push（卡片標題）、`createPullRequest`（標題、內文）都在副作用前拒絕；PR 內文是固定模板。agent 自己下的 `gh`／`git` 不在 bridge 控制內。沙盒驗收應確認含假 token 的標題被拒且沒有公開。其他出口（Discord、卡片 review 發現／事件、通知、handoff、journal）是遮蔽後送出或省略。
+
+**測試：**`test/redact-secrets.test.ts`（每格式正反例、混合、程式碼區塊／Markdown、精確值、冪等、log）；`test/redact-exits.test.ts`（切分邊界、adapter payload、串流預覽、handoff／bounded／coding、PR 拒絕、卡片檔案內容）；`test/redact-repair.test.ts`（八項 finding：假 executor 驗證無副作用、finding 落盤、新舊 journal、標頭／picker／附件名／card show、通知雙目的地、逐次串流更新與底線 Markdown、稽核 log、正式精確值註冊與真正的 `streamAgent` 進度編輯）。已逐一暫時移除生產接線確認對應測試失敗並精確還原（見 ISSUE-251）。
+
+**缺口（不宣稱涵蓋）：**只防意外輸出，擋不住 agent 主動讀取憑證後經其他管道（自己的 `gh`／`git`、網路）外送；附件檔案內容、`questions[].snapshot`、`stream-resume.json`、agent 自己的紀錄檔不遮蔽；`visible` 畫面軟換行可能切開長 token（未實測）；一般 `sk-` 可能誤遮長連字詞。未部署、未實機驗收。
 
 ### 營運卡片指令（階段 2a，已驗收 2026-11-02）
 

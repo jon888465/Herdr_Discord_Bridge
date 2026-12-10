@@ -1,5 +1,9 @@
+import { redactOutbound } from "./redact-secrets.js";
+
 /** Keep code fences balanced in each Discord message. Original text is not summarized. */
-export function splitFinalMarkdown(text: string): string[] {
+export function splitFinalMarkdown(rawText: string): string[] {
+  // 先遮蔽再切分：此函式會在行內任意位置切斷，逐塊遮蔽會讓跨塊 token 漏出。
+  const text = redactOutbound(rawText, "discord-final");
   const chunks: string[] = [];
   let chunk = "";
   let fence = "";
