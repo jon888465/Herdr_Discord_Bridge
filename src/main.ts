@@ -152,6 +152,7 @@ import { existsSync, realpathSync, statSync } from "node:fs";
 import { mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { splitFinalMarkdown } from "./final-format.js";
+import { handoffTaskEvidence } from "./handoff-evidence.js";
 import { redactStreamPreview, registerExactSecret } from "./redact-secrets.js";
 import {
   extractAttachMarkers,
@@ -467,30 +468,9 @@ async function startBridge(
     config.allowedWorkspaceIds,
     config.approvalTimeoutMs,
     (agent) =>
-      JSON.stringify(
-        tasks.store
-          .list(agent.workspace_id)
-          .filter(
-            (t) =>
-              t.lead.terminal_id === agent.terminal_id ||
-              t.assignments.some(
-                (a) => a.agent?.terminal_id === agent.terminal_id,
-              ),
-          )
-          .slice(-3)
-          .map((t) => ({
-            taskId: t.taskId,
-            state: t.state,
-            prompt: t.originalPrompt,
-            assignments: t.assignments.map((a) => ({
-              id: a.plan.id,
-              state: a.state,
-              report: a.report,
-              blocker: a.blocker,
-            })),
-            synthesis: t.synthesis,
-            recovery: t.recovery,
-          })),
+      handoffTaskEvidence(
+        tasks.store.list(agent.workspace_id),
+        agent.terminal_id,
       ),
   );
   await handoffs.reconcile();

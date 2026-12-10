@@ -4,7 +4,9 @@
 
 2026-12-10。狀態：**已修正、待驗收**（2026-12-10 獨立 review 判 `changes_requested` 而重新開啟；八項 finding 已在原始碼修正並通過本機自動化測試；尚未部署、尚未實機驗收；agy-pod 驗證仍受阻）。追蹤卡：`REQ-20261209-credential-redaction`。
 
-**分兩個 PR（2026-12-10）：**卡片 task 的成果共 25 個檔案，超過 PR 預檢上限 20，task 以「PR 預檢超限 MAX_REVIEW_FILES」結束（成果保留）。依使用者決定由人工拆成 PR A（遮蔽模組、Discord、通知、`card show`、PR／commit 拒絕）與 PR B（卡片帳本與事件、review 發現、handoff、team orchestration、coding report）。測試檔 `test/redact-exits.test.ts`、`test/redact-repair.test.ts` 依出口拆開；**PR B 合併前，B 組出口尚未遮蔽。**PR A 單獨驗證（2026-12-10，本機 macOS）：`npm run typecheck`、`npm run lint`（316 個 TypeScript 檔）通過；`npm test` 2,673 項，2,672 通過、0 失敗、1 略過。反向對照：拿掉 `format.ts:splitDiscordText` 與 `github.ts:createPullRequest` 的遮蔽／拒絕後，`redact-exits` 3 項失敗，還原後 5 項通過。
+**分兩個 PR（2026-12-10）：**卡片 task 的成果共 25 個檔案，超過 PR 預檢上限 20，task 以「PR 預檢超限 MAX_REVIEW_FILES」結束（成果保留）。依使用者決定由人工拆成 PR A（遮蔽模組、Discord、通知、`card show`、PR／commit 拒絕）與 PR B（卡片帳本與事件、review 發現、handoff、team orchestration、coding report）。測試檔 `test/redact-exits.test.ts`、`test/redact-repair.test.ts` 依出口拆開；PR A 已合併（#469，`5891983`）；PR B 合併後 B 組出口才生效。PR A 單獨驗證（2026-12-10，本機 macOS）：`npm run typecheck`、`npm run lint`（316 個 TypeScript 檔）通過；`npm test` 2,673 項，2,672 通過、0 失敗、1 略過。反向對照：拿掉 `format.ts:splitDiscordText` 與 `github.ts:createPullRequest` 的遮蔽／拒絕後，`redact-exits` 3 項失敗，還原後 5 項通過。
+
+PR B 單獨驗證（2026-12-10，本機 macOS，以 `5891983` 為基礎）：`src/` 與原始成果逐檔一致，兩個測試檔的案例集合與原始成果相同（`redact-exits` 7 項、`redact-repair` 15 項）。`npm run typecheck`、`npm run lint`（316 個 TypeScript 檔）通過；`npm test` 2,679 項，2,678 通過、0 失敗、1 略過。反向對照：拿掉 `handoff-summary.ts:boundedHandoffSummary` 的遮蔽與 `card-findings.ts` summary 的省略後，2 項失敗，還原後 22 項通過。
 
 **使用者可見症狀／風險：**agent 若在回覆、報告或工具輸出印出 Google／OpenAI／Anthropic／GitHub／Discord token，bridge 會原樣轉送 Discord、寫進卡片或放進 PR（公開 repo，無法刪除）。修正前 `redact.ts` 只用在 handoff 與卡片事件的偵測，一般 Discord 回覆路徑沒有遮蔽，且沒有 `ya29.`、`1//`、`rt.`、Discord bot token 與精確值規則。
 

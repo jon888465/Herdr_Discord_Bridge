@@ -6,6 +6,8 @@ import { promisify } from "node:util";
 import { createHash } from "node:crypto";
 import { stripAnsi } from "./format.js";
 import { redactSecrets } from "./redact.js";
+import { redactDeep, redactOutbound } from "./redact-secrets.js";
+import type { DurableTeamTask } from "./team-task-store.js";
 import type { AgentRecord } from "./types.js";
 
 const exec = promisify(execFile);
@@ -119,7 +121,8 @@ export function agentCwd(agent: AgentRecord): string {
   return cwd;
 }
 export function publicText(value: string, limit = 32000): string {
-  const clean = redactSecrets(stripAnsi(value));
+  // 先遮蔽再截斷：截斷會留下 token 的殘段。
+  const clean = redactOutbound(redactSecrets(stripAnsi(value)), "handoff");
   if (clean.length <= limit) return clean;
   const beginning = Math.floor(limit / 4);
   return (
@@ -266,4 +269,39 @@ export async function readSessionEvidence(
       "Native history unavailable or unsupported. Only explicit goal, repository evidence and task artifacts; partial recovery.",
     text: "",
   };
+}
+
+/**
+ * 交接用的 task 證據（最近 3 個與該 terminal 有關的 task）。舊 journal 可能存有未遮蔽的欄位，
+ * 先逐欄位遮蔽再序列化；`\\n` 之類的跳脫字元會貼住 token 前綴，序列化之後就辨識不出來。
+ */
+export function handoffTaskEvidence(
+  tasks: DurableTeamTask[],
+  terminalId: string,
+): string {
+  return JSON.stringify(
+    redactDeep(
+      tasks
+        .filter(
+          (t) =>
+            t.lead.terminal_id === terminalId ||
+            t.assignments.some((a) => a.agent?.terminal_id === terminalId),
+        )
+        .slice(-3)
+        .map((t) => ({
+          taskId: t.taskId,
+          state: t.state,
+          prompt: t.originalPrompt,
+          assignments: t.assignments.map((a) => ({
+            id: a.plan.id,
+            state: a.state,
+            report: a.report,
+            blocker: a.blocker,
+          })),
+          synthesis: t.synthesis,
+          recovery: t.recovery,
+        })),
+      "handoff",
+    ),
+  );
 }

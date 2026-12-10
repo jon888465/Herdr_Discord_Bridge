@@ -1,5 +1,6 @@
 import { stripAnsi } from "./format.js";
 import { redactSecrets } from "./redact.js";
+import { redactOutbound } from "./redact-secrets.js";
 
 /**
  * 交接用的有界摘要：去 ANSI、遮蔽機敏內容、去掉空行，超過 maxChars 時保留最後的部分。
@@ -9,7 +10,10 @@ export function boundedHandoffSummary(
   output: string,
   maxChars: number,
 ): string {
-  const clean = redactSecrets(stripAnsi(output)).trim();
+  const clean = redactOutbound(
+    redactSecrets(stripAnsi(output)),
+    "handoff",
+  ).trim();
   if (!clean) return "";
   const lines = clean.split(/\r?\n/).filter((line) => line.trim());
   let summary = lines.join("\n");

@@ -28,6 +28,7 @@ import {
   reviewLimitError,
 } from "./card-review-fetch.js";
 import { redactSecrets } from "./redact.js";
+import { redactOutbound, screenSensitive } from "./redact-secrets.js";
 import { repairJsonStrings, unwrapCodexJson } from "./team-orchestration.js";
 
 export { MAX_REVIEW_DIFF_CHARS, MAX_REVIEW_FILES } from "./card-review-fetch.js";
@@ -89,7 +90,7 @@ function bounded(text: string, limit: number): string {
 
 /** 先遮蔽機敏資料、再截斷、最後讓內容無法假冒分隔線。 */
 function cleaned(text: string, limit: number): string {
-  return bounded(redactSecrets(text), limit).replaceAll(
+  return bounded(redactOutbound(redactSecrets(text), "card-review"), limit).replaceAll(
     FENCE_WORD,
     FENCE_WORD.replace("_", "-"),
   );
@@ -208,7 +209,9 @@ function noteOf(value: unknown): string | undefined | null {
     value.includes(" | ")
   )
     return null;
-  return redactSecrets(value) !== value ? SUMMARY_OMITTED : value;
+  return screenSensitive(value, "card-review", "omitted")
+    ? SUMMARY_OMITTED
+    : value;
 }
 
 /**
