@@ -1,3 +1,4 @@
+import { redactOutbound } from "./redact-secrets.js";
 import type { ReviewLimit } from "./card-review-fetch.js";
 import type { CodingVersion } from "./coding-version.js";
 import type { RoleCleanupReason } from "./card-role-session.js";
@@ -887,7 +888,8 @@ export function parseAssignmentPlan(
       return {
         id: String(item.id || ""),
         workerPaneId: String(item.workerPaneId || ""),
-        instruction: String(item.instruction || ""),
+        // Lead 的指令會原樣寫進 journal 並轉給 Worker，先遮蔽；id／workerPaneId 是路由值，不動。
+        instruction: redactOutbound(String(item.instruction || ""), "team-plan"),
         dependsOn: Array.isArray(item.dependsOn)
           ? item.dependsOn.map(String)
           : [],
@@ -1224,8 +1226,9 @@ export function repairJsonStrings(value: string): string {
   return out;
 }
 
-function bounded(value: string, maxChars: number): string {
-  return stripAnsi(value || "")
+export function bounded(value: string, maxChars: number): string {
+  // 先遮蔽再截斷：slice(-maxChars) 會留下 token 的尾端。
+  return redactOutbound(stripAnsi(value || ""), "team-journal")
     .trim()
     .slice(-maxChars);
 }

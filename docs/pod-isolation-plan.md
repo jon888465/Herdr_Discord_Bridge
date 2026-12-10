@@ -117,7 +117,7 @@ agent 自己的登入憑證（例如 agy 的 OAuth 憑證）存放在 pod 的持
 1. pod 上的 agent 改用專用帳號登入，不綁雲端專案、雲端硬碟或付款方式，讓外洩影響只限於該 agent 的額度（建議優先）。
 2. 到各服務的帳號設定確認 agent 取得的授權範圍，讓「外洩後影響」可以評估。
 3. 收緊 pod 的網域白名單；GitHub 是最實際的外送管道，但遠端 PR review 需要從 GitHub clone，proxy 不解 TLS 也無法只放行特定 repo，取捨較大。
-4. bridge 對外輸出前遮蔽已知的 token 格式（卡片 `REQ-20261209-credential-redaction`，ISSUE-251）。**實作狀態（2026-12-10）：**原始碼與本機自動化測試完成（`src/redact-secrets.ts`；獨立 review 後重新開啟並修正八項，見 ISSUE-251；分 PR A／PR B 兩次合併，B 合併前卡片帳本、review 發現、handoff 等出口尚未遮蔽），執行中的 bridge 尚未部署、未實機驗收，agy-pod 全套測試受阻（pod 沒有 Node.js）。各出口預期：Discord、卡片 review／事件、通知、handoff、journal 是「遮蔽後送出或省略」；bridge 建立的 PR 標題／內文與 commit 是「含 token 時送出前拒絕」。只防意外輸出，擋不住 agent 主動讀取後外送。
+4. bridge 對外輸出前遮蔽已知的 token 格式（卡片 `REQ-20261209-credential-redaction`，ISSUE-251）。**實作狀態（2026-12-10）：**原始碼與本機自動化測試完成（`src/redact-secrets.ts`；獨立 review 後重新開啟並修正八項，見 ISSUE-251；分 PR A（#469）／PR B 兩次合併），執行中的 bridge 尚未部署、未實機驗收，agy-pod 全套測試受阻（pod 沒有 Node.js）。各出口預期：Discord、卡片 review／事件、通知、handoff、journal 是「遮蔽後送出或省略」；bridge 建立的 PR 標題／內文與 commit 是「含 token 時送出前拒絕」。只防意外輸出，擋不住 agent 主動讀取後外送。
 5. 外洩應變：在服務的帳號設定撤銷該應用程式的存取權，再重新登入；只刪檔案沒有用。
 6. 長期：由代理人持有 refresh token、agent 只拿短效 token（auth-proxy 的設計目標，目前不支援 OAuth）。
 

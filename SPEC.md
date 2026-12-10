@@ -794,7 +794,7 @@ Card 看板的 `project`（ISSUE-161，已實作，2026-11-16 實機驗收）：
 
 ## 對外輸出憑證遮蔽（2026-12-10，ISSUE-251，重新開啟後已修正八項 review finding；待部署與實機驗收）
 
-**分兩個 PR 合併（2026-12-10，PR 預檢上限 20 個檔案）：**PR A 含 `src/redact-secrets.ts`、Discord 出口（`format.ts`、`final-format.ts`、`discord.ts`、`main.ts` 串流預覽與精確值註冊、`machine-control-channel.ts`）、通知（`card-notify.ts`）、`card show`（`card-command.ts`）、PR／commit 送出前拒絕（`github.ts`、`card-pr-flow.ts`、`card-commit.ts`）。PR B 含卡片帳本與事件（`card-store.ts`、`card-events.ts`）、review 發現（`card-findings.ts`、`card-review.ts`）、handoff（`handoff-summary.ts`、`handoff-evidence.ts`、`main.ts` 的舊 journal 轉交）、`team-orchestration.ts`（`bounded`、Lead `instruction`）、`coding-workflow.ts`。**PR B 合併前，這些出口尚未遮蔽。**
+**分兩個 PR 合併（2026-12-10，PR 預檢上限 20 個檔案）：**PR A 含 `src/redact-secrets.ts`、Discord 出口（`format.ts`、`final-format.ts`、`discord.ts`、`main.ts` 串流預覽與精確值註冊、`machine-control-channel.ts`）、通知（`card-notify.ts`）、`card show`（`card-command.ts`）、PR／commit 送出前拒絕（`github.ts`、`card-pr-flow.ts`、`card-commit.ts`）。PR B 含卡片帳本與事件（`card-store.ts`、`card-events.ts`）、review 發現（`card-findings.ts`、`card-review.ts`）、handoff（`handoff-summary.ts`、`handoff-evidence.ts`、`main.ts` 的舊 journal 轉交）、`team-orchestration.ts`（`bounded`、Lead `instruction`）、`coding-workflow.ts`。PR A（#469）與 PR B 都合併後，上述出口全部生效。
 
 `src/redact-secrets.ts`：`redactOutbound(text, exit)` 把已知格式換成 `[REDACTED:<類型>]`，其餘文字逐字不變，只影響輸出副本；`redactStreamPreview` 另把串流結尾未完成的 token（已知前綴、註冊精確值的前綴 ≥4 字、Discord token 前段）換成 `[REDACTED:partial-token]`；路徑或副檔名裡的 `rt.`（如 `src/rt.ts`）不當前綴；`screenSensitive(text, exit, action)` 供「偵測後省略或拒絕」的出口（新規則加 `redact.ts` 舊規則任一命中即算敏感，並記實際類型）；`redactDeep` 先逐欄位遮蔽再序列化 JSON；`registerExactSecret(name, value)` 註冊精確值（≥16 字，空值或過短不註冊，長的先換）。`redact.ts` 與其政策不變。
 

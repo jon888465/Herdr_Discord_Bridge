@@ -14,6 +14,8 @@ import { openCardPullRequest, type PrFlowDeps } from "../src/card-pr-flow.js";
 import { CardStore } from "../src/card-store.js";
 import { createCardNotifier } from "../src/card-notify.js";
 import { runCardCommand, type CardCommandDeps } from "../src/card-command.js";
+import { parseAssignmentPlan } from "../src/team-orchestration.js";
+import { handoffTaskEvidence, publicText } from "../src/handoff-evidence.js";
 import { registerBridgeSecrets, streamAgent } from "../src/main.js";
 import { startMachineControlServer } from "../src/machine-control-channel.js";
 import { LEDGER_MAX_FILE_BYTES, type Card } from "../src/card.js";
@@ -306,3 +308,81 @@ test("rd-evidence: the real streamAgent progress edits never carry a full, tail-
     t.mock.timers.reset();
   }
 });
+
+test("rd-findings: a credential in a finding summary is omitted, in a path rejects the batch, normal findings stay verbatim", (t) => {
+  const log = warnings(t);
+  const id = "REQ-20261210-find";
+  const { root, store } = cardStore(t, id);
+  const batch = (path: string, summary: string) => ({
+    round: 1, scope: "whole", headSha: "abc1234", verdict: "changes_requested" as const,
+    findings: [{ severity: "high" as const, path, summary }],
+  });
+  const ok = store.recordFindings(id, batch("src/a.ts", `leak ${TOKEN}`), "2026-12-10");
+  assert.ok(ok.ok);
+  assert.ok(!onDisk(root).includes("FAKE0123"));
+  const rejected = store.recordFindings(id, { ...batch(TOKEN, "x"), round: 2 }, "2026-12-10");
+  assert.equal(rejected.ok, false);
+  assert.ok(!onDisk(root).includes("FAKE0123"));
+  const plain = store.recordFindings(id, { ...batch("src/b.ts", "邏輯錯誤：沒有檢查 null"), round: 3 }, "2026-12-10");
+  assert.ok(plain.ok);
+  assert.ok(onDisk(root).includes("邏輯錯誤：沒有檢查 null"));
+  assert.ok(log.some((l) => /exit=card-findings action=omitted types=google-access-token/.test(l)));
+  assert.ok(log.some((l) => /exit=card-findings action=rejected types=google-access-token/.test(l)));
+});
+
+// ── rd-journal ──
+test("rd-journal: Lead instruction is masked in the parsed plan; routing values are kept", (t) => {
+  warnings(t);
+  const plan = parseAssignmentPlan(
+    JSON.stringify({ assignments: [{ id: "a1", workerPaneId: "w1:p2", instruction: `do it ${TOKEN}`, dependsOn: [] }] }),
+  );
+  assert.ok(!JSON.stringify(plan).includes("FAKE0123"));
+  assert.equal(plan.assignments[0].id, "a1");
+  assert.equal(plan.assignments[0].workerPaneId, "w1:p2");
+  assert.match(plan.assignments[0].instruction, /do it \[REDACTED:google-access-token\]/);
+});
+
+test("rd-journal: handing off an old journal masks every field, even right after a JSON newline escape and across truncation", (t) => {
+  warnings(t);
+  const old = {
+    taskId: "task-old",
+    state: "completed",
+    originalPrompt: `prompt\n${TOKEN}`,
+    lead: { terminal_id: "term" },
+    assignments: [
+      { plan: { id: "a1" }, state: "done", report: `report\n${TOKEN}\n${TAIL}`, blocker: `b\n${TOKEN}`, agent: { terminal_id: "term" } },
+    ],
+    synthesis: `syn\n${TOKEN}`,
+    recovery: { note: `r\n${TOKEN}` },
+  };
+  const json = handoffTaskEvidence([old as never], "term");
+  assert.ok(!json.includes("FAKE0123") && !json.includes("ya" + "29"), json);
+  assert.ok(json.includes(TAIL));
+  assert.ok(json.includes("task-old"));
+  // 之後的 publicText 截斷不會留下殘尾
+  const cut = publicText(`${"p".repeat(40)} ${TOKEN}`, 70);
+  assert.ok(!cut.includes("FAKE0123") && !cut.includes("XYZ0123456789"));
+});
+
+// ── rd-discord ──
+
+test("rd-audit: omitted ledger reasons, rejected ledger appends and rejected PRs log the real exit and type, never the value", async (t) => {
+  const log = warnings(t);
+  const id = "REQ-20261210-audit";
+  const { store } = cardStore(t, id);
+  assert.ok(store.recordEvent(id, { event: "failed", code: "x_failed", reason: `boom ${TOKEN}`, time: "2026-12-10T00:00:00Z", eventId: "e1" } as never).ok);
+  const refused = store.appendLog(id, [{ time: "2026-12-10T00:00:01Z", eventId: "e2", text: `leak ${TOKEN}` } as never]);
+  assert.equal(refused.ok, false);
+  const { createPullRequest } = await import("../src/github.js");
+  await assert.rejects(
+    createPullRequest(async () => ({ stdout: "" }), { owner: "o", name: "r" } as never, { base: "main", head: "card/REQ-20261210-ab", title: `t ${TOKEN}`, body: "ok" }),
+    (e: Error) => !e.message.includes("FAKE"),
+  );
+  const joined = log.join("\n");
+  assert.match(joined, /exit=card-ledger action=omitted types=google-access-token/);
+  assert.match(joined, /exit=card-ledger action=rejected types=google-access-token/);
+  assert.match(joined, /exit=pull-request action=rejected types=google-access-token/);
+  assert.ok(!joined.includes("FAKE") && !joined.includes("blocked"));
+});
+
+// ── rd-evidence ──

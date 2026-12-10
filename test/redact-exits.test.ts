@@ -10,6 +10,9 @@ import { splitDiscordText } from "../src/format.js";
 import { splitFinalMarkdown } from "../src/final-format.js";
 import { rollingPreview } from "../src/response-stream.js";
 import { redactStreamPreview } from "../src/redact-secrets.js";
+import { boundedHandoffSummary } from "../src/handoff-summary.js";
+import { parseCodingResult } from "../src/coding-workflow.js";
+import { bounded } from "../src/team-orchestration.js";
 import { createPullRequest, type Exec } from "../src/github.js";
 import { CardStore } from "../src/card-store.js";
 
@@ -131,3 +134,33 @@ test("createPullRequest refuses a title or body containing a token and never cal
   assert.equal(calls.length, 0);
 });
 
+test("handoff summary, team bounded and coding report summaries are masked before truncation", (t) => {
+  mute(t);
+  const h = boundedHandoffSummary("a\n" + "p".repeat(40) + " " + TOKEN, TOKEN.length - 5 + 40);
+  assert.ok(!h.includes("FAKE0123"));
+  const b = bounded("q".repeat(10) + " " + TOKEN, 20);
+  assert.ok(!b.includes("FAKE0123") && !b.includes("ya" + "29"));
+  const report = `{"codingResult":{"kind":"diagnose","findings":[{"id":"f1","summary":"leak ${TOKEN}"}]}}`;
+  const parsed = parseCodingResult(report);
+  assert.ok(parsed);
+  assert.ok(!JSON.stringify(parsed).includes("FAKE0123"));
+});
+
+test("card ledger: recordEvent omits a token reason and appendLog refuses it; file has no raw value", (t) => {
+  mute(t);
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "redact-card-"));
+  const id = "REQ-20261101-alpha";
+  const file = path.join(root, `${id}.md`);
+  fs.writeFileSync(
+    file,
+    `---\nid: ${id}\ntype: requirement\nstatus: draft\ntitle: x\nversion: 1\ncreated: 2026-11-01\nupdated: 2026-11-01\n---\n\n# x\n`,
+  );
+  const store = new CardStore(root);
+  const event = { event: "failed", code: "x_failed", reason: `boom ${TOKEN}`, time: "2026-12-10T00:00:00Z", eventId: "e1" } as const;
+  assert.ok(store.recordEvent(id, event).ok);
+  const raw = store.appendLog(id, [{ time: "2026-12-10T00:00:01Z", eventId: "e2", text: `leak ${ANTHROPIC}` } as never]);
+  assert.equal(raw.ok, false);
+  const onDisk = fs.readdirSync(root).map((f) => fs.readFileSync(path.join(root, f), "utf8")).join("\n");
+  assert.ok(!onDisk.includes("FAKE0123"));
+  assert.ok(onDisk.includes("內容已省略"));
+});

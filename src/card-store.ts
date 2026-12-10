@@ -1,3 +1,4 @@
+import { outboundSecretTypes } from "./redact-secrets.js";
 import { createHash, randomBytes } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -407,6 +408,14 @@ export class CardStore {
         "invalid",
         `at most ${MAX_ENTRIES_PER_APPEND} entries can be appended at once`,
       );
+    // 防禦：低階通道也不寫入含 token 的紀錄；正常路徑（recordEvent）已先省略。
+    const leaked = outboundSecretTypes(JSON.stringify(entries));
+    if (leaked.length) {
+      console.warn(
+        `[redact] exit=card-ledger action=rejected types=${leaked.join(",")}`,
+      );
+      return failure("invalid", "log entries appear to contain a credential");
+    }
     for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
       const current = this.read(id);
       if (!current.ok) return current;
