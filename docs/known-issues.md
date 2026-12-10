@@ -1784,11 +1784,11 @@ PR B 單獨驗證（2026-12-10，本機 macOS，以 `5891983` 為基礎）：`sr
 
 **2026-12-09 當時的下一步：**讀 `editRemoteAgyTrust` 的 sh 腳本與 `mkdir` 鎖，對照上面兩個寫入者的時序，判斷互斥為何沒成立；用這次的時序（兩邊都在 +0..+10ms 內讀、+8..+10ms 起寫）設計能穩定重現的測試；在那之前狀態維持待調查，**不要把它當成「重跑就好」**。
 
-**2026-12-10 Linux 根因與對照。**codex-pod 的 Herdr pane，Ubuntu 26.04.1、Node 26、真實 `/bin/sh`（dash 0.5.12）、暫存 HOME 與合成設定。原版 `node --test --test-name-pattern='^F7: concurrent writers' dist/test/remote-agy-trust.test.js` 重複 200 次（同時最多八個獨立 fixture），原版 1/200 漏項，修正版 0/200 漏項。失敗樣本的兩份備份的完整 SHA-256 都等於原設定。另一次以真實工具記錄同一備份目錄的兩個 writer，兩個 `mkdir lock` 都回 0，接著兩個 `mv` 成功，才有兩次 `rmdir`（第二次失敗）；沒有走到等待者的 `find`。對 uutils 0.10.0 的 `mkdir` 用 strace 只延後系統呼叫：兩者先查到 ENOENT，競爭失敗者的 mkdir 系統呼叫回 EEXIST，接著查到既有目錄，工具卻以 0 退出。shell 因而讓兩者都進入臨界區。前輪以假 find 強制回收只能作對照。歷史 ubuntu CI 缺少工具版本與 syscall 紀錄，同一根因仍是推論。
+**2026-12-10 Linux 根因與對照。**codex-pod 的 Herdr pane，Ubuntu 26.04.1、Node 26、真實 `/bin/sh`（dash 0.5.12）、暫存 HOME 與合成設定。原版 `node --test --test-name-pattern='^F7: concurrent writers' dist/test/remote-agy-trust.test.js` 重複 200 次（同時最多八個獨立 fixture），原版 1/200 漏項，修正版 0/200 漏項。失敗樣本的兩份備份的完整 SHA-256 都等於原設定。另一次以真實工具記錄同一備份目錄的兩個 writer，兩個 `mkdir lock` 都回 0，接著兩個 `mv` 成功，才有兩次 `rmdir`（第二次失敗）；沒有走到等待者的 `find`。對 uutils 0.10.0 的 `mkdir` 用 strace 只延後系統呼叫：兩者先查到 ENOENT，競爭失敗者的 mkdir 系統呼叫回 EEXIST，接著查到既有目錄，工具卻以 0 退出。shell 因而讓兩者都進入臨界區。前輪以假 find 強制回收只能作對照。歷史 ubuntu CI 缺少工具版本與 syscall 紀錄，同一根因仍是推論；不過 2026-11-19（run 44442393093）與 2026-12-09（run 48249665121）失敗的 ubuntu-latest 映像都是 `ubuntu-26.04`，與 pod 同一版本，很可能同樣預設 uutils。
 
 **修正與回歸。**agy 和 codex 的共用 writer 改以 `ln -s` 在備份目錄中排他建立同名連結，持鎖檢查 SHA-256，備份、準備暫存檔，再驗雜湊並替換，最後才釋鎖。落後者真實退出 15，bridge 重讀重算；各項拒絕碼、19 逾時與四輪上限保留。測試 adapter 原本會將被信號終止時的空 code 轉為 0，現只轉交數字退出碼，其他執行錯誤丟出；本次漏項有兩次成功替換的獨立證據。另以真實 rename 插在原讀取的 sha256sum 和 cat 之間，證實可取得舊雜湊配新內容（bridge 原有的完整比對會拒絕）。現只開啟設定檔一次，從同一份位元組同時產生內容及完整雜湊。兩種備份各自只計完整時間戳與數字 PID 格式的普通檔案，超過五份才清；回歸案例在 mv 時檢查鎖仍在，保留含換行的檔名、同前綴無關檔、目錄與符號連結。
 
-**2026-12-10 對照命令。**原 F7 在 PATH 只為舊取鎖命令加 `strace -e inject=mkdir:delay_enter=1s`、在真實 mv 前等待 0.5 秒，其他命令和退出碼原樣傳遞。相同排程原版 10/10 漏項，修正版 0/10 漏項。新增的 `node --test --test-name-pattern='prunes only|same full digest|rename after hashing' dist/test/remote-agy-trust.test.js` 五項，Linux 有可用 strace 時自動放大舊工具競態；同一測試套用原版 5/5 失敗，修正版 5/5 通過。兩個 editor 均觀察到三個寫入退出碼（兩次 0、一次 15）且最終保留兩筆。ISSUE-143 F9 須有過期鎖和兩個回收者，仍是獨立限制。
+**2026-12-10 對照命令。**原 F7 在 PATH 只為舊取鎖命令加 `strace -e inject=mkdir:delay_enter=1s`、在真實 mv 前等待 0.5 秒，其他命令和退出碼原樣傳遞。相同排程原版 10/10 漏項，修正版 0/10 漏項。新增的 `node --test --test-name-pattern='prunes only|same full digest|rename after hashing' dist/test/remote-agy-trust.test.js` 五項，Linux 有可用 strace 時自動放大舊工具競態（兩項 F7 只有在「Linux＋strace＋uutils 的 mkdir」時才是舊版的回歸防護，在 macOS 與 GNU coreutils 上舊版也會通過；新版不再呼叫 `mkdir …/lock`，strace 注入對新版不起作用，所以 `ln` 的 symlink 系統呼叫沒有被放大競態過）；同一測試套用原版 5/5 失敗，修正版 5/5 通過。兩個 editor 均觀察到三個寫入退出碼（兩次 0、一次 15）且最終保留兩筆。ISSUE-143 F9 須有過期鎖和兩個回收者，仍是獨立限制。
 
 **2026-12-10 本機檢查。**codex-pod 的 `node --test dist/test/remote-agy-trust.test.js dist/test/remote-codex-trust.test.js` 對應測試在 dash 與以 bash 作 sh 的 Linux 環境各 30/30 通過（原 agy 16 項、新增 5 項、codex 9 項）。開發中第一次 build 因測試 adapter 的錯誤碼型別仍含字串而失敗；改為只接受數字後，`npm run typecheck` 與 `npm run lint` 通過。
 
@@ -1797,6 +1797,10 @@ PR B 單獨驗證（2026-12-10，本機 macOS，以 `5891983` 為基礎）：`sr
 **本機 macOS 驗證（2026-12-10）：**`npm run typecheck`、`npm run lint`（316 個 TypeScript 檔）通過；`npm test` 2,684 項，2,683 通過、0 失敗、1 略過；ISSUE-172 相關 7 項通過。
 
 **agy-pod 驗證（2026-12-10 07:24–07:45 UTC，Herdr pane 內執行，標籤 `cri-containerd.apparmor.d`）：**環境為 dash、`mkdir`／`ln` 皆為 uutils coreutils 0.10.0、1 顆 CPU、沒有 strace（新 F7 不放大競態，以一般時序執行）。`npm ci --include=dev` 成功；完整 `npm test` 2,684 項全過、0 失敗，約 13.5 分鐘；原 F7（`^F7: concurrent writers`）單獨重複 200 次，200 通過、0 失敗。
+
+**PR #475 獨立 review（2026-12-10）：**task 內 review 因 implement 逾時沒有執行，`card review`／`card loop` 也因 task 紀錄沒有 writer 而拒絕；改由獨立的 Claude 子代理唯讀審查，判定 **pass**。macOS 實測：`ln -s` 在 `b/lock` 已存在（目錄、指向目錄的 symlink、懸空 symlink、一般檔）時都回 1、不會跟進；8 個行程同搶 200 輪每輪恰一個贏家；新舊版鎖混用仍互斥。對照建置：新版 remote-agy-trust 20/20 通過，舊版在備份清理、讀取快照與 stale symlink 鎖 4 項失敗。已知限制（讀碼確認，同 ISSUE-143 F9）：過期回收的 `find` → `readlink` → `rm -f` 不是原子操作；trap 的 `rm -f` 不確認鎖屬於自己，持鎖超過 1 分鐘被回收後可能刪到別人的鎖（與舊版 `rmdir` 相同）。
+
+**uutils `ln` 競態的證據（2026-12-10，codex-pod，uutils coreutils 0.10.0，ssh session、不需終止行程）：未能確認。**review 指出新版的 `ln -s` 系統呼叫沒有被放大競態過。pod 重建後沒有 strace（非 root 無法安裝），改以 8 個行程同搶同一名稱各 2,000 輪：`ln -s` 0 輪、`mkdir` 0 輪出現多個贏家。對照組 `mkdir` 也抓不到已知的 bug，表示自然時序的壓力測試碰不到這個窄窗口，**這個結果不能證明 uutils `ln` 沒有同類問題**。推論（讀碼，未實測）：`mkdir` 誤回 0 來自「目錄已存在視為成功」的處理；`ln -s` 沒有這種語意，uutils 遇到 EEXIST 會把錯誤往上傳。下一步：在有 strace 的 Linux 以 `inject=symlink,symlinkat:delay_enter=1s` 對 `ln` 做對照。
 
 **待驗收。**合併後觀察 Ubuntu 與 macOS 的 CI。這輪未部署、未重啟 bridge，Discord／Herdr／CLI 端到端及歷史 CI 的實際觸發條件仍未驗證。
 
