@@ -1764,7 +1764,7 @@ PR B 單獨驗證（2026-12-10，本機 macOS，以 `5891983` 為基礎）：`sr
 
 ## ISSUE-172：CI 偶發失敗：`F7: concurrent writers keep both entries`（remote agy 信任並行寫入）
 
-更新日期：2026-12-09。狀態：**重新開啟／待調查**（偶發，2026-11-19、2026-11-26、2026-12-09 各一次；第二、三次留下診斷線索，原因仍未確認）。
+更新日期：2026-12-10。狀態：**已修正、待驗收**。下列 11-19 至 12-09 的診斷與下一步為當時紀錄；本輪實測與待驗收項目見末段。
 
 **症狀（2026-11-19，GitHub Actions，ubuntu-latest、Node 22）：**純文件 PR 的 CI 在 `test/remote-agy-trust.test.ts` 的 `F7: concurrent writers keep both entries` 失敗：兩個並行的 `editRemoteAgyTrust`（用真的 sh 與 `mkdir` 鎖）寫入後，設定檔的 `trustedWorkspaces` 只剩一筆（預期兩筆，少了其中一個目錄），斷言 `deepStrictEqual`。同一次執行的 macOS 通過。最近 30 次 CI 只有這一次不是成功，所以是偶發。該 PR 只改文件，與這次的程式無關。
 
@@ -1774,7 +1774,7 @@ PR B 單獨驗證（2026-12-10，本機 macOS，以 `5891983` 為基礎）：`sr
 
 **重現嘗試（2026-11-19，本機 macOS，只跑這一個測試）：**預設 `sh` 300 次、加 12 個吃 CPU 的程序 300 次、`sh` 換成 `/bin/dash`（ubuntu 的 /bin/sh）並加負載 300 次，共 900 次 0 失敗；**沒有重現**，所以不能判斷是腳本缺陷還是 Linux 時序。觀察：正常的一次執行約 1.1 秒（一個寫入者等鎖約 1 秒、拿到 exit 15 後重讀再寫），而 CI 失敗那次整個測試只花 68 毫秒，兩個寫入者沒有任何等鎖，這與正常時序不同，但原因未知。腳本的鎖與雜湊檢查我讀過一遍，看不出會漏項的路徑。
 
-**目前沒有修正。**重跑 CI 的權限（個人存取權杖）不夠，改以推新 commit 觸發。**已做（診斷，不改行為）：**該測試改成失敗時把線索放進斷言訊息：兩次 `editRemoteAgyTrust` 的回傳值、每次 sh 呼叫的種類／起訖時間／結束碼／讀到的雜湊、備份目錄清單與設定檔內容（用刻意改壞斷言確認訊息真的會印出；其餘 15 項 remote-agy-trust 測試與 `npm run lint` 通過）。**下一步：**等這個測試在 CI 再偶發失敗，用印出的時序判斷是 F9、鎖之外的競態還是測試時序；在那之前狀態維持待調查。
+**2026-11-19 當時沒有修正。**重跑 CI 的權限（個人存取權杖）不夠，改以推新 commit 觸發。**已做（診斷，不改行為）：**該測試改成失敗時把線索放進斷言訊息：兩次 `editRemoteAgyTrust` 的回傳值、每次 sh 呼叫的種類／起訖時間／結束碼／讀到的雜湊、備份目錄清單與設定檔內容（用刻意改壞斷言確認訊息真的會印出；其餘 15 項 remote-agy-trust 測試與 `npm run lint` 通過）。**下一步：**等這個測試在 CI 再偶發失敗，用印出的時序判斷是 F9、鎖之外的競態還是測試時序；在那之前狀態維持待調查。
 
 **第二次發生（2026-11-26 09:21 UTC，GitHub Actions，ubuntu-latest、Node 22，同一次執行的 macOS 通過）：**又是純文件 PR（ISSUE-223 的驗收紀錄，PR #402），同一個測試失敗，`trustedWorkspaces` 只剩 `acme__repo__bbbbbbbbbb`，少了另一個目錄。**這次診斷訊息有印出來了：**測試整體約 55 毫秒（正常約 1.1 秒）；兩個寫入者讀到同一個雜湊 `f643c1de`——`w0 read +0..+8ms`、`w1 read +1..+10ms`，兩者的讀取時間重疊；接著兩個都用 `expect=f643c1de` 寫入，`w0 write +8..+49ms`、`w1 write +10..+49ms`，**兩次都回 `code=0`**（沒有任何一個拿到「雜湊不符」的 exit 15、也沒有等鎖）。兩次 `editRemoteAgyTrust` 都回 true。
 **判讀（推論，未驗證）：**兩個寫入者的「讀取、比對雜湊、寫入」時間區間重疊卻都成功，表示它們沒有互斥——不是 ISSUE-143 F9 那種「過期鎖被兩個等待者同時回收」（這個測試沒有製造過期的鎖，而且兩者根本沒有等待），比較像是鎖的取得（`mkdir`）在這次的時序下沒有排他，或雜湊檢查與覆寫之間有可被插入的空隙（check-then-write 沒有被鎖保護到）。**這比第一次的猜測更偏向腳本的真缺陷，但我沒有讀腳本去確認，也沒有重現。**
@@ -1782,7 +1782,27 @@ PR B 單獨驗證（2026-12-10，本機 macOS，以 `5891983` 為基礎）：`sr
 **CI 處理：**重跑 CI 的權限（個人存取權杖）不夠，這次以推新 commit（本次的紀錄更新）觸發重跑。
 **第三次（2026-12-09 07:11 UTC，GitHub Actions ubuntu-latest、Node 22，PR #464 head `44e19ad`）：**只改文件的 commit 觸發的 CI 在同一個測試失敗；同一 PR 前一個 head `d8b47d1` 的 CI 兩平台都通過，這個 PR 沒有改 `test/remote-agy-trust.test.ts` 或對應程式。診斷輸出：`results=[true,true]`，兩個寫入者都回報成功，但結果只剩一筆（`acme__repo__bbbbbbbbbb`），缺 `acme__repo__6aa2db3c25`。時序：w0 讀取 +0..+10 ms、w1 讀取 +2..+13 ms，兩者讀到同一 hash `f643c1de`；w0 寫入（expect=`f643c1de`）+10..+71 ms、w1 寫入（expect=`f643c1de`）+13..+73 ms，兩者都 code=0。也就是兩個寫入都以相同的預期 hash 成功，後寫者覆蓋了先寫者，比對後寫入的保護沒有擋下並行寫入。根因仍未確認（推測：鎖或 hash 比對與實際寫入之間不是原子的）。
 
-**下一步：**讀 `editRemoteAgyTrust` 的 sh 腳本與 `mkdir` 鎖，對照上面兩個寫入者的時序，判斷互斥為何沒成立；用這次的時序（兩邊都在 +0..+10ms 內讀、+8..+10ms 起寫）設計能穩定重現的測試；在那之前狀態維持待調查，**不要把它當成「重跑就好」**。
+**2026-12-09 當時的下一步：**讀 `editRemoteAgyTrust` 的 sh 腳本與 `mkdir` 鎖，對照上面兩個寫入者的時序，判斷互斥為何沒成立；用這次的時序（兩邊都在 +0..+10ms 內讀、+8..+10ms 起寫）設計能穩定重現的測試；在那之前狀態維持待調查，**不要把它當成「重跑就好」**。
+
+**2026-12-10 Linux 根因與對照。**codex-pod 的 Herdr pane，Ubuntu 26.04.1、Node 26、真實 `/bin/sh`（dash 0.5.12）、暫存 HOME 與合成設定。原版 `node --test --test-name-pattern='^F7: concurrent writers' dist/test/remote-agy-trust.test.js` 重複 200 次（同時最多八個獨立 fixture），原版 1/200 漏項，修正版 0/200 漏項。失敗樣本的兩份備份的完整 SHA-256 都等於原設定。另一次以真實工具記錄同一備份目錄的兩個 writer，兩個 `mkdir lock` 都回 0，接著兩個 `mv` 成功，才有兩次 `rmdir`（第二次失敗）；沒有走到等待者的 `find`。對 uutils 0.10.0 的 `mkdir` 用 strace 只延後系統呼叫：兩者先查到 ENOENT，競爭失敗者的 mkdir 系統呼叫回 EEXIST，接著查到既有目錄，工具卻以 0 退出。shell 因而讓兩者都進入臨界區。前輪以假 find 強制回收只能作對照。歷史 ubuntu CI 缺少工具版本與 syscall 紀錄，同一根因仍是推論；不過 2026-11-19（run 44442393093）與 2026-12-09（run 48249665121）失敗的 ubuntu-latest 映像都是 `ubuntu-26.04`，與 pod 同一版本，很可能同樣預設 uutils。
+
+**修正與回歸。**agy 和 codex 的共用 writer 改以 `ln -s` 在備份目錄中排他建立同名連結，持鎖檢查 SHA-256，備份、準備暫存檔，再驗雜湊並替換，最後才釋鎖。落後者真實退出 15，bridge 重讀重算；各項拒絕碼、19 逾時與四輪上限保留。測試 adapter 原本會將被信號終止時的空 code 轉為 0，現只轉交數字退出碼，其他執行錯誤丟出；本次漏項有兩次成功替換的獨立證據。另以真實 rename 插在原讀取的 sha256sum 和 cat 之間，證實可取得舊雜湊配新內容（bridge 原有的完整比對會拒絕）。現只開啟設定檔一次，從同一份位元組同時產生內容及完整雜湊。兩種備份各自只計完整時間戳與數字 PID 格式的普通檔案，超過五份才清；回歸案例在 mv 時檢查鎖仍在，保留含換行的檔名、同前綴無關檔、目錄與符號連結。
+
+**2026-12-10 對照命令。**原 F7 在 PATH 只為舊取鎖命令加 `strace -e inject=mkdir:delay_enter=1s`、在真實 mv 前等待 0.5 秒，其他命令和退出碼原樣傳遞。相同排程原版 10/10 漏項，修正版 0/10 漏項。新增的 `node --test --test-name-pattern='prunes only|same full digest|rename after hashing' dist/test/remote-agy-trust.test.js` 五項，Linux 有可用 strace 時自動放大舊工具競態（兩項 F7 只有在「Linux＋strace＋uutils 的 mkdir」時才是舊版的回歸防護，在 macOS 與 GNU coreutils 上舊版也會通過；新版不再呼叫 `mkdir …/lock`，strace 注入對新版不起作用，所以 `ln` 的 symlink 系統呼叫沒有被放大競態過）；同一測試套用原版 5/5 失敗，修正版 5/5 通過。兩個 editor 均觀察到三個寫入退出碼（兩次 0、一次 15）且最終保留兩筆。ISSUE-143 F9 須有過期鎖和兩個回收者，仍是獨立限制。
+
+**2026-12-10 本機檢查。**codex-pod 的 `node --test dist/test/remote-agy-trust.test.js dist/test/remote-codex-trust.test.js` 對應測試在 dash 與以 bash 作 sh 的 Linux 環境各 30/30 通過（原 agy 16 項、新增 5 項、codex 9 項）。開發中第一次 build 因測試 adapter 的錯誤碼型別仍含字串而失敗；改為只接受數字後，`npm run typecheck` 與 `npm run lint` 通過。
+
+**task 中斷與人工收尾（2026-12-10）：**implement 在 codex-pod 完成上述修改與驗證後，該 codex 帳號用量耗盡，task 以等待逾時（60 分鐘）結束，成果留在 pod 的工作目錄。依使用者決定由人工取回（`git diff` 套用到本機卡片 worktree，4 個檔案、與 pod 上一致）並收尾。
+
+**本機 macOS 驗證（2026-12-10）：**`npm run typecheck`、`npm run lint`（316 個 TypeScript 檔）通過；`npm test` 2,684 項，2,683 通過、0 失敗、1 略過；ISSUE-172 相關 7 項通過。
+
+**agy-pod 驗證（2026-12-10 07:24–07:45 UTC，Herdr pane 內執行，標籤 `cri-containerd.apparmor.d`）：**環境為 dash、`mkdir`／`ln` 皆為 uutils coreutils 0.10.0、1 顆 CPU、沒有 strace（新 F7 不放大競態，以一般時序執行）。`npm ci --include=dev` 成功；完整 `npm test` 2,684 項全過、0 失敗，約 13.5 分鐘；原 F7（`^F7: concurrent writers`）單獨重複 200 次，200 通過、0 失敗。
+
+**PR #475 獨立 review（2026-12-10）：**task 內 review 因 implement 逾時沒有執行，`card review`／`card loop` 也因 task 紀錄沒有 writer 而拒絕；改由獨立的 Claude 子代理唯讀審查，判定 **pass**。macOS 實測：`ln -s` 在 `b/lock` 已存在（目錄、指向目錄的 symlink、懸空 symlink、一般檔）時都回 1、不會跟進；8 個行程同搶 200 輪每輪恰一個贏家；新舊版鎖混用仍互斥。對照建置：新版 remote-agy-trust 20/20 通過，舊版在備份清理、讀取快照與 stale symlink 鎖 4 項失敗。已知限制（讀碼確認，同 ISSUE-143 F9）：過期回收的 `find` → `readlink` → `rm -f` 不是原子操作；trap 的 `rm -f` 不確認鎖屬於自己，持鎖超過 1 分鐘被回收後可能刪到別人的鎖（與舊版 `rmdir` 相同）。
+
+**uutils `ln` 競態的證據（2026-12-10，codex-pod，uutils coreutils 0.10.0，ssh session、不需終止行程）：未能確認。**review 指出新版的 `ln -s` 系統呼叫沒有被放大競態過。pod 重建後沒有 strace（非 root 無法安裝），改以 8 個行程同搶同一名稱各 2,000 輪：`ln -s` 0 輪、`mkdir` 0 輪出現多個贏家。對照組 `mkdir` 也抓不到已知的 bug，表示自然時序的壓力測試碰不到這個窄窗口，**這個結果不能證明 uutils `ln` 沒有同類問題**。推論（讀碼，未實測）：`mkdir` 誤回 0 來自「目錄已存在視為成功」的處理；`ln -s` 沒有這種語意，uutils 遇到 EEXIST 會把錯誤往上傳。下一步：在有 strace 的 Linux 以 `inject=symlink,symlinkat:delay_enter=1s` 對 `ln` 做對照。
+
+**待驗收。**合併後觀察 Ubuntu 與 macOS 的 CI。這輪未部署、未重啟 bridge，Discord／Herdr／CLI 端到端及歷史 CI 的實際觸發條件仍未驗證。
 
 ## ISSUE-171：遠端 machine 不能擔任 implement／fixer（寫入角色）
 
