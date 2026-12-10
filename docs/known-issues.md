@@ -2,7 +2,7 @@
 
 ## ISSUE-251：bridge 對外輸出前遮蔽 agent 登入憑證與常見 token 格式
 
-2026-12-10。狀態：**已修正、待驗收**（2026-12-10 獨立 review 判 `changes_requested` 而重新開啟；八項 finding 已在原始碼修正並通過本機自動化測試；尚未部署、尚未實機驗收；agy-pod 驗證仍受阻）。追蹤卡：`REQ-20261209-credential-redaction`。
+2026-12-10。狀態：**已修正、待驗收**（PR #469、#470 已合併，2026-12-10 02:45 UTC 部署；卡片／journal 側已實機驗收 1 次，見下方「實機驗收」；Discord 回覆路徑與 PR／commit 送出前拒絕尚未實機驗收；agy-pod 驗證仍受阻）。追蹤卡：`REQ-20261209-credential-redaction`。
 
 **分兩個 PR（2026-12-10）：**卡片 task 的成果共 25 個檔案，超過 PR 預檢上限 20，task 以「PR 預檢超限 MAX_REVIEW_FILES」結束（成果保留）。依使用者決定由人工拆成 PR A（遮蔽模組、Discord、通知、`card show`、PR／commit 拒絕）與 PR B（卡片帳本與事件、review 發現、handoff、team orchestration、coding report）。測試檔 `test/redact-exits.test.ts`、`test/redact-repair.test.ts` 依出口拆開；PR A 已合併（#469，`5891983`）；PR B 合併後 B 組出口才生效。PR A 單獨驗證（2026-12-10，本機 macOS）：`npm run typecheck`、`npm run lint`（316 個 TypeScript 檔）通過；`npm test` 2,673 項，2,672 通過、0 失敗、1 略過。反向對照：拿掉 `format.ts:splitDiscordText` 與 `github.ts:createPullRequest` 的遮蔽／拒絕後，`redact-exits` 3 項失敗，還原後 5 項通過。
 
@@ -28,6 +28,16 @@ PR B 單獨驗證（2026-12-10，本機 macOS，以 `5891983` 為基礎）：`sr
 8. `rd-evidence`：測試攔截真正的 Discord send／edit payload、真正的 `streamAgent` 進度編輯、落盤的卡片檔、journal 轉交與通知；正式精確值註冊（`registerBridgeSecrets`、`startMachineControlServer`）用真實函式走過；尾碼改用獨特假值斷言。暫時移除下列生產接線各一次，對應測試失敗，精確還原（sha 核對）後重跑通過：`main.ts` 串流預覽（`redact-repair` 1 失敗）、machine-control 註冊（1 失敗）、bot token 註冊（1 失敗）、`card-notify` 遮蔽（1 失敗）、`handoffTaskEvidence`（1 失敗）、`agentHeader`（2 失敗）、`card-findings` summary（1 失敗）、`card-commit` 標題（1 失敗）、Lead instruction（1 失敗）。
 
 **測試（2026-12-10，本機 macOS，第二輪）：**`npm run typecheck`、`npm run lint`（316 個 TypeScript 檔）退出碼 0。完整 `npm test`：2679 項，2678 過、0 失敗、1 略過；新增 `test/redact-repair.test.ts` 15 項（連同先前的 `redact-secrets` 33 項、`redact-exits` 7 項）。過程中一次失敗是既有 `card show` 測試期待舊標記 `[redacted token]`（已改為先套舊規則再套新規則，保留舊標記），另一次是 `concurrent handoff verification and cancellation cannot race in-flight dispatch` 在整套高負載時失敗，單獨重跑 3 次都通過，下一次整套也通過，判斷為與本改動無關的時間敏感測試，未另立 issue（再現時請重新開啟調查）。這些只是本機自動化結果，不是 Discord／Herdr／agy-pod 端到端驗收。
+
+**部署（2026-12-10，本機 macOS）：**PR A #469（`5891983`）、PR B #470（`d521adf`）合併後，確認會影響本機執行的檔案沒有變動、`active-streams.json` 為空，02:45 UTC 執行 `run.sh -r`。
+
+**實機驗收（2026-12-10 02:56–02:58 UTC，本機 macOS、bridge `d521adf`；唯讀沙盒卡 `REQ-20261210-redaction-live`，Lead 為本機 claude haiku）：卡片／journal 側通過，1 個樣本。**卡片只描述組法、不含完整字串；請 Lead 在 synthesis 逐行寫出自己組出的三個假 token（`ya29.` 加 40 個 `A`、`sk-ant-oat01-` 加 40 個 `B`、`ghp_` 加 36 個 `C`）與一行一般文字對照。
+- team journal：完整假字串 0 次；三者分別換成 `[REDACTED:google-access-token]`、`[REDACTED:anthropic-key]`、`[REDACTED:github-token]`；對照行原樣保留。
+- bridge console：`[redact] exit=team-journal types=anthropic-key,google-access-token,github-token`，只有出口與類型，畫面上完整假字串 0 次。
+- 整個 bridge 狀態目錄（卡片、journal、路由等）含完整假字串的檔案 0 個。
+- 完成通知是固定樣板，不含報告內容。
+- `card show` 與卡片檔本來就不顯示唯讀卡的報告，這個出口在本卡測不到（兩者都沒有假字串）。
+- Lead（claude）自己的 session 紀錄含完整假字串（agent 側，不在遮蔽範圍，見下方缺口）。
 
 **未驗證／缺口：**
 - 部署後以沙盒卡實機驗收（本卡不要求，尚未做）；預期：Discord、卡片 review／事件與 handoff 看到遮蔽標記或省略；含假 token 的 PR 標題／commit 是被拒絕且未公開。
