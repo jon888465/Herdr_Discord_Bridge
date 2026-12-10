@@ -125,6 +125,30 @@ agent 自己的登入憑證（例如 agy 的 OAuth 憑證）存放在 pod 的持
 
 **未驗證：**各 token 的授權範圍；codex-pod 的出站；agent 自己的紀錄檔（例如 agy 的 `brain/`、`conversations/`、codex 的 rollout）是否會寫入 token。
 
+### 候選：agent 與執行環境分成兩個 pod（2026-12-10 討論，未實作、未驗證）
+
+**想法：**agent CLI 與它的登入憑證放在 A pod，agent 執行的指令轉到 B pod（執行環境）去跑；B 沒有憑證、出站更嚴。目的是讓被 prompt injection 誘導的指令讀不到、也送不出 OAuth 憑證。
+
+**擋得住的：**
+- agent 經 shell 執行的所有指令（`cat`、`curl`、`git`、測試、build）都在 B，B 沒有憑證檔，被誘導的指令讀不到 refresh token，也無法從 B 外送。
+- 跑測試、build 等高風險動作與憑證分離。
+
+**擋不住或很難擋的：**
+1. **agent 內建的檔案工具：**CLI 的程序必須在有憑證的 A 執行，它內建的讀寫檔工具（非 shell）在 A 上作用，讀得到 A 家目錄的 token。各家情況不同（未逐一查證）：codex 主要靠 shell 讀檔、`apply_patch` 改檔，把 shell 轉到 B 效果最好；claude 有內建讀檔工具，但可用權限設定限制在工作目錄；agy 是否有內建讀檔工具、能否限制範圍未查。
+2. **token 在 A 的記憶體裡：**CLI 要呼叫模型就得持有 token。真正讓 agent 程序碰不到憑證，需要 auth-proxy 那種由代理人持有、注入 token 的設計；它目前只支援 API key，不支援訂閱制 OAuth（見下節）。
+3. **工作目錄要兩邊共用：**agent 在 A 改的檔案 B 要看得到，兩個 pod 需掛同一個卷（k3s 單節點技術上可行）。
+
+**大致做法（未驗證）：**A pod 放 agent CLI 與憑證，把 SHELL 換成 wrapper，每個指令轉送到 B 執行（ssh 或 `kubectl exec`；注意 ISSUE-250：從容器外 exec 進入的 session 無法送信號，轉送方式要能正確終止子行程）；B pod 放工具鏈、不放憑證、網路更嚴；兩邊共用工作目錄；herdr 與 bridge 不必改，agent 仍在 A 的 Herdr pane。
+
+**只靠 agent 的「專案目錄存取設定」擋不住（2026-12-10 討論）：**
+- 這類設定通常只限制 agent 內建的讀寫檔工具；寫程式的 agent 必須能跑 shell，shell 與 agent 同一使用者，`cat` 憑證檔不受工具層限制。
+- 各家 CLI 的沙盒多半限制「寫」而非「讀」（例如 codex 的 workspace-write 依公開文件讀取仍開放整個檔案系統，未實測）；claude 較新的 bash 沙盒據說可設定禁讀路徑，是否能在 Linux pod 使用未查證。
+- 目前 pod 連這一層都沒有：codex-pod 的 wrapper 帶 `--dangerously-bypass-approvals-and-sandbox`，agy-pod 的 wrapper 帶 `--dangerously-skip-permissions`，且 agy 回報自己的沙盒在 pod 上無法啟動。
+- 另有 symlink 跟隨與「token 在 CLI 程序記憶體內」等漏洞。
+- 有效的限制必須在作業系統層、涵蓋所有執行路徑（內建工具、shell 與其子行程）：Landlock／seccomp 之類讓 shell 及子行程讀不到憑證（但 CLI 本身要讀得到，需要 CLI 能把 shell 包進另一個受限沙盒，目前沒有現成設定），或讓執行指令的行程用不同 uid／不同容器（即上面的 A／B 拆分），由檔案權限直接擋住。工具層目錄限制只能減少「順手讀到」，擋不住被誘導的刻意讀取。
+
+**評估：**能明顯縮小「被誘導的 shell 指令偷 token」這條路，對 codex 最有效，但無法完全隔離憑證；投入不小（wrapper、共用卷、兩套 pod 設定）。建議先做成本最低的緩解（pod 的 agent 改用專用帳號、bridge 輸出遮蔽，見上節），之後若要再收緊，先針對 codex-pod 做「shell 轉送到執行 pod」的原型，並查證 agy、claude 的內建檔案工具能否限制範圍。
+
 ## openab/auth-proxy 調查（2026-12-09，只讀文件與程式，未實際執行）
 
 來源：GitHub `openabdev/auth-proxy` main 分支的 `README.md`、`deploy/k8s/pod.yaml`、`docs/session-plane.md`、`deploy/k8s/netinit/netinit.sh`、`docs/recipes/` 目錄，以及作者的開發紀錄 `https://notes.pahud.dev/auth-proxy-dev-log/`（記錄的是較舊的 commit，與 main 不一致時以 main 為準）。`docs/design/phase1.md` 只讀到前約三分之二。沒有 clone、build 或部署。
