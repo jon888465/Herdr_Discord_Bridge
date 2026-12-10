@@ -114,7 +114,7 @@ PR B 單獨驗證（2026-12-10，本機 macOS，以 `5891983` 為基礎）：`sr
 **未驗證／下一步：**
 1. agy-pod：已完成（見上方）。
 2. 查疊加標籤的成因。
-3. 2026-12-09 卡在 `instance-lock.test.js` 的那次 ssh 測試執行無法終止，會留到 codex-pod 下次重建（2026-12-10 只重建了 agy-pod）。
+3. 2026-12-09 卡在 `instance-lock.test.js` 的那次 ssh 測試執行：已清除。2026-12-10 05:13 UTC 以 `rollout restart` 重建 codex-pod（設定未改），之後 pod 內沒有任何 `node --test` 行程；新 pod 的 `herdr server` 由啟動腳本帶起、標籤正常，`/tmp` 下測試套件遺留的暫存目錄也一併清空。第一次 apt 失敗一次後在容器內重試成功，restarts 0。
 
 ## ISSUE-249：restart 測試的 create-local 案例會執行真的 hook 安裝程式
 
