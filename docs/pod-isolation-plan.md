@@ -121,6 +121,8 @@ agent 自己的登入憑證（例如 agy 的 OAuth 憑證）存放在 pod 的持
 5. 外洩應變：在服務的帳號設定撤銷該應用程式的存取權，再重新登入；只刪檔案沒有用。
 6. 長期：由代理人持有 refresh token、agent 只拿短效 token（auth-proxy 的設計目標，目前不支援 OAuth）。
 
+**agent 自身沙盒（2026-12-10 補）：**agy 在 agy-pod 上回報自己的沙盒模式無法執行（`fork/exec … operation not permitted`），改以非沙盒模式跑指令；pod 上的 agy wrapper 原本也帶 `--dangerously-skip-permissions`。所以 pod 上 agent 自己那一層的限制實際上不存在，只剩 pod 本身的隔離（非 root、出站白名單）。
+
 **未驗證：**各 token 的授權範圍；codex-pod 的出站；agent 自己的紀錄檔（例如 agy 的 `brain/`、`conversations/`、codex 的 rollout）是否會寫入 token。
 
 ## openab/auth-proxy 調查（2026-12-09，只讀文件與程式，未實際執行）

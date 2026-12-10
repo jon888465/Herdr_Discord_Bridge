@@ -1,5 +1,22 @@
 # Known Issues
 
+## ISSUE-252：workspace id 被重複使用時，autopick Lead 清理每分鐘記一次 label mismatch
+
+2026-12-10。狀態：**待調查**（讀碼與實查確認原因；沒有修正；不造成誤關，只是重複記錄）。
+
+**使用者可見症狀：**bridge console 每分鐘出現 `autopick Lead cleanup REQ-20261116-board-machine-connect: workspace label mismatch`（2026-12-10 一個 console 期間累積 16 次）。
+
+**預期行為：**卡片記錄的 autopick Lead workspace 已不存在時，清理應視為完成並停止重試，不重複記錄。
+
+**已確認事實（讀碼與實查）：**
+- `src/card-cleanup.ts`（約 102–117 行）依卡片的 `autopick_workspace_id` 與 `autopick_workspace_label` 清理 autopick Lead 的 workspace；workspace 不存在時安靜結束（ISSUE-158），存在但標籤不同時記 mismatch 並返回。
+- 舊卡 `REQ-20261116-board-machine-connect`（done，2026-11-17）記錄的是 `w8C`。本機 Herdr 之後把 `w8C` 這個 id 分配給另一張卡的 worktree workspace，標籤不同，所以每次掃描都記 mismatch。
+- 清理**正確地拒絕關閉**別人的 workspace，沒有誤關；問題只是卡片保留過期紀錄，造成每分鐘重複的 log。
+
+**修正範圍：**無（尚未處理）。可能方向：標籤不符時視為原 workspace 已不存在，清掉卡片上的 `autopick_workspace_id`／`autopick_workspace_label`（或記錄已處理），只記一次。
+
+**未驗證／下一步：**確認其他卡是否也有同樣的過期紀錄；決定修正方式後開卡。
+
 ## ISSUE-251：bridge 對外輸出前遮蔽 agent 登入憑證與常見 token 格式
 
 2026-12-10。狀態：**已修正、待驗收**（PR #469、#470 已合併，2026-12-10 02:45 UTC 部署；卡片／journal 側已實機驗收 1 次，見下方「實機驗收」；Discord 回覆路徑與 PR／commit 送出前拒絕尚未實機驗收；agy-pod 已於 2026-12-10 加裝 Node.js，受阻條件解除，完整測試尚未實跑）。追蹤卡：`REQ-20261209-credential-redaction`。
@@ -51,7 +68,7 @@ PR B 單獨驗證（2026-12-10，本機 macOS，以 `5891983` 為基礎）：`sr
 
 ## ISSUE-250：從容器外進入 codex-pod 的 session（ssh／exec）無法對任何行程送信號，連自己的子行程也殺不掉
 
-2026-12-09。狀態：**待調查**（現象已實測確認；疊加標籤的成因未確認；沒有修正）。
+2026-12-10。狀態：**待調查**（現象已實測確認；疊加標籤的成因未確認。agy-pod 的 pane 也受影響的部分已於 2026-12-10 以 pod 設定修正並實機驗收，見下方「agy-pod」）。
 
 **使用者可見症狀：**2026-12-09 在 codex-pod 用 ssh 執行完整 `npm test`（驗收 ISSUE-247）時，整套測試兩次卡死：`herdr-pty.test.js` 與 `instance-lock.test.js` 的逾時或「殺掉 owner 行程」案例失敗後，被測的子行程沒有結束，`node --test` 一直等待。`ISSUE-240` 的兩個「真實 `git fetch` 行程在預算內被終止」案例也失敗。從新的 ssh session、或從 NAS 以 `kubectl exec` 都無法結束那些行程（`kill` 回 Permission denied），最後靠重建 pod 才清掉。
 
@@ -73,7 +90,7 @@ PR B 單獨驗證（2026-12-10，本機 macOS，以 `5891983` 為基礎）：`sr
 
 **影響範圍：**
 - 受影響：從容器外進入的 session，包括 bridge 用 ssh 對遠端 machine 執行的一次性指令、人工 ssh 進 pod 跑的測試。
-- 不受影響（2026-12-09 實測，見下方）：bridge 在 pod 上真正跑 Agent 的 Herdr pane（`herdr server` 的子行程，標籤正常）。旁證：2026-12-08 卡片 verify 在 Herdr pane 內跑完整 `npm test` 時，`ISSUE-240` 與 `instance-lock` 這兩項不在 38 項失敗內（見 ISSUE-247）。未另外在 pane 內實測 kill。
+- 不受影響的條件：Herdr pane 只有在 `herdr server` 由容器啟動腳本帶起時才是正常標籤（codex-pod 2026-12-09 實測）；若 `herdr server` 是由 ssh session 帶起，它開出的所有 pane 也會繼承疊加標籤（agy-pod 2026-12-10 實測，見下方）。旁證：2026-12-08 卡片 verify 在 Herdr pane 內跑完整 `npm test` 時，`ISSUE-240` 與 `instance-lock` 這兩項不在 38 項失敗內（見 ISSUE-247）。未另外在 pane 內實測 kill。
 - ISSUE-247 驗收時在 ssh session 內看到的 3 項失敗與兩次卡死屬於本 issue，不是測試本身的問題。
 
 **修正範圍：**無（尚未處理）。可能方向（都涉及節點或部署設定，由使用者決定）：
@@ -84,8 +101,18 @@ PR B 單獨驗證（2026-12-10，本機 macOS，以 `5891983` 為基礎）：`sr
 
 **Herdr pane 內實測（2026-12-09，唯讀卡 `REQ-20261209-issue247-pod-acceptance`，Lead 為 codex-pod 的 codex）：不受影響。**pane 內 shell 的標籤是 `cri-containerd.apparmor.d (enforce)`（沒有疊加）；bash 對背景 `sleep 30` 送 `SIGTERM`，`kill` 退出碼 0，`wait` 回傳 143；node `child.kill("SIGKILL")` 回傳 `true`，子行程以 `SIGKILL` 結束。同一 pane 內的完整 `npm test` 沒有卡住（見 ISSUE-247）。
 
+**agy-pod（2026-12-10，本機 macOS、bridge `80d5193` 之後；agy-pod 先在 bridge config 開放遠端 Lead，見下）：**
+- ssh session 對照：標籤 `cri-containerd.apparmor.d//&unconfined`，bash `kill` Permission denied、node `child.kill` EACCES，與 codex-pod 相同。
+- 第一次唯讀卡 `REQ-20261210-issue250-agypod-kill`（03:34–03:36 UTC，Lead 為 agy-pod 的 agy）：**Herdr pane 內也是疊加標籤**，bash `kill` Permission denied、node `child.kill` EACCES。
+- 根因（實查）：agy-pod 的 pod 設定沒有在啟動腳本啟動 `herdr server`，server 是本機 bridge 第一次經 ssh 執行 `herdr remote-client-bridge` 時才順帶啟動（`herdr server` 的父行程是 `remote-client-bridge`），因此繼承 ssh 的疊加標籤，它開出的 pane 全部受影響。codex-pod 的啟動腳本以 agent 身分 `setsid herdr server`，所以 pane 正常。
+- 修正（pod 設定，不在 repo）：agy-pod 的啟動腳本比照 codex-pod，以 agent 身分在背景啟動 `herdr server`，沒有 workspace 時建立一個。03:59 UTC 重建（restarts 0），新的 `herdr server` 父行程為啟動腳本、標籤 `cri-containerd.apparmor.d`。
+- 修正後重跑（唯讀卡 `REQ-20261210-issue250-agypod-kill-r2`，04:15–04:17 UTC）：pane 標籤 `cri-containerd.apparmor.d`；bash `kill_exit=0`、`wait_status=143`；node `kill returned true`、`child exit null SIGKILL`；`node -v` v26.13.1。**通過。**
+- 原卡改回 ready 後沒有被撿（卡片 `tasks` 仍記著已完成的 task），改以複製的 `-r2` 卡重跑。
+- 同時驗證：agy-pod 擔任遠端 Lead 兩次都正常（各約 2 分鐘，沒有卡在信任提示）。bridge config 在 agy-pod 的 `cardReview` 加上 `lead: true`（2026-12-10 03:32 UTC 重啟生效）。
+- Lead 報告另記：agy 自己的沙盒模式在 pod 上無法執行（`fork/exec … operation not permitted`），改以非沙盒模式執行；見 `docs/pod-isolation-plan.md`「agent 登入憑證／安全評估」。
+
 **未驗證／下一步：**
-1. 檢查 agy-pod 是否相同（2026-12-10 agy-pod 已加裝 Node.js，可以照 codex-pod 的方式在 Herdr pane 與 ssh session 各實測一次 kill 子行程）。
+1. agy-pod：已完成（見上方）。
 2. 查疊加標籤的成因。
 3. 2026-12-09 卡在 `instance-lock.test.js` 的那次 ssh 測試執行無法終止，會留到 codex-pod 下次重建（2026-12-10 只重建了 agy-pod）。
 
