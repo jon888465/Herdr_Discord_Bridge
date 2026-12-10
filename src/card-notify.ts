@@ -3,6 +3,7 @@
 // 通知失敗一律不影響 autopick、card loop、card merge。
 
 import { createHash } from "node:crypto";
+import { redactOutbound } from "./redact-secrets.js";
 import { deliveryLimitNotification } from "./card-review-fetch.js";
 import { isCardId, parseNotifyTarget, type Card } from "./card.js";
 import type { LogEntry } from "./card-ledger.js";
@@ -310,13 +311,17 @@ export function createCardNotifier(deps: NotifyDeps) {
           }
           if (!captured && !record(card.id, `${key}-target`, destination!))
             continue;
-          const text = message(
-            card,
-            event,
-            deps.prUrl(card.id) ??
-              /https:\/\/github\.com\/[^\s]+\/pull\/[0-9]+/.exec(
-                event.text,
-              )?.[0],
+          // Discord 與 Agent pane 兩個目的地共用這一份；帳本中的舊名稱（profile 等）也在這裡遮蔽，帳本本身不改寫。
+          const text = redactOutbound(
+            message(
+              card,
+              event,
+              deps.prUrl(card.id) ??
+                /https:\/\/github\.com\/[^\s]+\/pull\/[0-9]+/.exec(
+                  event.text,
+                )?.[0],
+            ),
+            "card-notify",
           );
 
           if (target.kind === "discord") {

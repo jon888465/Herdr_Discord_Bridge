@@ -14,6 +14,7 @@ import {
   StringSelectMenuBuilder,
 } from "discord.js";
 import { splitFinalMarkdown } from "./final-format.js";
+import { redactOutbound } from "./redact-secrets.js";
 import type { DiscordConfig } from "./config.js";
 import {
   agentHeader,
@@ -89,6 +90,13 @@ export type PromptHandler = (
   context: CommandContext,
   text: string,
 ) => Promise<void>;
+
+/** 附件只遮蔽顯示檔名；來源檔案路徑與內容維持原樣。 */
+function attachmentOf(file: { path: string; name: string }): AttachmentBuilder {
+  return new AttachmentBuilder(file.path, {
+    name: redactOutbound(file.name, "discord-attachment-name"),
+  });
+}
 
 export class DiscordAdapter {
   readonly name = "discord";
@@ -173,8 +181,9 @@ export class DiscordAdapter {
       .setPlaceholder("Choose a model")
       .addOptions(
         models.slice(0, 25).map((model) => ({
-          label: model.slice(0, 100),
-          value: model.slice(0, 100),
+          // 先遮蔽再截斷；選項文字會顯示並送進 Discord。
+          label: redactOutbound(model, "discord-picker").slice(0, 100),
+          value: redactOutbound(model, "discord-picker").slice(0, 100),
         })),
       );
     return message.reply({
@@ -243,7 +252,7 @@ export class DiscordAdapter {
     if (!files.length) return;
     const channel = message.channel as TextChannel | ThreadChannel;
     await channel.send({
-      files: files.map((f) => new AttachmentBuilder(f.path, { name: f.name })),
+      files: files.map((f) => attachmentOf(f)),
       allowedMentions: { parse: [] },
     });
   }
@@ -270,7 +279,7 @@ export class DiscordAdapter {
     if (files.length)
       await channel.send({
         files: files.map(
-          (f) => new AttachmentBuilder(f.path, { name: f.name }),
+          (f) => attachmentOf(f),
         ),
         allowedMentions: { parse: [] },
       });
@@ -288,7 +297,7 @@ export class DiscordAdapter {
     if (files.length)
       await channel.send({
         files: files.map(
-          (f) => new AttachmentBuilder(f.path, { name: f.name }),
+          (f) => attachmentOf(f),
         ),
         allowedMentions: { parse: [] },
       });
@@ -348,7 +357,7 @@ export class DiscordAdapter {
       channel instanceof ThreadChannel
         ? channel
         : await message.startThread({
-            name: `↩ ${title}`.slice(0, 90),
+            name: redactOutbound(`↩ ${title}`, "discord-thread-name").slice(0, 90),
             autoArchiveDuration: 1440,
           });
     const approval = this.routing.createApproval({

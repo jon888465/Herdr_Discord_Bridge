@@ -14,6 +14,7 @@ import { execFile } from "node:child_process";
 import path from "node:path";
 import { promisify } from "node:util";
 import { redactSecrets } from "./redact.js";
+import { screenSensitive } from "./redact-secrets.js";
 
 export type Exec = (
   file: "git" | "gh",
@@ -430,6 +431,16 @@ export async function createPullRequest(
       "invalid",
       `the body must be 1 to ${MAX_BODY} characters`,
     );
+  // 公開 repo 的 PR 無法刪除：標題或內文含 token 就拒絕，不送出，也不把原值放進錯誤訊息。
+  if (
+    screenSensitive(input.title, "pull-request", "rejected") ||
+    screenSensitive(input.body, "pull-request", "rejected")
+  ) {
+    throw new GithubError(
+      "invalid",
+      "the title or body appears to contain a credential",
+    );
+  }
   const out = await run(
     exec,
     "gh",
