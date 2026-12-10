@@ -2,7 +2,7 @@
 
 ## ISSUE-251：bridge 對外輸出前遮蔽 agent 登入憑證與常見 token 格式
 
-2026-12-10。狀態：**已修正、待驗收**（PR #469、#470 已合併，2026-12-10 02:45 UTC 部署；卡片／journal 側已實機驗收 1 次，見下方「實機驗收」；Discord 回覆路徑與 PR／commit 送出前拒絕尚未實機驗收；agy-pod 驗證仍受阻）。追蹤卡：`REQ-20261209-credential-redaction`。
+2026-12-10。狀態：**已修正、待驗收**（PR #469、#470 已合併，2026-12-10 02:45 UTC 部署；卡片／journal 側已實機驗收 1 次，見下方「實機驗收」；Discord 回覆路徑與 PR／commit 送出前拒絕尚未實機驗收；agy-pod 已於 2026-12-10 加裝 Node.js，受阻條件解除，完整測試尚未實跑）。追蹤卡：`REQ-20261209-credential-redaction`。
 
 **分兩個 PR（2026-12-10）：**卡片 task 的成果共 25 個檔案，超過 PR 預檢上限 20，task 以「PR 預檢超限 MAX_REVIEW_FILES」結束（成果保留）。依使用者決定由人工拆成 PR A（遮蔽模組、Discord、通知、`card show`、PR／commit 拒絕）與 PR B（卡片帳本與事件、review 發現、handoff、team orchestration、coding report）。測試檔 `test/redact-exits.test.ts`、`test/redact-repair.test.ts` 依出口拆開；PR A 已合併（#469，`5891983`）；PR B 合併後 B 組出口才生效。PR A 單獨驗證（2026-12-10，本機 macOS）：`npm run typecheck`、`npm run lint`（316 個 TypeScript 檔）通過；`npm test` 2,673 項，2,672 通過、0 失敗、1 略過。反向對照：拿掉 `format.ts:splitDiscordText` 與 `github.ts:createPullRequest` 的遮蔽／拒絕後，`redact-exits` 3 項失敗，還原後 5 項通過。
 
@@ -15,6 +15,7 @@ PR B 單獨驗證（2026-12-10，本機 macOS，以 `5891983` 為基礎）：`sr
 **歷史（保留）：**
 - 第一輪實作（2026-12-10）：新模組 `src/redact-secrets.ts`；接上 `splitDiscordText`、`splitFinalMarkdown`、`main.ts` 串流預覽、`boundedHandoffSummary`、`bounded`、`parseCodingResult`、`card-review`、`card-events`、`CardStore.appendLog`、`createPullRequest`、thread 名稱。本機 `npm test`：2664 項，2663 過、0 失敗；`redact-secrets` 33 項、`redact-exits` 7 項；暫時拿掉 `splitDiscordText` 的遮蔽，`redact-exits` 2 項失敗，還原後 7/7 通過。
 - agy-pod 驗證（2026-12-10，快照 `b0e3cb9`）：`npm run typecheck`、`npm run lint`、`npm test` 三項都是 exit 127（`npm: command not found`，pod 沒有 Node.js／npm，也沒有 `node_modules`）。**受阻**，條件：pod 映像安裝 Node.js 22+ 與依賴，或改派有 Node 的機器；本輪沒有解除。
+- agy-pod 加裝 Node.js（2026-12-10 03:12 UTC，解除上一項的受阻條件）：比照 codex-pod，在本機下載官方 `node-v26.13.1-linux-x64.tar.gz`（核對 nodejs.org 公布的 SHA256；pod 白名單沒有 nodejs.org），以 agent 身分解壓到家目錄持久卷的 `~/.local/node-v26.13.1`，`~/.local/node` 連結與 `~/.local/bin/{node,npm,npx}`；pod 的部署設定（不在 repo）在啟動腳本的 apt 清單加 `libatomic1`、並把 node／npm／npx 連到 `/usr/local/bin`，重建後 restarts 0。實測：`node` v26.13.1、npm 11.20.0；在 pod 的 `/tmp` clone 本 repo 後 `npm ci --include=dev` 與 `npm run build` 成功（依賴經 proxy 從 npm registry 取得）。agy-pod 上的完整 `npm test` 尚未實跑；依 ISSUE-250，應在 Herdr pane 內執行。
 - 獨立 review（codex-pod，2026-12-10，同一版本）：`changes_requested`，八項 finding，已用假值重現。**重新開啟。**
 
 **第二輪修正（2026-12-10，原始碼；各項 finding → 修正位置 → 測試，皆在 `test/redact-repair.test.ts`）：**
@@ -84,9 +85,9 @@ PR B 單獨驗證（2026-12-10，本機 macOS，以 `5891983` 為基礎）：`sr
 **Herdr pane 內實測（2026-12-09，唯讀卡 `REQ-20261209-issue247-pod-acceptance`，Lead 為 codex-pod 的 codex）：不受影響。**pane 內 shell 的標籤是 `cri-containerd.apparmor.d (enforce)`（沒有疊加）；bash 對背景 `sleep 30` 送 `SIGTERM`，`kill` 退出碼 0，`wait` 回傳 143；node `child.kill("SIGKILL")` 回傳 `true`，子行程以 `SIGKILL` 結束。同一 pane 內的完整 `npm test` 沒有卡住（見 ISSUE-247）。
 
 **未驗證／下一步：**
-1. 檢查 agy-pod 是否相同。
+1. 檢查 agy-pod 是否相同（2026-12-10 agy-pod 已加裝 Node.js，可以照 codex-pod 的方式在 Herdr pane 與 ssh session 各實測一次 kill 子行程）。
 2. 查疊加標籤的成因。
-3. 2026-12-09 卡在 `instance-lock.test.js` 的那次 ssh 測試執行無法終止，會留到 pod 下次重建。
+3. 2026-12-09 卡在 `instance-lock.test.js` 的那次 ssh 測試執行無法終止，會留到 codex-pod 下次重建（2026-12-10 只重建了 agy-pod）。
 
 ## ISSUE-249：restart 測試的 create-local 案例會執行真的 hook 安裝程式
 
