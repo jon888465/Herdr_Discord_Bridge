@@ -1,3 +1,4 @@
+import { agyReady } from "./helpers/agy-screen.js";
 import test from "node:test";
 import assert from "node:assert/strict";
 import os from "node:os";
@@ -457,6 +458,11 @@ for (const kind of ["claude", "codex", "agy", "pi"] as const) {
   for (const settled of ["idle", "done"] as const) {
     test(`${kind} waits for working -> ${settled} before routing`, async () => {
       const h = harness({ readyPollMs: 1 });
+      if (kind === "agy") {
+        const request = h.deps.port.request;
+        h.deps.port.request = async (method, params, options) =>
+          method === "agent.read" ? { read: { text: agyReady } } : request(method, params, options);
+      }
       let reads = 0;
       h.deps.port.listAgentsWithWorkspaceNames = async () => [
         {

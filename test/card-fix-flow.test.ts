@@ -1,3 +1,4 @@
+import { agyReady } from "./helpers/agy-screen.js";
 import test from "node:test";
 import assert from "node:assert/strict";
 import type { Card } from "../src/card.js";
@@ -80,7 +81,7 @@ function setup(options: Options = {}) {
         return options.split?.() ?? { pane: { pane_id: "w5:p9", workspace_id: "w5", terminal_id: "term_new" } };
       if (method === "pane.get") return { pane: { pane_id: "w5:p9", terminal_id: "term_new" } };
       if (method === "agent.read") {
-        const queue = options.screens ?? [""];
+        const queue = options.screens ?? [agyReady];
         const text = queue.length > 1 ? (queue.shift() as string) : queue[0];
         return { read: { text } };
       }
@@ -149,7 +150,7 @@ test("a clean fix opens a fresh pane with the author's own kind, runs one turn, 
   assert.equal(result.ok && result.closed, true);
   assert.deepEqual(
     names(log),
-    ["state", "pane.layout", "pane.split", "startAgent", "runTurn", "state", "changedFiles", "listAgents", "pane.get", "pane.close"],
+    ["state", "pane.layout", "pane.split", "startAgent", "agent.read", "runTurn", "state", "changedFiles", "listAgents", "pane.get", "pane.close"],
     log.join("\n"),
   );
   assert.match(prompts[0], /<<<FIX_DATA id=REQ-20261104-export/);

@@ -1,3 +1,4 @@
+import { agyReady } from "./helpers/agy-screen.js";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
@@ -119,16 +120,19 @@ function fixture(t: TestContext) {
       afterClaim(current);
       return structuredClone(current);
     },
-    async request(method: string, params: { pane_id: string }) {
-      const current = live.get(params.pane_id);
+    async request(method: string, params: { pane_id?: string; target?: string }) {
+      const paneId = method === "agent.read" ? params.target : params.pane_id;
+      const current = live.get(paneId ?? "");
       if (!current) throw new HerdrError(method, "pane_not_found", "missing");
+      if (method === "agent.read" && current.agent === "agy")
+        return { read: { text: agyReady } };
       if (method === "pane.get")
         return { pane: { terminal_id: current.terminal_id } };
       if (method === "pane.close") {
         if (closeError === params.pane_id)
           throw new Error("close refused by fixture");
-        closed.push(params.pane_id);
-        live.delete(params.pane_id);
+        closed.push(current.pane_id);
+        live.delete(current.pane_id);
         return {};
       }
       throw new Error(`unexpected RPC ${method}`);

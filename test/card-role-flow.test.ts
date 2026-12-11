@@ -1,3 +1,4 @@
+import { agyReady } from "./helpers/agy-screen.js";
 import test from "node:test";
 import assert from "node:assert/strict";
 import type { AgentRecord } from "../src/types.js";
@@ -74,6 +75,7 @@ function fixture(patch: Partial<AgentRecord> = {}) {
           },
         };
       if (method === "pane.get") return { pane: { terminal_id: "new-term" } };
+      if (method === "agent.read") return { read: { text: agyReady } };
       return {};
     },
     listAgentsWithWorkspaceNames: async () => [{ ...fresh(), ...patch }],
@@ -228,6 +230,7 @@ test("task-scoped sessions do not share bindings across roles/models even with t
   const closed: string[] = [];
   const port = {
     request: async (method: string) => {
+      if (method === "agent.read") return { read: { text: agyReady } };
       if (method === "pane.get")
         return { pane: { terminal_id: current.terminal_id } };
       if (method === "pane.close") closed.push(current.pane_id);
@@ -307,6 +310,7 @@ test("readiness-after-launch model mismatch closes the owned fresh pane", async 
   let closes = 0;
   const port = {
     request: async (method: string) => {
+      if (method === "agent.read") return { read: { text: agyReady } };
       if (method === "pane.get") return { pane: { terminal_id: "new-term" } };
       if (method === "pane.close") closes++;
       return {};

@@ -1,3 +1,4 @@
+import { agyReady } from "./helpers/agy-screen.js";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
@@ -628,12 +629,18 @@ test("a profile started as a different CLI fails immediately instead of waiting"
 
 // ISSUE-107：agy 啟動時沒有 session，處理完第一個回合後才被 Herdr 登記；經過驗證的回合結果要能更新綁定，
 // 之後同一個 profile 才能再被 acquire（否則 unknown → known 會被當成 session 改變而拒絕）。
+async function readAgyReadyScreen(method: string) {
+  assert.equal(method, "agent.read");
+  return { read: { text: agyReady } };
+}
+
 function agyFixture() {
   const dir = mkdtempSync(join(tmpdir(), "bridge-pool-agy-"));
   const file = join(dir, "pool.json");
   const agy = { id: "agy", kind: "agy" };
   const agents: AgentRecord[] = [lead];
   const port = {
+    request: readAgyReadyScreen,
     listAgentsWithWorkspaceNames: async () => agents,
     startProfile: async (
       _lead: AgentRecord,
@@ -723,6 +730,7 @@ async function guardFixture(kind = "agy") {
   const profile = { id: "p", kind };
   const agents: AgentRecord[] = [lead];
   const port = {
+    request: readAgyReadyScreen,
     listAgentsWithWorkspaceNames: async () => agents,
     startProfile: async (
       _lead: AgentRecord,
