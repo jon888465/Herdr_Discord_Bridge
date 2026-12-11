@@ -1,8 +1,96 @@
 # Known Issues
 
+## ISSUE-257：同一張卡分多個 task 接續完成時，`card commit` 只 stage 最後一輪實作回報的檔案
+
+2026-12-11。狀態：**待調查**（現象已確認；根因未讀碼確認）。
+
+**使用者可見症狀：**`REQ-20261211-issue253-agy-cold-start` 先後由 5 個 task 在同一個 worktree 接續完成（前幾個因 ISSUE-255、codex 額度、agy-pod 連線、登入過期而取消或停下，後一輪都「從現有未 commit 修改接著做」）。最後一個 task（`task-71e1ce20…`）的 review 與 verify 驗的是整個 worktree（20 個路徑，指紋 `ef213790d00a`），但 `card commit` 只 commit 了 6 個檔案（最後一輪實作回報的 `files`），其餘 14 個（含 `src/agent-ready.ts`、`src/card-worktree-flow.ts`、新檔 `test/helpers/agy-screen.ts`）留在工作樹。`card commit` 回報成功、沒有警告。
+
+**預期行為：**SPEC 寫「只 stage 已驗證版本裡的檔案」；已驗證版本是整個 worktree 指紋，應該全部 stage，或在無法對齊時拒絕並說明，不能 commit 一個沒有被驗證過的子集合。
+
+**重現方式／環境：**2026-12-11，本機 macOS，bridge 為 main `b4721cb`。手動 `card assign … --coding`，worktree 先有前幾輪留下的修改。
+
+**已確認根因：**未確認。推測 `card commit` 以最後一個 implement artifact 的回報檔案（或 `deliveryPaths`）決定要 stage 什麼，而不是以驗證指紋涵蓋的全部變更（未讀碼確認）。
+
+**處理：**未 push 前發現，在 worktree 另以一個 commit（`545c5d6`）補上其餘 14 個檔案，使分支內容等於驗證版本，之後 `card pr` 開出 PR #479。
+
+**修正範圍：**無。
+
+**測試命令與結果：**無程式改動，未跑測試。
+
+**未驗證／下一步：**讀 `card commit` 的 stage 邏輯確認根因；補回歸測試（worktree 有前一個 task 的未 commit 修改、最後一輪只回報部分檔案）。
+
+## ISSUE-256：手動 `card assign` 的 task 以 `blocked` 結束時，卡片沒有流程紀錄、notify 對象收不到通知
+
+2026-12-11。狀態：**待調查**（現象已觀察；根因未讀碼確認）。
+
+**使用者可見症狀：**`REQ-20261211-issue253-agy-cold-start` 第三輪由 console 手動 `card assign … --coding` 開始（task `task-7ef01664…`）。task 在 `03:32:56Z` 記下 `task_failed`，最終狀態 `blocked`（detail：`one or more Assignments failed; synthesis is partial; no successful verification for the current version`，原因是 agy-pod 的 verify 回 `herdr agent.wait socket closed before response`）。一個半小時後（`05:08Z`）卡片仍是 `in_progress`，流程紀錄最後一筆是 `03:20:57Z` 的 `role_assigned`，沒有 failed／stopped 事件；卡片有 `notify`，但 notify 對象沒有收到任何通知，是使用者問進度才發現。
+
+**預期行為：**task 停下需要人處理時（含 `blocked`），卡片要有流程紀錄，notify 對象要收到通知。
+
+**重現方式／環境：**2026-12-11，本機 macOS，bridge 為 main `b4721cb`。手動 `card assign`（非 autopick）。
+
+**已確認根因：**未確認。推測：卡片同步只處理 completed／failed／cancelled 的 task，`blocked` 不寫事件；autopick 會自己寫 `autopick_stopped`，手動指派沒有這一層，所以通知器沒有事件可送（未讀碼確認）。
+
+**修正範圍：**無。
+
+**測試命令與結果：**無程式改動，未跑測試。
+
+**未驗證／下一步：**讀卡片同步與通知器的程式確認根因；決定 `blocked` 是否寫入卡片事件並通知。
+
+## ISSUE-255：Worker 在 TUI 裡排隊提問、自己還在工作時，bridge 每秒開一個新提問，約 2 分鐘撞到 128 題上限，task 失敗
+
+2026-12-11。狀態：**待調查**（讀碼與 task 紀錄確認觸發機制；沒有修正）。
+
+**使用者可見症狀：**`REQ-20261211-issue253-agy-cold-start`（autopick、L2）的實作 Worker（本機 codex gpt-6.2-sol，assignment `impl-agy-ready`）做到一半，在 codex TUI 裡排了一個問題：「可否擴充寫入範圍，修改 `src/card-worktree-flow.ts` 與受影響的測試 fixture？」。codex 本身仍在工作（畫面顯示 `Working (4m 03s …)`、`Queued follow-up inputs ? 1 question`），Herdr 把它標為 `blocked`。bridge 從 `01:54:04Z` 到 `01:55:47Z` 開了 128 個 `question_opened`（每個都把前一個標成 `stale`），`01:55:49Z` 實作以 `Team question limit reached; inspect/cancel task` 失敗；review、verify 因相依而失敗，task `blocked`，卡片 `autopick_stopped`（「review 條件、等待人工處理未滿足」）。沒有人收到這個問題可以回答。
+
+**預期行為：**同一個未回答的問題只開一次；畫面上計時器之類的變動不應被當成新問題。Worker 仍在工作、問題只是排隊時，不應消耗提問上限，也不應讓 task 失敗。
+
+**重現方式／環境：**2026-12-11，本機 macOS，bridge 為 main `b4721cb`（2026-12-10 11:32 啟動）。task `task-634b6185…`。
+
+**已確認的觸發機制（讀碼＋task 紀錄）：**`src/team-task-engine.ts` 的 `onQuestion` 讀 visible 畫面最後 40 行，以 `questionFingerprint(agent, snapshot)` 判斷是不是同一題；只有 fingerprint 跟上一題相同才略過。codex 畫面上的 `Working (…s)` 計時器每秒在變，所以每次輪詢都算出新的 fingerprint，被當成新問題；128 題中最後 200 字元相同的只有 63 題，其餘都因畫面變動而不同。上限在同一檔案（`task.questions.length >= 128`）。
+
+**未確認：**問題被 Herdr 判 `blocked` 後，autopick（本機 console 使用者 `autopick`）的提問會送到哪裡、有沒有人能看到；codex 在 working 中排隊的問題，Herdr 是否本來就該回報 `blocked`。
+
+**修正範圍：**無。可能方向（未驗證）：fingerprint 只取問題本身（排除狀態列、計時器），或同一 terminal 已有 pending 的問題時不再開新題；Agent 仍在 working 時不算提問。
+
+**影響：**ISSUE-253 的實作因此中斷，worktree 留有未 commit 的部分修改（8 個檔案、+354／−42，未經 review、未跑測試）。
+
+**測試命令與結果：**無程式改動，未跑測試。
+
+**未驗證／下一步：**用假 port 寫回歸測試重現（同一題、畫面計時器變動）；決定修法後另開卡。
+
+## ISSUE-254：bridge 程序記憶體佔用偏高（約 0.9–1 GB），疑似洩漏
+
+2026-12-11。狀態：**待調查**（只量到現況，沒有成長趨勢與根因）。
+
+**使用者可見症狀：**本機 macOS（實體記憶體約 5 GB）記憶體吃緊時查看，bridge 主程序（`node dist/src/index.js`）的記憶體佔用在常駐行程中排第二。整機狀況：PhysMem 已用 4,994 MB（wired 2,241 MB、compressor 1,685 MB）、只剩 106 MB 未用；swap 已用 4,420／5,120 MB；CPU sys 58.9%。記憶體吃緊可能拖慢 Agent 冷啟動，放大 ISSUE-253 的時序問題（推測，未量測）。
+
+**預期行為：**bridge 只做路由、串流與卡片流程，常駐記憶體應穩定在一般 Node 服務的範圍，不隨執行時間持續成長。
+
+**量測紀錄（本機 macOS；bridge 為 main `b4721cb`，2026-12-10 11:32 啟動）：**
+
+| 時間（+0800） | 已執行 | `top` MEM | RSS | 備註 |
+|---|---|---|---|---|
+| 2026-12-11 09:47 | 約 22 時 14 分 | 931 MB | — | 依記憶體排序的 `top` |
+| 2026-12-11 09:49 | 22 時 16 分 | 987 MB | 12 MB | RSS 很小：大部分已被壓縮或換到 swap |
+| 2026-12-11 09:59 | 22 時 26 分 | 1,006 MB | 14 MB | 期間 bridge 在跑 ISSUE-253 卡片（開 worktree、多個 Worker、128 次提問） |
+
+`top` 的 MEM 包含壓縮與 swap 的部分，跟 RSS 不同。12 分鐘內從 931 MB 到 1,006 MB（約 +75 MB），10 分鐘內 +19 MB。有上升，但這段時間剛好有卡片在跑，**分不出是洩漏還是工作中的正常用量**；要在沒有卡片執行時再量，或比對 heap snapshot。同時整機 swap 由 5,120 MB 擴大到 6,144 MB（已用 5,029 MB），記憶體吃緊仍在加劇。
+
+**已確認根因：**未確認。可能方向（未驗證）：串流或輸出緩衝沒有釋放、卡片／task 帳本在記憶體裡越積越多、遠端 machine 連線或 tunnel 的物件沒有回收。
+
+**修正範圍：**無。
+
+**測試命令與結果：**無程式改動，未跑測試。
+
+**未驗證／下一步：**10 分鐘後再量一次判斷是否持續成長；若持續成長，用 `node --inspect` 或 `--heapsnapshot-signal` 取兩份 heap snapshot 比對。重啟 bridge 可暫時釋放，但要等執行中的卡片結束。
+
 ## ISSUE-253：agy 輸入框未繪出即收到第一個 prompt，任務停在派送事件
 
 更新日期：2026-12-11。狀態：已修正、待驗收。
+
+**合併與部署狀態（2026-12-11）：**PR #479 於 07:31 UTC squash merge 進 main（`7662e56`）。`card loop` 的 PR review 跑滿 3 輪仍是 inconclusive（驗收條件中「PR 內文寫明去識別化」「npm run check 通過」reviewer 無法從 diff 判斷），使用者決定改由人工 merge；merge 前 GitHub CI（macOS、ubuntu）在 head `fd9da2b` 全過。卡片上沒有「review 通過」的紀錄。同日約 07:45 UTC 以 main `d54f19c`（含本修正）執行 `scripts/run.sh -r` 重啟本機 bridge，新行為已在執行中的 bridge 生效；**實機驗收尚未進行**，待另開沙盒卡（重啟前的事件不會補送）。
 
 **使用者可見症狀：**本機 agy Lead 的第一個規劃 prompt 出現在原始終端的啟動畫面上方。介面繪出後輸入框仍空白，任務停在 `turn_dispatched`；該回合上限為 1 小時，使用者約 6 分鐘後取消。
 
@@ -178,7 +266,11 @@ PR B 單獨驗證（2026-12-10，本機 macOS，以 `5891983` 為基礎）：`sr
 
 ## ISSUE-247：遠端 machine（codex-pod）上完整 npm test 有 38 項與改動無關的失敗
 
-更新日期：2026-12-09。狀態：**已驗收**（本卡的完整測試驗收）。先前在 codex-pod 的 Herdr pane 跑完整 `npm test`，失敗由 38 項降為 3 項。本次修正版於同一環境完整執行一次，0 項失敗。codex-pod 與 agy-pod 已於 2026-12-08 08:58 UTC 在啟動腳本的 apt 安裝清單加入 `jq` 並重建。
+更新日期：2026-12-11。狀態：**重新開啟／待調查**（2026-12-11 在 codex-pod 再出現 1 項與改動無關的失敗；以下保留 2026-12-09 的驗收紀錄）。
+
+**2026-12-11 重新開啟：**`REQ-20261211-issue253-agy-cold-start` 的 verify（codex-pod，task `task-f32f6f3d…`）連跑兩次 `npm run check`：第 1 次 2,702 項全過（約 14 分鐘）；第 2 次 2,701 過、**1 失敗**：`test/runtime-core-transport.test.ts` 的「Core transport 拒絕 json 且有界結束」，拋出 `RuntimeError: 無法連線所選 Core runtime`（逾時路徑），而不是預期的 json 錯誤。這正是下方表格已列的風險（JSON 案例可能在收到壞資料前逾時）。該卡沒有改這個測試或 `src/runtime/` 相關程式。當時本機與 pod 負載都高（本機 swap 已用約 5 GB，見 ISSUE-254），根因未確認；下一步是讓這個案例的逾時不受機器速度影響，或在 pod 上重複執行量測失敗率。
+
+先前狀態（2026-12-09）：**已驗收**（本卡的完整測試驗收）。先前在 codex-pod 的 Herdr pane 跑完整 `npm test`，失敗由 38 項降為 3 項。本次修正版於同一環境完整執行一次，0 項失敗。codex-pod 與 agy-pod 已於 2026-12-08 08:58 UTC 在啟動腳本的 apt 安裝清單加入 `jq` 並重建。
 
 **使用者可見症狀：**卡片 task 內的 verify 派到遠端 machine 時，完整 `npm test` 失敗、拖很久，task 以「no successful verification」結束，即使改動本身沒問題。2026-12-08 卡 `REQ-20261208-agent-quota-script` 的 verify 在 codex-pod 上：2,578 項中 38 項失敗，改動前的 main 也一樣，本機 macOS 全過；verify 重跑約 40 分鐘。同日 wubuntu 的 pi 當作者時也在遠端記到 18 項失敗（PR #454，本機複驗全過）。
 
@@ -282,6 +374,8 @@ PR B 單獨驗證（2026-12-10，本機 macOS，以 `5891983` 為基礎）：`sr
 ## ISSUE-246：規劃 coding 角色時看不到候選 Agent 的剩餘額度
 
 更新日期：2026-12-08。狀態：**已修正、待驗收**。卡片：`REQ-20261208-agent-quota-script`。
+
+**2026-12-11 使用觀察：**額度摘要只給 Lead 參考，卡片 `roles` 指定的 Agent 額度低時照樣開始；`REQ-20261211-issue253-agy-cold-start` 因此跑到一半改派。當時本機 claude、agy 與所有遠端 machine 都是 `unknown`；用 ssh 讀 codex-pod 的 rollout，5h 重置時間與本機 codex 相同到秒，推定共用帳號（未另行確認）。後續卡：`REQ-20261211-quota-aware-roles`（draft）。
 
 症狀與根因：原本的 `usage` 解析 pane 畫面，`quota status` 顯示操作者回報；coding 規劃提示沒有各候選的被動額度快照。可在舊版開 coding 任務查看規劃提示重現。期望能辨識資料時間、過期與未知，交由 Lead 衡量預計用量。
 
