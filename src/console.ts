@@ -217,6 +217,14 @@ export async function routeConsoleCommand(
     inAllowlist(config.discord.allowedChannelIds, channel) &&
     (!config.allowedWorkspaceIds.length ||
       config.allowedWorkspaceIds.includes(workspace));
+  // 無 Discord 模式：先於任何 thread 路由使用處明確回報，不列出、不寫入選擇。
+  if (
+    config.discord.disabledByConfig === true &&
+    (command === "threads" || command === "thread")
+  ) {
+    await context.message.reply("Discord 未啟用（discord.enabled=false）；沒有 thread 路由可用。");
+    return null;
+  }
   const routes = store
     .allMappings()
     .filter(
@@ -253,6 +261,8 @@ export async function routeConsoleCommand(
     );
     return null;
   }
+  // 無 Discord 模式：忽略持久化的 thread 選擇，一律用本機 context。
+  if (config.discord.disabledByConfig === true) return context;
   const selected = store.consoleThread();
   if (!selected || command === "help") return context;
   if (

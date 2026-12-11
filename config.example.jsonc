@@ -1,7 +1,8 @@
 {
   // Runtime: "herdr" (default) or "core"; HERDR_BRIDGE_RUNTIME overrides this.
   // run.sh Herdr launcher explicitly sets runtime=herdr even if this field is core.
-  // Core run.sh requires file discord.botToken when caller uses an environment token;
+  // Core run.sh requires file discord.botToken when caller uses an environment token
+  // (not needed when discord.enabled is false);
   // tokens are never forwarded through argv and inherited token variables are cleared.
   // Core supports terminal commands; workspace/team/card operations are unsupported.
   "runtime": "herdr",
@@ -16,6 +17,10 @@
   //   herdr plugin config-dir herdr-discord-bridge
   // The real config is gitignored. Environment variables override file values.
   "discord": {
+    // true（或不寫）時必須有 botToken，缺少會明確報錯。
+    // 只有布林 false 會進「無 Discord 模式」（ISSUE-258）：不登入 Discord，即使環境有 token 也不使用；
+    // console／card、autopick、PR／CI／merge 輪詢、遠端 machine、notify: agent: 照常，
+    // notify: discord: 與 herdr-discord-send 不可用，Discord 核准不可用。Core 只做原有 Core 初始化並持有鎖。
     "enabled": true,
     "botToken": "",
     // 三個白名單都必須填 ID，且 ID 要寫成加引號的字串（數字寫法會失真並被忽略）；留空代表該維度全部拒絕（ISSUE-159）。

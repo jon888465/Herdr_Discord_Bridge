@@ -24,6 +24,8 @@ export interface NotifyDeps {
     | undefined
   >;
   agent(pane: string, text: string): Promise<void>;
+  /** false＝無 Discord 模式：discord: 通知直接略過，不呼叫 discord、不重試。 */
+  discordEnabled?: boolean;
   log(text: string): void;
 }
 
@@ -324,6 +326,11 @@ export function createCardNotifier(deps: NotifyDeps) {
             "card-notify",
           );
 
+          if (target.kind === "discord" && deps.discordEnabled === false) {
+            record(card.id, done, "Discord 未啟用，通知略過");
+            log("Discord 未啟用，通知略過");
+            continue;
+          }
           if (target.kind === "discord") {
             let attempt = 1;
             while (

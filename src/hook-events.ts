@@ -183,7 +183,9 @@ export async function startHookServer(
   store: HookEventStore = hookEvents,
   path = hookSocketPath(),
   broker: PermissionBroker = permissionBroker,
+  options: { approvalAvailable?: boolean } = {},
 ): Promise<() => void> {
+  const approvalAvailable = options.approvalAvailable !== false;
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
   await removeIfStale(path);
   const server: Server = createServer((socket) => {
@@ -204,6 +206,12 @@ export async function startHookServer(
         event = parseHookEvent(JSON.parse(buffer.slice(0, end)));
       } catch {
         /* 無效事件直接忽略；parser 仍會完成回合 */
+      }
+      if (event?.event === "PermissionRequest" && !approvalAvailable) {
+        // 無 Discord：核准只能經 Discord，立即結束且不輸出決定（Claude 回到 TUI 提示），絕不放行。
+        console.log("hook PermissionRequest: Discord 核准不可用，未放行");
+        socket.end();
+        return;
       }
       if (event?.event === "PermissionRequest") {
         // 連線保持開啟等待決定；逾時、中斷或 cancel 都不輸出決定。

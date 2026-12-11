@@ -112,7 +112,8 @@ try {
     if(c==='"') {quoted=true;out+=c;}else if(c==="/"&&n==="/"){line=true;i++;}else if(c==="/"&&n==="*"){block=true;i++;}else out+=c;
   }
   const config=JSON.parse(out.replace(/,\s*([}\]])/g,"$1"));
-  console.log(typeof config?.discord?.botToken === "string" && config.discord.botToken.length > 0 ? "yes" : "no");
+  // 只有布林 false 才是明確關閉 Discord（無 Discord 模式）；token 漏設仍是 no。
+  console.log(config?.discord?.enabled === false ? "disabled" : typeof config?.discord?.botToken === "string" && config.discord.botToken.length > 0 ? "yes" : "no");
 } catch {console.error("Cannot read bridge config.json; Core was not started.");process.exit(1);}
 NODE
 )"
@@ -130,7 +131,7 @@ NODE
     fi
     exit 1
   fi
-  if [[ "$file_has_token" != yes && ( -n "${HERDR_DISCORD_BOT_TOKEN:-}" || -n "${DISCORD_BOT_TOKEN:-}" ) ]]; then
+  if [[ "$file_has_token" != yes && "$file_has_token" != disabled && ( -n "${HERDR_DISCORD_BOT_TOKEN:-}" || -n "${DISCORD_BOT_TOKEN:-}" ) ]]; then
     echo "Core 模式需把 token 放在 config 檔，不透過環境變數傳遞；未啟動" >&2
     exit 1
   fi

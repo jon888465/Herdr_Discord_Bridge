@@ -25,6 +25,31 @@ export function sendSocketPath(): string {
   return join(homedir(), ".config", "herdr-discord-bridge", "send.sock");
 }
 
+/**
+ * 無 Discord 實例的停用標記 socket（與 send.sock 同目錄）：CLI 未指定自訂 socket 時先查它，
+ * 存在即回報「bridge 未啟用 Discord」，不會再連到同一使用者的 Discord 實例而誤送（ISSUE-258）。
+ */
+export function disabledSendSocketPath(): string {
+  if (process.platform === "win32")
+    return "\\\\.\\pipe\\herdr-discord-bridge-send-disabled";
+  return join(homedir(), ".config", "herdr-discord-bridge", "send-disabled.sock");
+}
+
+/**
+ * CLI 入口：明確指定 HERDR_DISCORD_SEND_SOCKET 時只連該 socket；否則先問停用標記 socket，
+ * 有無 Discord 實例回應就直接採用其停用訊息，沒有才走預設的 Discord send socket。
+ */
+export async function sendRequestAuto(
+  request: SendRequest,
+): Promise<SendResponse> {
+  if (!process.env.HERDR_DISCORD_SEND_SOCKET) {
+    const marker = await sendRequest(request, disabledSendSocketPath(), 5000);
+    if (!marker.ok && !/^(bridge is not running|cannot reach bridge)/.test(marker.message))
+      return marker;
+  }
+  return sendRequest(request);
+}
+
 function isSendRequest(value: unknown): value is SendRequest {
   const v = value as SendRequest;
   return (
