@@ -1,14 +1,15 @@
+import { agyReady } from "./helpers/agy-screen.js";
 import test, { type TestContext } from "node:test";
 import { ok, deepEqual as eq, equal, rejects, match, fail } from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { execFile } from "node:child_process";
-import { mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
+import { lutimes, mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AgentStartPort } from "../src/agent-start.js";
 import { validateProfiles } from "../src/agent-pool.js";
 import type { ReviewFlowDeps } from "../src/card-review-flow.js";
-import { TRUST_READ_SCRIPT, TRUST_WRITE_SCRIPT, editRemoteAgyTrust } from "../src/remote-agy-trust.js";
+import { TRUST_READ_SCRIPT, TRUST_WRITE_SCRIPT, CODEX_TRUST_READ_SCRIPT, CODEX_TRUST_WRITE_SCRIPT, editRemoteCodexTrust, editRemoteAgyTrust } from "../src/remote-agy-trust.js";
 import { REMOVE_SCRIPT, RemoteFailure, cardHash, reviewOnRemote, type RemoteExec, type RemoteReviewDeps } from "../src/remote-checkout.js";
 import type { AgentRecord } from "../src/types.js";
 
@@ -85,6 +86,7 @@ const writeAdd = (exec: RemoteExec, root: string, dir: string, marker = MARKER, 
 
 async function shPod(t: TestContext, names = [NAME]) {
   const base = await realpath(await mkdtemp(join(tmpdir(), "agy-trust-sh-")));
+  t.after(() => rm(base, { recursive: true, force: true }));
   const [home, root] = [join(base, "home"), join(base, "root")];
   const dir = join(root, names[0]!);
   const file = join(home, ".gemini/antigravity-cli/settings.json");
@@ -94,7 +96,13 @@ async function shPod(t: TestContext, names = [NAME]) {
     await writeFile(join(root, n, ".git/hdb-card-review"), MARKER);
   }
   await writeFile(file, SETTINGS, { mode: 0o640 });
-  const exec: RemoteExec = (argv) => new Promise((resolve) => execFile(argv[0]!, argv.slice(1), { env: { ...process.env, HOME: home } }, (e, stdout) => resolve({ code: e ? Number(e.code) : 0, stdout })));
+  const exec: RemoteExec = (argv, timeout) => new Promise((resolve, reject) => {
+    execFile(argv[0]!, argv.slice(1), { env: { ...process.env, HOME: home }, timeout }, (error, stdout) => {
+      const code = error ? error.code : 0;
+      if (typeof code === "number") resolve({ code, stdout });
+      else reject(error);
+    });
+  });
   const ok = !(await exec(["sh", "-c", "command -v sha256sum && command -v base64"], 5000)).code;
   if (!ok) t.skip("no sha256sum/base64");
   return { base, home, root, dir, file, exec, ok };
@@ -131,6 +139,100 @@ test("real sh: backups, mode, restore; symlink/marker/race refused", async (t) =
   equal(await readFile(join(base, "real.json"), "utf8"), SETTINGS);
 });
 
+for (const [label, script, directory, prefix, ext] of [
+  ["agy", TRUST_WRITE_SCRIPT, ".hdb-agy-settings-backups", "settings", ".json"],
+  ["codex", CODEX_TRUST_WRITE_SCRIPT, ".hdb-codex-config-backups", "config", ".toml"],
+] as const) {
+  test(`real sh: ${label} prunes only its five newest regular backups`, async (t) => {
+    const { root, dir, home, exec, ok: usable } = await shPod(t);
+    if (!usable) return;
+    if (label === "codex") {
+      await mkdir(join(home, ".codex"));
+      await writeFile(join(home, ".codex/config.toml"), "");
+    }
+    const b = join(root, directory);
+    await mkdir(b);
+    const old = Array.from({ length: 6 }, (_, i) => `${prefix}-2000010100000${i}-9${ext}`);
+    const unrelated = ["notes", `${prefix}-manual${ext}`, `${prefix}-20000101000000-1x${ext}`, `${prefix}-20000101000000-extra-9${ext}`, `note\n${old[0]}`];
+    const folder = `${prefix}-20000102000000-7${ext}`;
+    const link = `${prefix}-20000102000000-8${ext}`;
+    for (const name of [...old, ...unrelated]) await writeFile(join(b, name), "keep");
+    await mkdir(join(b, folder));
+    await symlink("notes", join(b, link));
+    const original = label === "agy" ? SETTINGS : "";
+    const assertLocked = `mv() { [ -d "${directory}/lock" ] || [ -L "${directory}/lock" ] || return 1; command mv "$@"; }; `;
+    const args = ["sh", "-c", assertLocked + script, "sh", root, dir, NAME, MARKER, "add", sha(original), Buffer.from(original).toString("base64")];
+    equal((await exec(args, 5000)).code, 0);
+    const remaining = await readdir(b);
+    for (const name of [...unrelated, folder, link, ...old.slice(2)]) ok(remaining.includes(name), name);
+    for (const name of ["lock", ...old.slice(0, 2)]) ok(!remaining.includes(name), name);
+    equal(remaining.length, unrelated.length + 2 + 5);
+  });
+}
+
+for (const [label, read, write, edit] of [
+  ["agy", TRUST_READ_SCRIPT, TRUST_WRITE_SCRIPT, editRemoteAgyTrust],
+  ["codex", CODEX_TRUST_READ_SCRIPT, CODEX_TRUST_WRITE_SCRIPT, editRemoteCodexTrust],
+] as const) {
+  test(`F7: ${label} writers starting with the same full digest retry the losing write`, async (t) => {
+    const names = [NAME, `acme__repo__${"b".repeat(10)}`];
+    const { root, file, home, exec, ok: usable } = await shPod(t, names);
+    if (!usable) return;
+    const original = label === "agy" ? SETTINGS : "# config\n";
+    const config = label === "agy" ? file : join(home, ".codex/config.toml");
+    if (label === "codex") {
+      await mkdir(join(home, ".codex"));
+      await writeFile(config, original);
+    }
+    // strace 只延後真正的 mkdir 系統呼叫，讓兩個舊版 mkdir 都先看到 ENOENT。
+    // 延後真正的 mv，讓兩個舊 writer 都先做完最後一次雜湊檢查。
+    const canTrace = process.platform === "linux" && (await exec(["sh", "-c",
+      "command -v strace >/dev/null && strace -o /dev/null -e inject=mkdir:delay_enter=1s true",
+    ], 5000)).code === 0;
+    const schedule = canTrace
+      ? 'mkdir() { case "$*" in *-backups/lock) strace -o /dev/null -e inject=mkdir:delay_enter=1s mkdir "$@";; *) command mkdir "$@";; esac; }; ' +
+        'mv() { sleep 0.5; command mv "$@"; }; '
+      : "";
+    let release!: () => void;
+    const bothRead = new Promise<void>((resolve) => { release = resolve; });
+    const hashes: string[] = [];
+    const writes: number[] = [];
+    const concurrent: RemoteExec = async (argv, ms) => {
+      const command = [...argv];
+      if (command[2] === write) command[2] = schedule + write;
+      const result = await exec(command, ms);
+      if (argv[2] === read) {
+        hashes.push(result.stdout.slice(0, 64));
+        if (hashes.length === 2) release();
+        await bothRead;
+        equal(result.stdout.slice(0, 65), sha(result.stdout.slice(65)) + "\n");
+      }
+      if (argv[2] === write) writes.push(result.code);
+      return result;
+    };
+    const dirs = names.map((n) => join(root, n));
+    eq(await Promise.all(dirs.map((dir) => edit(concurrent, { root, dir, cardHash: HASH }, true))), [true, true]);
+    eq(hashes.slice(0, 2), [sha(original), sha(original)]);
+    eq(writes.sort((a, b) => a - b), [0, 0, 15]);
+    equal(hashes.length, 3);
+    const final = await readFile(config, "utf8");
+    for (const dir of dirs) ok(final.includes(`"${dir}"`));
+  });
+}
+
+test("real sh: a rename after hashing returns one snapshot, including trailing newlines", async (t) => {
+  const { home, file, exec, ok: usable } = await shPod(t);
+  if (!usable) return;
+  const original = SETTINGS + "\n";
+  await writeFile(file, original);
+  await writeFile(join(home, "replacement"), "{}\n");
+  const publishAfterHash = 'sha256sum() { command sha256sum && mv "$HOME/replacement" "$f"; }; ';
+  const result = await exec(["sh", "-c", publishAfterHash + TRUST_READ_SCRIPT], 5000);
+  equal(result.code, 0);
+  equal(await readFile(file, "utf8"), "{}\n");
+  equal(result.stdout, sha(original) + "\n" + original);
+});
+
 const profiles = validateProfiles([
   { id: "agy", kind: "agy", model: "gemini", modelFlag: "--model", capabilities: ["review"] },
   { id: "opus", kind: "claude", model: "opus" },
@@ -159,14 +261,19 @@ function harness(o: { listing?: AgentRecord[][]; turn?: () => Promise<{ state: "
     return { code, stdout: cmd === "realpath" ? `${argv[2]}\n` : cmd === "cat" ? MARKER : argv.includes("rev-parse") ? "0".repeat(40) : "" };
   };
   const listing = [...(o.listing ?? [[agent({ agent: o.kind ?? "agy" })]])];
+  let lastStatus: string | undefined;
   const port: AgentStartPort = {
     request: async (method) =>
       ({
         "pane.layout": { layout: { panes: [{ pane_id: "pod:w3:p1", rect: { width: 200, height: 40 } }] } },
         "pane.split": { pane: { pane_id: "pod:w3:p2", workspace_id: "pod:w3", terminal_id: "pod:t" } },
         "pane.get": { pane: { terminal_id: "pod:t" } },
-      })[method] ?? { read: { text: "Do you trust this folder? SCREEN_SECRET" } },
-    listAgentsWithWorkspaceNames: async () => (listing.length > 1 ? listing.shift()! : listing[0]!),
+      })[method] ?? { read: { text: lastStatus === "blocked" ? "Do you trust this folder? SCREEN_SECRET" : agyReady } },
+    listAgentsWithWorkspaceNames: async () => {
+      const agents = listing.length > 1 ? listing.shift()! : listing[0]!;
+      lastStatus = agents[0]?.agent_status;
+      return agents;
+    },
   };
   const remote: RemoteReviewDeps = {
     machine: () => ({ id: "pod", ssh: "pod", socket: "/s", cardReview: { root: ROOT, kinds: ["agy"] } }), exec: () => exec, originUrl: async () => "git@github.com:acme/repo.git", createWorkspace: async () => ({ workspaceId: "pod:w3", paneId: "pod:w3:p1" }), closeWorkspace: async () => void log.push("close"), closeWorkspaceLabeled: async () => 1, panePort: () => port, startAgent: async (input) => (log.push(`start:${input.kind}`), agent({ agent_status: "working", agent: input.kind })),
@@ -294,14 +401,14 @@ test("F7: concurrent writers keep both entries", async (t) => {
   const names = [NAME, `acme__repo__${"b".repeat(10)}`];
   const { root, file, exec, ok: usable } = await shPod(t, names);
   if (!usable) return;
-  // ISSUE-172：CI（ubuntu）曾偶發漏掉其中一筆且無法重現；失敗時要留下足以判斷的線索（每次呼叫的種類、起訖時間、結束碼、檔案雜湊），而不只是 deepEqual 的差異。
+  // ISSUE-172：記下真正的退出碼、完整預期雜湊與讀回內容的雜湊，以便區分讀取和取鎖競態。
   const trace: string[] = [];
   const t0 = Date.now();
   const traced = (label: string): RemoteExec => async (argv, timeoutMs) => {
-    const kind = argv[2] === TRUST_WRITE_SCRIPT ? `write(expect=${String(argv[9]).slice(0, 8)})` : "read";
+    const kind = argv[2] === TRUST_WRITE_SCRIPT ? `write(expect=${argv[9]})` : "read";
     const start = Date.now() - t0;
     const result = await exec(argv, timeoutMs);
-    trace.push(`${label} ${kind} +${start}ms..+${Date.now() - t0}ms code=${result.code}${kind === "read" ? ` hash=${result.stdout.slice(0, 8)}` : ""}`);
+    trace.push(`${label} ${kind} +${start}ms..+${Date.now() - t0}ms code=${result.code}${kind === "read" ? ` hash=${result.stdout.slice(0, 64)} bodyHash=${sha(result.stdout.slice(65))}` : ""}`);
     return result;
   };
   const results = await Promise.all(names.map((n, i) => editRemoteAgyTrust(traced(`w${i}`), { root, dir: join(root, n), cardHash: HASH }, true)));
@@ -312,7 +419,7 @@ test("F7: concurrent writers keep both entries", async (t) => {
   eq(
     actual,
     expected,
-    `trustedWorkspaces 少了項目\n[ISSUE-172 diagnostic] results=${JSON.stringify(results)} actual=${JSON.stringify(actual)} expected=${JSON.stringify(expected)} fileHash=${sha(after).slice(0, 8)} backups=${JSON.stringify(backups)}\n${trace.join("\n")}\n${after}`,
+    `trustedWorkspaces 少了項目\n[ISSUE-172 diagnostic] results=${JSON.stringify(results)} actual=${JSON.stringify(actual)} expected=${JSON.stringify(expected)} fileHash=${sha(after)} backups=${JSON.stringify(backups)}\n${trace.join("\n")}\n${after}`,
   );
   await lockGone(root);
 });
@@ -329,6 +436,10 @@ test("F7: a fresh lock is kept and times out without writing; a stale lock is re
   await utimes(lockDir(root), old, old);
   equal((await writeAdd(exec, root, dir)).code, 0);
   equal(await readFile(file, "utf8"), "{}");
+  await lockGone(root);
+  await symlink(".hdb-trust/lock", lockDir(root));
+  await lutimes(lockDir(root), old, old);
+  equal((await writeAdd(exec, root, dir, MARKER, sha("{}"))).code, 0);
   await lockGone(root);
 });
 

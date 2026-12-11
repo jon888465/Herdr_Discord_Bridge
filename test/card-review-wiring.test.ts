@@ -1,3 +1,4 @@
+import { agyReady } from "./helpers/agy-screen.js";
 import test from "node:test";
 import assert from "node:assert/strict";
 import type { Card } from "../src/card.js";
@@ -332,7 +333,7 @@ function remoteSetup(open: Record<string, unknown> = {}, writerKind = "agy") {
       createWorkspace: async (machine, cwd, label) => (remoteCalls.push(`create:${machine}:${cwd}:${label}`), { workspaceId: `${machine}:w1`, paneId: `${machine}:w1:p1` }),
       closeWorkspace: async (machine, id) => void remoteCalls.push(`close:${machine}:${id}`),
       closeWorkspaceLabeled: async () => 1,
-      panePort: () => ({ request: async (method, params) => (method === "pane.layout" ? { layout: { panes: [{ pane_id: (params as { pane_id: string }).pane_id, rect: { width: 200, height: 40 } }] } } : method === "pane.split" ? { pane: { pane_id: "pod:w1:p2", workspace_id: "pod:w1", terminal_id: "t" } } : {}), listAgentsWithWorkspaceNames: async () => [{ ...author, pane_id: "pod:w1:p2", workspace_id: "pod:w1" }] }),
+      panePort: () => ({ request: async (method, params) => (method === "pane.layout" ? { layout: { panes: [{ pane_id: (params as { pane_id: string }).pane_id, rect: { width: 200, height: 40 } }] } } : method === "pane.split" ? { pane: { pane_id: "pod:w1:p2", workspace_id: "pod:w1", terminal_id: "t" } } : method === "agent.read" ? { read: { text: agyReady } } : {}), listAgentsWithWorkspaceNames: async () => [{ ...author, pane_id: "pod:w1:p2", workspace_id: "pod:w1" }] }),
       startAgent: async () => ({ ...author, pane_id: "pod:w1:p2", workspace_id: "pod:w1" }),
     },
   });

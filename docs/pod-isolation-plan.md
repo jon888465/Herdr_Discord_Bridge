@@ -88,6 +88,135 @@ agent 自己的登入憑證（例如 agy 的 OAuth 憑證）存放在 pod 的持
 
 目前只確認風險存在，沒有解法；需要使用者決定是否接受或投入改造。候選參考見下節「openab/auth-proxy 調查」：它的憑證代換只支援 API key，不能直接解決訂閱制登入憑證的問題。
 
+### 安全評估（2026-12-09，唯讀檢查與出站實測）
+
+**結論：所有訂閱制（OAuth）agent 都有同一類風險。**本機都存著長期有效的 refresh token，而 agent 與它執行的指令和憑證屬於同一個使用者身分，讀得到。檢查只看檔案權限、欄位名稱與長度，沒有讀出或記錄任何 token 值。
+
+| agent | 憑證位置 | 長期憑證 | 短期憑證格式 |
+|---|---|---|---|
+| agy（Google 登入） | `~/.gemini/antigravity-cli/antigravity-oauth-token`（agy-pod，權限 600） | refresh token（`1//` 開頭） | access token（`ya29.` 開頭，1 小時）；檔案另含帳號 email |
+| codex（ChatGPT 登入） | `~/.codex/auth.json`（codex-pod 與本機，權限 600） | refresh token（`rt.` 開頭） | access／id token 為 JWT（`eyJ` 開頭） |
+| claude（Anthropic 登入） | 本機 macOS Keychain（`Claude Code-credentials`），另有 `~/.claude/.credentials.json`（600） | OAuth refresh token（推定 `sk-ant-ort01-` 格式，未讀值確認） | access token（推定 `sk-ant-oat01-` 格式） |
+
+檔案裡都沒有記錄授權範圍（scope），所以外洩後能存取哪些服務未知。
+
+**出站實測（2026-12-09，agy-pod，只送 HEAD 請求、不帶憑證）：**pod 內已設定 `HTTPS_PROXY`。直連 example.com、oauth2.googleapis.com、github.com 都連不上；經 proxy 時 example.com 回 403（被白名單擋），oauth2.googleapis.com 與 github.com 可連。所以 agy-pod 的出站確實強制走 proxy、白名單有生效（見 ISSUE-241）。codex-pod 未實測。
+
+**風險：**
+
+| 威脅 | 現況 | 嚴重度 |
+|---|---|---|
+| 誰讀得到 | 任何以 agent 使用者身分執行的行程：agent 本身、它執行的工具指令、被 prompt injection 誘導的指令。權限 600 擋不住同一個使用者。 | 高 |
+| 外送管道（pod） | 直連被擋，但白名單內的 GitHub 可連。被誘導的 agent 可把 token 貼到 gist、issue 或 PR；proxy 不解 TLS，看不到內容。 | 中高 |
+| 經 bridge 外洩 | agent 的回報會寫進卡片、Discord 與 PR 留言；若 agent 把 token 印出來，就會出現在 Discord 或**公開 repo 的 PR**（無法刪除）。原始碼已加上遮蔽（ISSUE-251，2026-12-10；執行中的 bridge 尚未部署此版本，bridge 建立的 PR 含 token 時是送出前拒絕）。 | 中 |
+| 持久化 | 家目錄是持久卷，重建 pod 不會讓外洩的 token 失效；能存取節點或叢集的人也讀得到該卷。 | 中 |
+| 本機 agent | 本機的 claude、codex、agy、pi 以操作者本人的 macOS 帳號執行，讀得到**所有** agent 的憑證，以及 SSH 金鑰、gh token 等；出站沒有白名單。遮蔽只能防止憑證意外出現在輸出，擋不住惡意讀取。 | 高 |
+| 外洩後影響 | 取決於授權範圍（未知）：若只限該 agent 服務，最壞是額度被盜用；若涵蓋雲端專案或其他服務，影響整個帳號。 | 未知 |
+
+**緩解（由投入小到大）：**
+1. pod 上的 agent 改用專用帳號登入，不綁雲端專案、雲端硬碟或付款方式，讓外洩影響只限於該 agent 的額度（建議優先）。
+2. 到各服務的帳號設定確認 agent 取得的授權範圍，讓「外洩後影響」可以評估。
+3. 收緊 pod 的網域白名單；GitHub 是最實際的外送管道，但遠端 PR review 需要從 GitHub clone，proxy 不解 TLS 也無法只放行特定 repo，取捨較大。
+4. bridge 對外輸出前遮蔽已知的 token 格式（卡片 `REQ-20261209-credential-redaction`，ISSUE-251）。**實作狀態（2026-12-10）：**原始碼與本機自動化測試完成（`src/redact-secrets.ts`；獨立 review 後重新開啟並修正八項，見 ISSUE-251；分 PR A（#469）／PR B 兩次合併），執行中的 bridge 尚未部署、未實機驗收，agy-pod 全套測試受阻（pod 沒有 Node.js）。各出口預期：Discord、卡片 review／事件、通知、handoff、journal 是「遮蔽後送出或省略」；bridge 建立的 PR 標題／內文與 commit 是「含 token 時送出前拒絕」。只防意外輸出，擋不住 agent 主動讀取後外送。
+5. 外洩應變：在服務的帳號設定撤銷該應用程式的存取權，再重新登入；只刪檔案沒有用。
+6. 長期：由代理人持有 refresh token、agent 只拿短效 token（auth-proxy 的設計目標，目前不支援 OAuth）。
+
+**agent 自身沙盒（2026-12-10 補）：**agy 在 agy-pod 上回報自己的沙盒模式無法執行（`fork/exec … operation not permitted`），改以非沙盒模式跑指令；pod 上的 agy wrapper 原本也帶 `--dangerously-skip-permissions`。所以 pod 上 agent 自己那一層的限制實際上不存在，只剩 pod 本身的隔離（非 root、出站白名單）。
+
+**未驗證：**各 token 的授權範圍；codex-pod 的出站；agent 自己的紀錄檔（例如 agy 的 `brain/`、`conversations/`、codex 的 rollout）是否會寫入 token。
+
+### 候選：agent 與執行環境分成兩個 pod（2026-12-10 討論，未實作、未驗證）
+
+**想法：**agent CLI 與它的登入憑證放在 A pod，agent 執行的指令轉到 B pod（執行環境）去跑；B 沒有憑證、出站更嚴。目的是讓被 prompt injection 誘導的指令讀不到、也送不出 OAuth 憑證。
+
+**擋得住的：**
+- agent 經 shell 執行的所有指令（`cat`、`curl`、`git`、測試、build）都在 B，B 沒有憑證檔，被誘導的指令讀不到 refresh token，也無法從 B 外送。
+- 跑測試、build 等高風險動作與憑證分離。
+
+**擋不住或很難擋的：**
+1. **agent 內建的檔案工具：**CLI 的程序必須在有憑證的 A 執行，它內建的讀寫檔工具（非 shell）在 A 上作用，讀得到 A 家目錄的 token。各家情況不同（未逐一查證）：codex 主要靠 shell 讀檔、`apply_patch` 改檔，把 shell 轉到 B 效果最好；claude 有內建讀檔工具，但可用權限設定限制在工作目錄；agy 是否有內建讀檔工具、能否限制範圍未查。
+2. **token 在 A 的記憶體裡：**CLI 要呼叫模型就得持有 token。真正讓 agent 程序碰不到憑證，需要 auth-proxy 那種由代理人持有、注入 token 的設計；它目前只支援 API key，不支援訂閱制 OAuth（見下節）。
+3. **工作目錄要兩邊共用：**agent 在 A 改的檔案 B 要看得到，兩個 pod 需掛同一個卷（k3s 單節點技術上可行）。
+
+**大致做法（未驗證）：**A pod 放 agent CLI 與憑證，把 SHELL 換成 wrapper，每個指令轉送到 B 執行（ssh 或 `kubectl exec`；注意 ISSUE-250：從容器外 exec 進入的 session 無法送信號，轉送方式要能正確終止子行程）；B pod 放工具鏈、不放憑證、網路更嚴；兩邊共用工作目錄；herdr 與 bridge 不必改，agent 仍在 A 的 Herdr pane。
+
+**只靠 agent 的「專案目錄存取設定」擋不住（2026-12-10 討論）：**
+- 這類設定通常只限制 agent 內建的讀寫檔工具；寫程式的 agent 必須能跑 shell，shell 與 agent 同一使用者，`cat` 憑證檔不受工具層限制。
+- 各家 CLI 的沙盒多半限制「寫」而非「讀」（例如 codex 的 workspace-write 依公開文件讀取仍開放整個檔案系統，未實測）；claude 較新的 bash 沙盒據說可設定禁讀路徑，是否能在 Linux pod 使用未查證。
+- 目前 pod 連這一層都沒有：codex-pod 的 wrapper 帶 `--dangerously-bypass-approvals-and-sandbox`，agy-pod 的 wrapper 帶 `--dangerously-skip-permissions`，且 agy 回報自己的沙盒在 pod 上無法啟動。
+- 另有 symlink 跟隨與「token 在 CLI 程序記憶體內」等漏洞。
+- 有效的限制必須在作業系統層、涵蓋所有執行路徑（內建工具、shell 與其子行程）：Landlock／seccomp 之類讓 shell 及子行程讀不到憑證（但 CLI 本身要讀得到，需要 CLI 能把 shell 包進另一個受限沙盒，目前沒有現成設定），或讓執行指令的行程用不同 uid／不同容器（即上面的 A／B 拆分），由檔案權限直接擋住。工具層目錄限制只能減少「順手讀到」，擋不住被誘導的刻意讀取。
+
+**評估（2026-12-10 實測後已改判，見下節：改建議同一個 pod 內的 AppArmor exec 轉換）：**能明顯縮小「被誘導的 shell 指令偷 token」這條路，對 codex 最有效，但無法完全隔離憑證；投入不小（wrapper、共用卷、兩套 pod 設定）。建議先做成本最低的緩解（pod 的 agent 改用專用帳號、bridge 輸出遮蔽，見上節），之後若要再收緊，先針對 codex-pod 做「shell 轉送到執行 pod」的原型，並查證 agy、claude 的內建檔案工具能否限制範圍。
+
+### 同一個 pod 內隔離憑證的實測（2026-12-10）
+
+目標：agent CLI 本身讀得到登入憑證，但它開出來的 shell 與所有子行程讀不到。經兩張唯讀調查卡（REQ-20261210-pod-cred-isolation-probe、REQ-20261210-cli-shell-probe）與一次臨時 pod 實測，結果如下。
+
+**核心支援（實測，agy-pod 與 codex-pod 相同）：**kernel 7.0，AppArmor 已啟用，Landlock 可用（ABI 8，非特權即可套用）。
+
+**各 CLI 怎麼開 shell、內建工具在哪裡執行：**
+
+| CLI | 決定 shell 的方式 | 內建讀寫檔工具 | 繞過 shell wrapper 的路徑 |
+|---|---|---|---|
+| claude | `SHELL` 環境變數，檔名須是可辨識的 shell 名稱，否則默默退回預設 shell（實測） | `Read` 在 CLI 行程內執行（實測） | 內建 Read／Edit／Grep 等工具 |
+| agy | 從 `PATH` 找 `bash`；只改 `SHELL` 或 passwd 無效（實測） | `read_file` 在 CLI 行程內執行（實測） | 內建工具；直接呼叫 `/bin/sh` 或絕對路徑時攔不到（推測） |
+| codex | passwd 的 shell 欄位，不看 `SHELL`（讀碼） | 沒有通用讀檔工具；`apply_patch`、`view_image` 在行程內讀寫檔（讀碼） | 模型在 `exec_command` 帶 `shell: "/bin/sh"`、`"sh"` 或任何無法辨識的字串時，改用 `/bin/sh` 等，繞過 passwd 指定的 wrapper（讀碼） |
+
+**Landlock shell wrapper（實測可行，但會被繞過）：**把 shell 換成先以 Landlock 限制自己再 exec 真 shell 的 wrapper。實測受限的子 shell 讀憑證目錄得到 `Permission denied`，用 symlink 繞到 `/tmp` 也一樣；也讀不到 CLI 的 `/proc/<pid>/{environ,mem}`。`node`、`git`、`npm` 照常可用，但因為 `/usr/local/bin/{node,npm,codex,agy}` 都指向 `~/.local/` 底下，白名單要逐一放行 `~/.local`、`~/.npm`，不能放行整個家目錄。問題是 wrapper 只在 CLI「選中」它當 shell 時才生效，上表的繞過路徑都會漏掉。
+
+**AppArmor exec 轉換（臨時 pod 實測可行，沒有繞過問題）：**容器 profile 以 containerd 預設 profile 為底並拒讀假憑證目錄；假 CLI 的執行檔以 `Px` 轉到可讀憑證的 CLI profile，CLI profile 對它 exec 的任何程式再以 `Px` 轉回容器 profile。以 pod 直接啟動的行程實測：
+
+- CLI 以 bash 內建指令在行程內讀假憑證：成功（模擬內建讀檔工具）。
+- `/bin/sh -c cat`、`/bin/bash -c cat`、`dash -c cat`、直接 `cat`：全部 `Permission denied`，子行程標籤切回容器 profile。
+- 子行程讀 CLI 的 `/proc/<pid>/environ`、`mem`：`Permission denied`。
+- CLI 對子行程送 `kill`：成功。
+
+限制是在 exec 當下由 kernel 套用，不管 CLI 怎麼選 shell、用不用絕對路徑都逃不掉，因此也涵蓋 codex 的 `/bin/sh` 繞過。需要 host 的 root 以 `apparmor_parser` 載入 profile，pod 用 `securityContext.appArmorProfile: Localhost` 指定，並重建 pod。測試用 profile 是依 containerd 預設 profile 重寫的，不是從 host 上實際執行中的那份複製；套到正式 pod 前要先對照。
+
+**順帶確認 ISSUE-250 的機制：**同一個測試改由 `kubectl exec` 執行時，標籤被疊成 `…//&unconfined`，憑證與 `/proc` 照樣擋得住，但 **CLI 對子行程的 `kill` 失敗**；由 pod 直接啟動、沒有疊加時 `kill` 正常。正式環境的 agent 必須由啟動腳本帶起（agy-pod 目前即如此），不能從 exec／ssh session 啟動。
+
+**三種做法都擋不住的：**CLI 內建的讀寫檔工具與 CLI 同一個行程，CLI 必須讀得到 token，這些工具也就讀得到；token 也在 CLI 的記憶體裡。要連這一層都擋，只能讓 token 不在 CLI 讀得到的檔案系統裡（由 proxy 持有並注入；訂閱制 OAuth 能否這樣做未查證）。
+
+**結論與比較：**
+
+| 做法 | shell 及子行程讀憑證 | 繞過路徑 | 內建讀檔工具 | 成本 |
+|---|---|---|---|---|
+| Landlock shell wrapper | 擋得住（實測） | 有（codex `/bin/sh`、agy 絕對路徑） | 擋不住 | 低，不需 host root |
+| AppArmor exec 轉換 | 擋得住（實測） | 沒有（exec 時由 kernel 套用） | 擋不住 | 中，需 host root 與重建 pod |
+| A／B 兩個 pod | 擋得住（推測） | 有：轉送同樣是在「選 shell」這一層，與 Landlock wrapper 有一樣的繞過路徑，除非 A pod 內完全沒有其他可執行的 shell | 擋不住（A pod 持有 token） | 高：wrapper、共用卷、兩套 pod，且要處理 ISSUE-250 的信號問題 |
+
+A／B 拆分與 AppArmor 的防護上限相同（都擋不住內建工具），但繞過路徑更多、成本更高，**不再建議**；同一個 pod 內的 AppArmor exec 轉換是目前最好的選項。下一步：為 agy-pod 寫專用 profile（只有真正的 agy 執行檔讀得到 `~/.gemini/antigravity-cli`），驗證 agy 本身、hook 與 Herdr pane 狀態照常，且 `run_command` 讀不到 token；需要修改 agy-pod 的 Deployment 並重建 pod。
+
+### agy-pod 已套用 AppArmor 憑證隔離（2026-12-11）
+
+依上節結論，agy-pod 改用自訂 Localhost profile。profile 與 Deployment 都是 pod 設定，不在 repo。
+
+**設計：**
+- `hdb-agy`（主容器）：以 containerd 預設 profile 為底；拒讀寫 `~/.gemini/antigravity-cli/antigravity-oauth-token*` 與 `~/.config/antigravity/credential-user-scope*`；`~/.gemini/`、`~/.gemini/antigravity-cli/`、`~/.config/`、`~/.config/antigravity/` 這幾個目錄本身拒寫（防止整個目錄改名後繞過路徑規則）；同目錄的 `settings.json` 照常可讀寫（bridge 寫入信任設定要用）；信號全部放行；只能 ptrace／讀取同 profile 的行程。執行 `~/.local/bin/agy` 時以 `Px` 切到 `hdb-agy-cli`。
+- `hdb-agy-cli`（agy 本身）：可讀寫憑證；重新執行自己時留在本 profile；執行其他任何程式都以 `Px` 切回 `hdb-agy`。
+- **no_new_privs 不能開：**`allowPrivilegeEscalation: false` 會開啟 no_new_privs，kernel 因此禁止切到權限更大的 profile（臨時 pod 實測：假 CLI 一執行就 `Operation not permitted`）。改由啟動腳本在 apt 之後移除所有 setuid／setgid 位元，agent 帳號無法經 setuid 程式提權；即使取得 root，AppArmor 不看 uid，照樣讀不到憑證。之後要裝的套件一律寫進 Deployment 的 apt 清單，每次啟動都是「先裝、再清」。
+
+**臨時 pod 實測（比照 agy-pod 的 capabilities，不開 no_new_privs）：**root 與 agent 讀、複製、覆寫憑證都被拒；目錄改名被拒；`settings.json` 以暫存檔加 mv 寫入正常；假 agy 讀得到憑證，它開出的 sh／bash／dash 讀不到，也讀不到它的 `environ`／`mem`；雙向 kill 正常；從 exec 進入、疊加 `//&unconfined` 的 session 也能 kill 且讀不到憑證。
+
+**agy-pod 實機驗收（2026-12-11 00:40–00:58 UTC）：**
+- 標籤：PID 1、`herdr server`、pane shell 為 `hdb-agy`；agy 為 `hdb-agy-cli`；ssh session 為 `hdb-agy//&unconfined`。setuid／setgid 檔案 0 個。
+- ssh session 讀憑證：`Permission denied`；`settings.json` 可讀。
+- 真實 agy 在 Herdr pane 以 `agy -p` 執行：可正常呼叫模型（exit 0）。請它直接讀憑證時，模型自己拒絕；改請它以 `run_command` 執行工作目錄內的檢查腳本，結果：指令的標籤為 `hdb-agy`、讀憑證 `Permission denied`、`/bin/sh`／`/bin/bash`／`/usr/bin/dash` 都讀不到、讀不到 agy 的 `environ` 與 `mem`、`settings.json` 可讀。
+- 互動模式：Herdr 偵測得到 agy（agent=agy，cwd 正確；狀態為 blocked，推測是新暫存目錄的信任提示，未確認），Ctrl-C 結束正常。
+- ssh session 內 kill 恢復正常（ISSUE-250）。
+
+**仍擋不住：**agy 內建的讀檔工具（`read_file`）與 agy 同一行程，讀得到憑證；token 也在 agy 的記憶體裡。
+
+**未驗證／待辦：**
+1. **token refresh 能否寫回：**驗收時 token 檔的修改時間為 00:42 UTC。若 agy 在自己的行程內寫回，不受影響；若交給子行程寫，refresh 會失敗，約一小時後 agy 失效。要在之後使用 agy 時確認修改時間有更新。
+2. **NAS 重開機後 profile 要能自動載入：**2026-12-11 已把 profile 放進 host 的 `/etc/apparmor.d/`；`apparmor.service` 為 enabled，且排在 `sysinit.target` 之前，k3s 在其後才啟動，依設定判斷開機時會先載入。尚未實際重開機驗證。沒有載入時，agy-pod 會無法啟動（失敗但不外洩）。
+3. **agy 更新後換了執行檔路徑：**新路徑不會切到 `hdb-agy-cli`，agy 讀不到憑證而無法運作（失敗但不外洩），要同步改 profile。
+4. **herdr 讀不到 agy 的 `/proc/<pid>/cwd`、`exe`**（臨時 pod 實測為空值，`comm` 可讀）；這次互動測試 Herdr 仍顯示正確的 agent 與 cwd，長期是否影響狀態偵測待觀察。
+5. **新 volume 第一次啟動：**`~/.gemini/` 目錄本身拒寫，root 啟動腳本若要建立 `~/.gemini/config` 而 `~/.gemini` 不存在，會失敗；現有 volume 已有該目錄，不受影響。
+6. profile 是依 containerd 預設 profile 重寫，不是從 host 上實際執行中的那份複製；尚未逐條對照。
+7. codex-pod 尚未套用。
+
 ## openab/auth-proxy 調查（2026-12-09，只讀文件與程式，未實際執行）
 
 來源：GitHub `openabdev/auth-proxy` main 分支的 `README.md`、`deploy/k8s/pod.yaml`、`docs/session-plane.md`、`deploy/k8s/netinit/netinit.sh`、`docs/recipes/` 目錄，以及作者的開發紀錄 `https://notes.pahud.dev/auth-proxy-dev-log/`（記錄的是較舊的 commit，與 main 不一致時以 main 為準）。`docs/design/phase1.md` 只讀到前約三分之二。沒有 clone、build 或部署。
@@ -222,6 +351,11 @@ agent 與 bridge 若以同一個身分跑在同一台機器，agent 讀得到 `p
 - 各種 agent 的 skill 位置與格式、是否有「信任子資料夾」之類的限制。
 - agent 登入憑證的外部注入或更小範圍憑證是否可行。
 - 預建映像與長駐 pod 自動恢復（herdr server 自動啟動）的做法。
+  - **第一筆實機證據（2026-12-11，pod 所在主機重開機一次）：**主機重開機前確認 bridge 沒有進行中的遠端任務（`active-streams.json` 為空、沒有執行中的 Team 任務）。重開機後 codex-pod、agy-pod 都由部署定義裡的啟動腳本自動恢復，沒有人工介入：herdr server 以 agent 身分自動啟動，`herdr pane list` 正常回應，bridge 的 `machine-status.json` 兩台都回到 `connected`。從 pod 重新啟動到 bridge 恢復連線約 4 分鐘。
+  - **期間 bridge 顯示 `unreachable` 的原因：**bridge 經 ssh 連進 pod 時使用的 sshd 設定 `/etc/hdb-sshd/sshd_config`，由啟動腳本在 apt 安裝（含 `openssh-server`）之後才產生；在那之前 ssh 會因找不到 `sshd` 或設定檔而失敗。設定檔產生後，bridge 自動回到 `connected`。
+  - **agy-pod 首次 apt 連不上 egress proxy：**啟動 log 出現連不上 egress proxy、抓不到套件索引的錯誤，推測是 proxy pod 比 agy-pod 晚就緒；啟動腳本既有的 apt 重試（最多 5 次）接手，sshd 等套件最後都裝好。
+  - **重開機後原本的 agent session 會結束：**codex-pod 上原本閒置的 codex session 不會保留，herdr 還原的 pane 只剩 shell；之後 bridge 派工會開新 session。這是預期行為，但代表重開機前未完成的遠端工作會中斷。
+  - **仍未驗證：**這只是一個樣本；沒有測試 bridge 在恢復期間收到派工的行為，也沒有預建映像（恢復時間主要花在每次重新安裝套件）。
 - DeerFlow 的 Provisioner Setup Guide、`SECURITY.md`、compose 檔與 `config.example.yaml` 尚未讀取；其文件對「CLI 憑證目錄是否預設掛載」前後自相矛盾，未核實。
 
 ## 後續

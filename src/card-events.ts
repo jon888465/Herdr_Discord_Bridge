@@ -12,7 +12,7 @@ import {
   MAX_LOG_TEXT_CHARS,
   type LogEntry,
 } from "./card-ledger.js";
-import { redactSecrets } from "./redact.js";
+import { screenSensitive } from "./redact-secrets.js";
 import {
   absolutePath,
   AGENT,
@@ -273,7 +273,7 @@ function failureReason(fields: Fields): { text: string; suspicious: boolean } {
   if (value === undefined) return { text: "", suspicious: false };
   if (typeof value !== "string") bad("reason", "string");
   const normalised = value.replace(/[\u0000-\u001F\u007F\s]+/g, " ").trim();
-  const suspicious = redactSecrets(normalised) !== normalised;
+  const suspicious = screenSensitive(normalised, "card-ledger", "omitted");
   const chars = Array.from(normalised);
   const bounded =
     chars.length > MAX_REASON_CHARS
@@ -575,7 +575,8 @@ export function buildLogEntry(event: CardEvent): BuildResult {
 
     const rendered = render(fields);
     const omitted =
-      rendered.suspicious || redactSecrets(rendered.text) !== rendered.text;
+      rendered.suspicious ||
+      screenSensitive(rendered.text, "card-ledger", "omitted");
     const entry: LogEntry = {
       ...header,
       text: omitted ? OMITTED_TEXT : rendered.text,

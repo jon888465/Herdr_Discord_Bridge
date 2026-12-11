@@ -14,7 +14,7 @@
 // 這個檔案只有純函式（內文進、內文出）；寫入卡片檔由 CardStore 負責。
 
 import { SHA } from "./card-fields.js";
-import { redactSecrets } from "./redact.js";
+import { screenSensitive } from "./redact-secrets.js";
 
 export const FINDINGS_HEADING = "## Review 發現";
 export const SEVERITIES = ["high", "medium", "low"] as const;
@@ -158,7 +158,7 @@ function check(batch: FindingBatch): Checked | string {
       item.path.split("/").some((part) => part === ".." || part === "")
     )
       return `${label}: invalid path (a relative path of letters, digits and ._/@+-, no "..", at most 120 characters)`;
-    if (redactSecrets(item.path) !== item.path)
+    if (screenSensitive(item.path, "card-findings", "rejected"))
       return `${label}: path looks like it contains a secret`;
     if (item.lineStart === undefined && item.lineEnd !== undefined)
       return `${label}: lineEnd needs lineStart`;
@@ -179,7 +179,7 @@ function check(batch: FindingBatch): Checked | string {
     if (item.summary.includes(" | "))
       return `${label}: invalid summary (must not contain " | ")`;
     let summary = item.summary;
-    if (redactSecrets(summary) !== summary) {
+    if (screenSensitive(summary, "card-findings", "omitted")) {
       summary = SUMMARY_OMITTED;
       omitted++;
     }

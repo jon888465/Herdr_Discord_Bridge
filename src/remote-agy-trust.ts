@@ -13,7 +13,10 @@ const AGY_SETTINGS = '"$HOME/.gemini/antigravity-cli/settings.json"';
 const CODEX_SETTINGS = '"$HOME/.codex/config.toml"';
 
 /** 輸出第一行是遠端 sha256，其後是原內容；設定檔是符號連結 exit 16、不存在 exit 18。 */
-const readScript = (settings: string) => `f=${settings}; [ -L "$f" ] && exit 16; [ -f "$f" ] || exit 18; s=$(sha256sum < "$f") || exit 17; printf '%s\\n' "\${s%% *}"; cat -- "$f"`;
+// base64 可以在 sh 變數中保留原始位元組（包含尾端換行）；整個回覆只開啟設定檔一次。
+const readScript = (settings: string) =>
+  `f=${settings}; [ -L "$f" ] && exit 16; [ -f "$f" ] || exit 18; b=$(base64 < "$f") || exit 17; ` +
+  `decode() { printf %s "$b" | base64 -d; }; s=$(decode | sha256sum) || exit 17; printf '%s\\n' "\${s%% *}"; decode || exit 17`;
 export const TRUST_READ_SCRIPT = readScript(AGY_SETTINGS);
 export const CODEX_TRUST_READ_SCRIPT = readScript(CODEX_SETTINGS);
 
@@ -24,11 +27,14 @@ const writeScript = (settings: string, backups: string, prefix: string, ext: str
   `if [ -e "$3" ]; then d=$(realpath -- "$3") && [ "$d" = "$2" ] || exit 12; [ -L "$3/.git" ] && exit 12; m=$(cat -- "$3/.git/hdb-card-review") || exit 13; [ "$m" = "$4" ] || exit 14; ` +
   'elif [ "$5" = add ]; then exit 13; fi; ' +
   `f=${settings}; [ -L "$f" ] && exit 16; w=$6; h() { s=$(sha256sum < "$f") && [ "\${s%% *}" = "$w" ]; }; ` +
-  // mkdir 鎖：逾時 exit 19；超過 1 分鐘的殘留鎖回收，未過期的不碰。
-  `umask 077; b=${backups}; [ -L "$b" ] && exit 17; mkdir -p -- "$b" || exit 17; l="$b/lock"; n=0; ` +
-  'until mkdir -- "$l" 2>/dev/null; do n=$((n+1)); [ "$n" -gt 6 ] && exit 19; if [ -n "$(find "$l" -maxdepth 0 -mmin +1 2>/dev/null)" ]; then rmdir -- "$l" 2>/dev/null; else sleep 1; fi; done; ' +
-  `trap 'rmdir -- "$l" 2>/dev/null' EXIT; trap 'exit 1' HUP INT TERM; h || exit 15; cp -- "$f" "$b/${prefix}-$(date +%Y%m%d%H%M%S)-$$${ext}" || exit 17; ` +
-  'ls -1 -- "$b" | sort -r | tail -n +6 | while read -r o; do rm -f -- "$b/$o"; done; ' +
+  // ln 的目的地固定為既有目錄 b；以來源的 basename 建立 b/lock，已有同名項目就失敗。
+  `umask 077; b=${backups}; [ -L "$b" ] && exit 17; mkdir -p -- "$b" || exit 17; l="$b/lock"; target=.hdb-trust/lock; n=0; ` +
+  'until ln -s -- "$target" "$b" 2>/dev/null; do n=$((n+1)); [ "$n" -gt 6 ] && exit 19; if [ -n "$(find "$l" -maxdepth 0 -mmin +1 2>/dev/null)" ]; then if [ "$(readlink "$l" 2>/dev/null)" = "$target" ]; then rm -f -- "$l"; else rmdir -- "$l" 2>/dev/null; fi; else sleep 1; fi; done; ' +
+  `trap 'rm -f -- "$l"' EXIT; trap 'exit 1' HUP INT TERM; h || exit 15; cp -- "$f" "$b/${prefix}-$(date +%Y%m%d%H%M%S)-$$${ext}" || exit 17; ` +
+  // 先驗證完整檔名和類型，才將名稱送入以換行分隔的排序。
+  `for o in "$b"/${prefix}-${"[0-9]".repeat(14)}-*${ext}; do [ -f "$o" ] && [ ! -L "$o" ] || continue; ` +
+  `pid=\${o#"$b"/${prefix}-??????????????-}; pid=\${pid%${ext}}; case "$pid" in ""|*[!0-9]*) continue;; esac; printf '%s\\n' "$o"; done | ` +
+  'LC_ALL=C sort -r | tail -n +6 | while IFS= read -r o; do rm -f -- "$o"; done; ' +
   't=$(mktemp "$f.XXXXXX") || exit 17; if cp -p -- "$f" "$t" && printf %s "$7" | base64 -d > "$t" && h && mv -f -- "$t" "$f"; then exit 0; fi; ' +
   'rm -f -- "$t"; h || exit 15; exit 17';
 export const TRUST_WRITE_SCRIPT = writeScript(AGY_SETTINGS, ".hdb-agy-settings-backups", "settings", ".json");

@@ -1,3 +1,4 @@
+import { registerExactSecret } from "./redact-secrets.js";
 import fs from "node:fs";
 import path from "node:path";
 import { connect, createServer, type Socket } from "node:net";
@@ -269,6 +270,7 @@ export async function startMachineControlServer(
   ensurePrivateDirectory(path.dirname(socketPath));
   await clearStaleSocket(socketPath);
   const token = randomBytes(32).toString("hex");
+  registerExactSecret("machine-control-token", token);
   const clients = new Set<Socket>();
   const server = createServer((socket) => {
     clients.add(socket);

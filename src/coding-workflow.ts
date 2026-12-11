@@ -1,3 +1,4 @@
+import { redactOutbound } from "./redact-secrets.js";
 import {
   MAX_REVIEW_DIFF_CHARS,
   MAX_REVIEW_FILES,
@@ -393,7 +394,10 @@ export function parseCodingResult(report: string): CodingResult | undefined {
       continue;
     const parsedFindings = findings.map((finding) => ({
       id: (finding as { id: string }).id,
-      summary: (finding as { summary: string }).summary.slice(0, 500),
+      summary: redactOutbound(
+        (finding as { summary: string }).summary,
+        "coding-report",
+      ).slice(0, 500),
     }));
     if (verdict === "pass" && parsedFindings.length) verdict = "inconclusive";
     if (verdict === "changes_requested" && !parsedFindings.length)

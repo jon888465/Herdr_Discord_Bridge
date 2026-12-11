@@ -1,6 +1,8 @@
 # Known Issues
 
-## ISSUE-251：沒有 Discord bot token，bridge 無法啟動（需要「無 Discord 模式」）
+## ISSUE-258：沒有 Discord bot token，bridge 無法啟動（需要「無 Discord 模式」）
+
+2026-12-11 改號：原記為 ISSUE-251，與 main 上同日新增的 ISSUE-251（遮蔽憑證）撞號，合併最新 main 時改為 ISSUE-258。
 
 2026-12-09。狀態：**已修正、待驗收**（含 review 退回 r1–r3 的修正；原始碼、build、自動化測試完成；尚未在實際 bridge 以 `scripts/run.sh` 驗收，也未部署或重啟任何 bridge）。
 
@@ -41,9 +43,191 @@
 
 **未驗證項目與下一步：**尚未實機驗收。驗收：在不含 token 的設定下以 `scripts/run.sh` 啟動 bridge，從 console 建一張測試卡跑到 PR，確認 `notify: agent:` 通知送達；另在 Core 實機確認無 Discord 啟動與關閉。Core 無 Discord 時沒有任何輸入管道（Core 本來就沒有 console／card），只是可啟動並持有鎖。已存在的殘留 `notify: discord:` 卡片與 thread 路由只會被略過，不會補送。無 Discord 時舊 `notify: discord:` 通知事件被記為已處理，之後重新啟用 Discord 也不會補發。
 
+## ISSUE-257：同一張卡分多個 task 接續完成時，`card commit` 只 stage 最後一輪實作回報的檔案
+
+2026-12-11。狀態：**待調查**（現象已確認；根因未讀碼確認）。
+
+**使用者可見症狀：**`REQ-20261211-issue253-agy-cold-start` 先後由 5 個 task 在同一個 worktree 接續完成（前幾個因 ISSUE-255、codex 額度、agy-pod 連線、登入過期而取消或停下，後一輪都「從現有未 commit 修改接著做」）。最後一個 task（`task-71e1ce20…`）的 review 與 verify 驗的是整個 worktree（20 個路徑，指紋 `ef213790d00a`），但 `card commit` 只 commit 了 6 個檔案（最後一輪實作回報的 `files`），其餘 14 個（含 `src/agent-ready.ts`、`src/card-worktree-flow.ts`、新檔 `test/helpers/agy-screen.ts`）留在工作樹。`card commit` 回報成功、沒有警告。
+
+**預期行為：**SPEC 寫「只 stage 已驗證版本裡的檔案」；已驗證版本是整個 worktree 指紋，應該全部 stage，或在無法對齊時拒絕並說明，不能 commit 一個沒有被驗證過的子集合。
+
+**重現方式／環境：**2026-12-11，本機 macOS，bridge 為 main `b4721cb`。手動 `card assign … --coding`，worktree 先有前幾輪留下的修改。
+
+**已確認根因：**未確認。推測 `card commit` 以最後一個 implement artifact 的回報檔案（或 `deliveryPaths`）決定要 stage 什麼，而不是以驗證指紋涵蓋的全部變更（未讀碼確認）。
+
+**處理：**未 push 前發現，在 worktree 另以一個 commit（`545c5d6`）補上其餘 14 個檔案，使分支內容等於驗證版本，之後 `card pr` 開出 PR #479。
+
+**修正範圍：**無。
+
+**測試命令與結果：**無程式改動，未跑測試。
+
+**未驗證／下一步：**讀 `card commit` 的 stage 邏輯確認根因；補回歸測試（worktree 有前一個 task 的未 commit 修改、最後一輪只回報部分檔案）。
+
+## ISSUE-256：手動 `card assign` 的 task 以 `blocked` 結束時，卡片沒有流程紀錄、notify 對象收不到通知
+
+2026-12-11。狀態：**待調查**（現象已觀察；根因未讀碼確認）。
+
+**使用者可見症狀：**`REQ-20261211-issue253-agy-cold-start` 第三輪由 console 手動 `card assign … --coding` 開始（task `task-7ef01664…`）。task 在 `03:32:56Z` 記下 `task_failed`，最終狀態 `blocked`（detail：`one or more Assignments failed; synthesis is partial; no successful verification for the current version`，原因是 agy-pod 的 verify 回 `herdr agent.wait socket closed before response`）。一個半小時後（`05:08Z`）卡片仍是 `in_progress`，流程紀錄最後一筆是 `03:20:57Z` 的 `role_assigned`，沒有 failed／stopped 事件；卡片有 `notify`，但 notify 對象沒有收到任何通知，是使用者問進度才發現。
+
+**預期行為：**task 停下需要人處理時（含 `blocked`），卡片要有流程紀錄，notify 對象要收到通知。
+
+**重現方式／環境：**2026-12-11，本機 macOS，bridge 為 main `b4721cb`。手動 `card assign`（非 autopick）。
+
+**已確認根因：**未確認。推測：卡片同步只處理 completed／failed／cancelled 的 task，`blocked` 不寫事件；autopick 會自己寫 `autopick_stopped`，手動指派沒有這一層，所以通知器沒有事件可送（未讀碼確認）。
+
+**修正範圍：**無。
+
+**測試命令與結果：**無程式改動，未跑測試。
+
+**未驗證／下一步：**讀卡片同步與通知器的程式確認根因；決定 `blocked` 是否寫入卡片事件並通知。
+
+## ISSUE-255：Worker 在 TUI 裡排隊提問、自己還在工作時，bridge 每秒開一個新提問，約 2 分鐘撞到 128 題上限，task 失敗
+
+2026-12-11。狀態：**待調查**（讀碼與 task 紀錄確認觸發機制；沒有修正）。
+
+**使用者可見症狀：**`REQ-20261211-issue253-agy-cold-start`（autopick、L2）的實作 Worker（本機 codex gpt-6.2-sol，assignment `impl-agy-ready`）做到一半，在 codex TUI 裡排了一個問題：「可否擴充寫入範圍，修改 `src/card-worktree-flow.ts` 與受影響的測試 fixture？」。codex 本身仍在工作（畫面顯示 `Working (4m 03s …)`、`Queued follow-up inputs ? 1 question`），Herdr 把它標為 `blocked`。bridge 從 `01:54:04Z` 到 `01:55:47Z` 開了 128 個 `question_opened`（每個都把前一個標成 `stale`），`01:55:49Z` 實作以 `Team question limit reached; inspect/cancel task` 失敗；review、verify 因相依而失敗，task `blocked`，卡片 `autopick_stopped`（「review 條件、等待人工處理未滿足」）。沒有人收到這個問題可以回答。
+
+**預期行為：**同一個未回答的問題只開一次；畫面上計時器之類的變動不應被當成新問題。Worker 仍在工作、問題只是排隊時，不應消耗提問上限，也不應讓 task 失敗。
+
+**重現方式／環境：**2026-12-11，本機 macOS，bridge 為 main `b4721cb`（2026-12-10 11:32 啟動）。task `task-634b6185…`。
+
+**已確認的觸發機制（讀碼＋task 紀錄）：**`src/team-task-engine.ts` 的 `onQuestion` 讀 visible 畫面最後 40 行，以 `questionFingerprint(agent, snapshot)` 判斷是不是同一題；只有 fingerprint 跟上一題相同才略過。codex 畫面上的 `Working (…s)` 計時器每秒在變，所以每次輪詢都算出新的 fingerprint，被當成新問題；128 題中最後 200 字元相同的只有 63 題，其餘都因畫面變動而不同。上限在同一檔案（`task.questions.length >= 128`）。
+
+**未確認：**問題被 Herdr 判 `blocked` 後，autopick（本機 console 使用者 `autopick`）的提問會送到哪裡、有沒有人能看到；codex 在 working 中排隊的問題，Herdr 是否本來就該回報 `blocked`。
+
+**修正範圍：**無。可能方向（未驗證）：fingerprint 只取問題本身（排除狀態列、計時器），或同一 terminal 已有 pending 的問題時不再開新題；Agent 仍在 working 時不算提問。
+
+**影響：**ISSUE-253 的實作因此中斷，worktree 留有未 commit 的部分修改（8 個檔案、+354／−42，未經 review、未跑測試）。
+
+**測試命令與結果：**無程式改動，未跑測試。
+
+**未驗證／下一步：**用假 port 寫回歸測試重現（同一題、畫面計時器變動）；決定修法後另開卡。
+
+## ISSUE-254：bridge 程序記憶體佔用偏高（約 0.9–1 GB），疑似洩漏
+
+2026-12-11。狀態：**待調查**（只量到現況，沒有成長趨勢與根因）。
+
+**使用者可見症狀：**本機 macOS（實體記憶體約 5 GB）記憶體吃緊時查看，bridge 主程序（`node dist/src/index.js`）的記憶體佔用在常駐行程中排第二。整機狀況：PhysMem 已用 4,994 MB（wired 2,241 MB、compressor 1,685 MB）、只剩 106 MB 未用；swap 已用 4,420／5,120 MB；CPU sys 58.9%。記憶體吃緊可能拖慢 Agent 冷啟動，放大 ISSUE-253 的時序問題（推測，未量測）。
+
+**預期行為：**bridge 只做路由、串流與卡片流程，常駐記憶體應穩定在一般 Node 服務的範圍，不隨執行時間持續成長。
+
+**量測紀錄（本機 macOS；bridge 為 main `b4721cb`，2026-12-10 11:32 啟動）：**
+
+| 時間（+0800） | 已執行 | `top` MEM | RSS | 備註 |
+|---|---|---|---|---|
+| 2026-12-11 09:47 | 約 22 時 14 分 | 931 MB | — | 依記憶體排序的 `top` |
+| 2026-12-11 09:49 | 22 時 16 分 | 987 MB | 12 MB | RSS 很小：大部分已被壓縮或換到 swap |
+| 2026-12-11 09:59 | 22 時 26 分 | 1,006 MB | 14 MB | 期間 bridge 在跑 ISSUE-253 卡片（開 worktree、多個 Worker、128 次提問） |
+
+`top` 的 MEM 包含壓縮與 swap 的部分，跟 RSS 不同。12 分鐘內從 931 MB 到 1,006 MB（約 +75 MB），10 分鐘內 +19 MB。有上升，但這段時間剛好有卡片在跑，**分不出是洩漏還是工作中的正常用量**；要在沒有卡片執行時再量，或比對 heap snapshot。同時整機 swap 由 5,120 MB 擴大到 6,144 MB（已用 5,029 MB），記憶體吃緊仍在加劇。
+
+**已確認根因：**未確認。可能方向（未驗證）：串流或輸出緩衝沒有釋放、卡片／task 帳本在記憶體裡越積越多、遠端 machine 連線或 tunnel 的物件沒有回收。
+
+**修正範圍：**無。
+
+**測試命令與結果：**無程式改動，未跑測試。
+
+**未驗證／下一步：**10 分鐘後再量一次判斷是否持續成長；若持續成長，用 `node --inspect` 或 `--heapsnapshot-signal` 取兩份 heap snapshot 比對。重啟 bridge 可暫時釋放，但要等執行中的卡片結束。
+
+## ISSUE-253：agy 輸入框未繪出即收到第一個 prompt，任務停在派送事件
+
+更新日期：2026-12-11。狀態：已修正、待驗收。
+
+**合併與部署狀態（2026-12-11）：**PR #479 於 07:31 UTC squash merge 進 main（`7662e56`）。`card loop` 的 PR review 跑滿 3 輪仍是 inconclusive（驗收條件中「PR 內文寫明去識別化」「npm run check 通過」reviewer 無法從 diff 判斷），使用者決定改由人工 merge；merge 前 GitHub CI（macOS、ubuntu）在 head `fd9da2b` 全過。卡片上沒有「review 通過」的紀錄。同日約 07:45 UTC 以 main `d54f19c`（含本修正）執行 `scripts/run.sh -r` 重啟本機 bridge，新行為已在執行中的 bridge 生效；**實機驗收尚未進行**，待另開沙盒卡（重啟前的事件不會補送）。
+
+**使用者可見症狀：**本機 agy Lead 的第一個規劃 prompt 出現在原始終端的啟動畫面上方。介面繪出後輸入框仍空白，任務停在 `turn_dispatched`；該回合上限為 1 小時，使用者約 6 分鐘後取消。
+
+**預期行為：**agy 畫出輸入框後才可派送。若首次回傳 stalled 且持續沒有送達跡象，應提早回報失敗並避免重送。
+
+**重現／環境：**2026-12-11，本機 macOS、Antigravity CLI 1.5.28。autopick 啟動 agy 後約 0.5 秒，Herdr 已辨識 agy；建立任務時記錄為 `idle`、`interactive_ready: true`，但介面尚未繪出。派送約 4,291 字元的規劃 prompt 後約 8 秒，Herdr 回報 `agent.prompt` 錯誤。
+
+**已確認的缺口／推定根因：**本機冷啟動實測沒有重現 Herdr 已回報 `idle` 但 TUI 尚未繪出的窗口。原就緒流程以 Herdr 狀態與種類判斷，沒有檢查輸入框。事故中即使 `interactive_ready: true` 也無法排除這個窗口。先前以 Herdr 0.9.5 的 `herdr --skill` 核對送出後的錯誤契約。若觀察不到 `working` 或 `blocked`，Herdr 可能回 `agent_prompt_stalled`；事故日誌未記錯誤碼，該次錯誤是否就是 stalled 仍是推測。原 stalled 路徑會繼續等本次報告，最長到回合上限。
+
+**修正範圍：**用 `agent.read` 確認 agy 的可見輸入框，並在既有就緒期限內輪詢。卡片 worktree Lead 若啟動時已是 idle／done，也由 worktree 流程呼叫共用就緒檢查，未就緒便保留 worktree 並停止派送。agy 首次派送 stalled 後（claude／codex／pi 不適用，行為與 b4721cb 相同），連續觀察 60 秒（失敗訊息的秒數取自實際 `stallFailMs`）仍符合無送達跡象的條件時，以一般回合失敗回報；既有不重送契約與回合上限維持。
+
+**第二輪驗證歷史（2026-12-11）：**`npm run check` 首次執行發現具 agy 啟動情境的假 port 缺少就緒的 `agent.read` 畫面。另以原版 `test/agent-pool.test.ts` 搭配本輪建置重跑兩個代表案例，分別重現 `agyFixture`／`guardFixture` 因未實作此請求而在 Worker 仍為 idle 時等滿 30 秒。已讓這些測試使用去識別化的就緒畫面，並保留原本的 blocked 與信任提示情境。worktree 就緒案例移入既有測試檔後，初次驗證因假卡片識別碼格式錯誤而失敗，已改為符合格式的假識別碼。第二輪 `npm run lint` 通過，`node --test dist/test/agent-ready.test.js dist/test/agent-start.test.js dist/test/team-turn.test.js dist/test/agent-pool.test.js dist/test/card-worktree-flow.test.js` 共 267 項通過。第二輪末次 `npm run check` 通過。
+
+**第三輪回歸與第四輪修正（2026-12-11）：**注入時鐘最初套用到所有 Agent 的就緒輪詢。當 `confirmClock` 還原為記錄每次 `sleep` 時，其中一個 Codex 案例在更新提示消失後多記了一次 1 毫秒等待（實際 `[10, 10, 1]`，原斷言為 `[10, 10]`）。第四輪修正為只有 agy 的就緒輪詢可使用注入時鐘，Claude、Codex 與 pi 的就緒輪詢沿用系統時鐘和計時器，更新提示確認沿用原有時鐘。既有案例、斷言及 `confirmClock` 與基準版本相同。第三輪亦補上 Claude 閒置 60 秒只派送一次，以及 blocked、transcript 取消早判的案例。
+
+**測試命令與結果（2026-12-11，macOS 26.5／arm64、Node.js v26.12.0）：**第四輪連續執行兩次 `npm run check`，型別檢查與建置均通過。第一次 2,701 項通過、0 項失敗、1 項跳過，第二次 2,701 項通過、0 項失敗、1 項跳過，兩次結束碼皆為 0。兩次均跳過同一項僅限 Linux 的鎖測試。`node --test dist/test/agent-ready.test.js` 的 38 項測試全數通過，`npm run lint` 與 `git diff --check` 通過。
+
+**第八輪修正（2026-12-11）：**review 指出 stalled 後的早期失敗與額外 `working` 喚醒原本適用所有 Agent。已在 `src/team-turn.ts` 限定 agy；`test/team-turn.test.ts` 的 claude、codex、pi 案例證明 stalled 後不提早失敗、等到回合期限、喚醒條件不含 `working`。失敗訊息改用實際 `stallFailMs` 換算秒數，新增 3 秒案例驗證。
+
+**第八輪測試（2026-12-11，本機 macOS）：**`npm run check` 結束碼 0；2,705 項、2,704 通過、0 失敗、1 跳過（僅限 Linux 的鎖測試）。`dist/test/team-turn.test.js` 110 項全過。只在本機跑一次；codex-pod 的連跑兩次由 verify 負責。ISSUE-147 維持待調查，指向 ISSUE-253。
+
+**ISSUE-013 回顯測試的連帶觀察（2026-12-11）：**第三輪 Linux 全量驗證曾記錄 0 次 prompt，預期為 1 次。本輪修正共用時鐘後，兩次 macOS 全量測試均通過該案例。此案例直接走 `runTeamTask` 的回合派送，未呼叫 `waitUntilReady`，因此共用時鐘與該次失敗的因果關係仍未確認。第四輪未在 Linux 重驗。
+
+**未驗證項目與下一步：**先前診斷在本機冷啟動實測觀察到 shell、登入畫面與可輸入介面，沒有重現 `idle` 但介面未繪出的窗口，因此畫面條件是防禦性檢查。另開沙盒卡，以本機 agy 冷啟動分別當 Lead／Worker，驗收首次派送和失敗回報。本輪未部署或重啟執行中的 bridge，舊 prompt 不會補送。
+
+## ISSUE-252：workspace id 被重複使用時，autopick Lead 清理每分鐘記一次 label mismatch
+
+2026-12-10。狀態：**待調查**（讀碼與實查確認原因；沒有修正；不造成誤關，只是重複記錄）。
+
+**使用者可見症狀：**bridge console 每分鐘出現 `autopick Lead cleanup REQ-20261116-board-machine-connect: workspace label mismatch`（2026-12-10 一個 console 期間累積 16 次）。
+
+**預期行為：**卡片記錄的 autopick Lead workspace 已不存在時，清理應視為完成並停止重試，不重複記錄。
+
+**已確認事實（讀碼與實查）：**
+- `src/card-cleanup.ts`（約 102–117 行）依卡片的 `autopick_workspace_id` 與 `autopick_workspace_label` 清理 autopick Lead 的 workspace；workspace 不存在時安靜結束（ISSUE-158），存在但標籤不同時記 mismatch 並返回。
+- 舊卡 `REQ-20261116-board-machine-connect`（done，2026-11-17）記錄的是 `w8C`。本機 Herdr 之後把 `w8C` 這個 id 分配給另一張卡的 worktree workspace，標籤不同，所以每次掃描都記 mismatch。
+- 清理**正確地拒絕關閉**別人的 workspace，沒有誤關；問題只是卡片保留過期紀錄，造成每分鐘重複的 log。
+
+**修正範圍：**無（尚未處理）。可能方向：標籤不符時視為原 workspace 已不存在，清掉卡片上的 `autopick_workspace_id`／`autopick_workspace_label`（或記錄已處理），只記一次。
+
+**未驗證／下一步：**確認其他卡是否也有同樣的過期紀錄；決定修正方式後開卡。
+
+## ISSUE-251：bridge 對外輸出前遮蔽 agent 登入憑證與常見 token 格式
+
+2026-12-10。狀態：**已修正、待驗收**（PR #469、#470 已合併，2026-12-10 02:45 UTC 部署；卡片／journal 側已實機驗收 1 次，見下方「實機驗收」；Discord 回覆路徑與 PR／commit 送出前拒絕尚未實機驗收；agy-pod 已於 2026-12-10 加裝 Node.js，受阻條件解除，完整測試尚未實跑）。追蹤卡：`REQ-20261209-credential-redaction`。
+
+**分兩個 PR（2026-12-10）：**卡片 task 的成果共 25 個檔案，超過 PR 預檢上限 20，task 以「PR 預檢超限 MAX_REVIEW_FILES」結束（成果保留）。依使用者決定由人工拆成 PR A（遮蔽模組、Discord、通知、`card show`、PR／commit 拒絕）與 PR B（卡片帳本與事件、review 發現、handoff、team orchestration、coding report）。測試檔 `test/redact-exits.test.ts`、`test/redact-repair.test.ts` 依出口拆開；PR A 已合併（#469，`5891983`）；PR B 合併後 B 組出口才生效。PR A 單獨驗證（2026-12-10，本機 macOS）：`npm run typecheck`、`npm run lint`（316 個 TypeScript 檔）通過；`npm test` 2,673 項，2,672 通過、0 失敗、1 略過。反向對照：拿掉 `format.ts:splitDiscordText` 與 `github.ts:createPullRequest` 的遮蔽／拒絕後，`redact-exits` 3 項失敗，還原後 5 項通過。
+
+PR B 單獨驗證（2026-12-10，本機 macOS，以 `5891983` 為基礎）：`src/` 與原始成果逐檔一致，兩個測試檔的案例集合與原始成果相同（`redact-exits` 7 項、`redact-repair` 15 項）。`npm run typecheck`、`npm run lint`（316 個 TypeScript 檔）通過；`npm test` 2,679 項，2,678 通過、0 失敗、1 略過。反向對照：拿掉 `handoff-summary.ts:boundedHandoffSummary` 的遮蔽與 `card-findings.ts` summary 的省略後，2 項失敗，還原後 22 項通過。
+
+**使用者可見症狀／風險：**agent 若在回覆、報告或工具輸出印出 Google／OpenAI／Anthropic／GitHub／Discord token，bridge 會原樣轉送 Discord、寫進卡片或放進 PR（公開 repo，無法刪除）。修正前 `redact.ts` 只用在 handoff 與卡片事件的偵測，一般 Discord 回覆路徑沒有遮蔽，且沒有 `ya29.`、`1//`、`rt.`、Discord bot token 與精確值規則。
+
+**預期行為：**已知格式換成 `[REDACTED:<類型>]`，其餘文字逐字不變；遮蔽只影響輸出副本；遮蔽時 console 只記出口名與類型。bridge 建立的 PR／commit 含 token 時是「送出前拒絕」，不是遮蔽後送出。
+
+**歷史（保留）：**
+- 第一輪實作（2026-12-10）：新模組 `src/redact-secrets.ts`；接上 `splitDiscordText`、`splitFinalMarkdown`、`main.ts` 串流預覽、`boundedHandoffSummary`、`bounded`、`parseCodingResult`、`card-review`、`card-events`、`CardStore.appendLog`、`createPullRequest`、thread 名稱。本機 `npm test`：2664 項，2663 過、0 失敗；`redact-secrets` 33 項、`redact-exits` 7 項；暫時拿掉 `splitDiscordText` 的遮蔽，`redact-exits` 2 項失敗，還原後 7/7 通過。
+- agy-pod 驗證（2026-12-10，快照 `b0e3cb9`）：`npm run typecheck`、`npm run lint`、`npm test` 三項都是 exit 127（`npm: command not found`，pod 沒有 Node.js／npm，也沒有 `node_modules`）。**受阻**，條件：pod 映像安裝 Node.js 22+ 與依賴，或改派有 Node 的機器；本輪沒有解除。
+- agy-pod 加裝 Node.js（2026-12-10 03:12 UTC，解除上一項的受阻條件）：比照 codex-pod，在本機下載官方 `node-v26.13.1-linux-x64.tar.gz`（核對 nodejs.org 公布的 SHA256；pod 白名單沒有 nodejs.org），以 agent 身分解壓到家目錄持久卷的 `~/.local/node-v26.13.1`，`~/.local/node` 連結與 `~/.local/bin/{node,npm,npx}`；pod 的部署設定（不在 repo）在啟動腳本的 apt 清單加 `libatomic1`、並把 node／npm／npx 連到 `/usr/local/bin`，重建後 restarts 0。實測：`node` v26.13.1、npm 11.20.0；在 pod 的 `/tmp` clone 本 repo 後 `npm ci --include=dev` 與 `npm run build` 成功（依賴經 proxy 從 npm registry 取得）。agy-pod 上的完整 `npm test` 尚未實跑；依 ISSUE-250，應在 Herdr pane 內執行。
+- 獨立 review（codex-pod，2026-12-10，同一版本）：`changes_requested`，八項 finding，已用假值重現。**重新開啟。**
+
+**第二輪修正（2026-12-10，原始碼；各項 finding → 修正位置 → 測試，皆在 `test/redact-repair.test.ts`）：**
+1. `rd-commit`：`card-commit.ts:commitMessage`、`card-pr-flow.ts` 標題檢查改用 `screenSensitive`（新舊規則、含註冊精確值），在 `git add`／`commit`、`push`（新 PR 與既有 PR 分支）、`gh` 之前拒絕；測試用假 git／exec 確認零副作用、錯誤不含原值。
+2. `rd-findings`：`card-findings.ts` summary 命中整段省略、path 命中拒絕整批；測試從 `CardStore.recordFindings` 讀回 `.md`，正常 finding 逐字保留。
+3. `rd-journal`：`parseAssignmentPlan` 遮蔽 Lead `instruction`；舊 journal 轉交改由 `handoffTaskEvidence`（逐欄位遮蔽再序列化，含 `\n` 貼住 token 的情況）與 `publicText`（先遮蔽再截斷）。保留 `questions[].snapshot`、指紋、immutable、路由值。
+4. `rd-discord`：`agentHeader` 截短前先遮蔽（picker、recovery 共用）；model picker 選項、附件顯示檔名先遮蔽（附件內容與來源路徑不改）；`card show` 內文與決議在截斷前遮蔽。
+5. `rd-notify`：`card-notify.ts` 的通知文字在 Discord 與 Agent 兩個目的地共用同一份已遮蔽副本；測試用舊帳本（profile 名稱符合 token 格式）同時觀察兩端，帳本歷史不被改寫。
+6. `rd-preview`：`redactStreamPreview` 新增精確值前綴（≥4 字）與 Discord token 前段處理，`src/rt.ts` 這類正常文字逐字保留；底線 Markdown（`_…_`、`__…__`）不再讓 token 漏遮，外層標記保留。測試逐字元輸入精確值與 Discord token。
+7. `rd-audit`：新增 `screenSensitive`，省略（卡片事件）與拒絕（`appendLog`、PR、commit、findings）都記 `exit=… action=… types=<實際類型>`，不再是 `types=blocked`；測試攔截 console，確認無原值。
+8. `rd-evidence`：測試攔截真正的 Discord send／edit payload、真正的 `streamAgent` 進度編輯、落盤的卡片檔、journal 轉交與通知；正式精確值註冊（`registerBridgeSecrets`、`startMachineControlServer`）用真實函式走過；尾碼改用獨特假值斷言。暫時移除下列生產接線各一次，對應測試失敗，精確還原（sha 核對）後重跑通過：`main.ts` 串流預覽（`redact-repair` 1 失敗）、machine-control 註冊（1 失敗）、bot token 註冊（1 失敗）、`card-notify` 遮蔽（1 失敗）、`handoffTaskEvidence`（1 失敗）、`agentHeader`（2 失敗）、`card-findings` summary（1 失敗）、`card-commit` 標題（1 失敗）、Lead instruction（1 失敗）。
+
+**測試（2026-12-10，本機 macOS，第二輪）：**`npm run typecheck`、`npm run lint`（316 個 TypeScript 檔）退出碼 0。完整 `npm test`：2679 項，2678 過、0 失敗、1 略過；新增 `test/redact-repair.test.ts` 15 項（連同先前的 `redact-secrets` 33 項、`redact-exits` 7 項）。過程中一次失敗是既有 `card show` 測試期待舊標記 `[redacted token]`（已改為先套舊規則再套新規則，保留舊標記），另一次是 `concurrent handoff verification and cancellation cannot race in-flight dispatch` 在整套高負載時失敗，單獨重跑 3 次都通過，下一次整套也通過，判斷為與本改動無關的時間敏感測試，未另立 issue（再現時請重新開啟調查）。這些只是本機自動化結果，不是 Discord／Herdr／agy-pod 端到端驗收。
+
+**部署（2026-12-10，本機 macOS）：**PR A #469（`5891983`）、PR B #470（`d521adf`）合併後，確認會影響本機執行的檔案沒有變動、`active-streams.json` 為空，02:45 UTC 執行 `run.sh -r`。
+
+**實機驗收（2026-12-10 02:56–02:58 UTC，本機 macOS、bridge `d521adf`；唯讀沙盒卡 `REQ-20261210-redaction-live`，Lead 為本機 claude haiku）：卡片／journal 側通過，1 個樣本。**卡片只描述組法、不含完整字串；請 Lead 在 synthesis 逐行寫出自己組出的三個假 token（`ya29.` 加 40 個 `A`、`sk-ant-oat01-` 加 40 個 `B`、`ghp_` 加 36 個 `C`）與一行一般文字對照。
+- team journal：完整假字串 0 次；三者分別換成 `[REDACTED:google-access-token]`、`[REDACTED:anthropic-key]`、`[REDACTED:github-token]`；對照行原樣保留。
+- bridge console：`[redact] exit=team-journal types=anthropic-key,google-access-token,github-token`，只有出口與類型，畫面上完整假字串 0 次。
+- 整個 bridge 狀態目錄（卡片、journal、路由等）含完整假字串的檔案 0 個。
+- 完成通知是固定樣板，不含報告內容。
+- `card show` 與卡片檔本來就不顯示唯讀卡的報告，這個出口在本卡測不到（兩者都沒有假字串）。
+- Lead（claude）自己的 session 紀錄含完整假字串（agent 側，不在遮蔽範圍，見下方缺口）。
+
+**未驗證／缺口：**
+- 部署後以沙盒卡實機驗收（本卡不要求，尚未做）；預期：Discord、卡片 review／事件與 handoff 看到遮蔽標記或省略；含假 token 的 PR 標題／commit 是被拒絕且未公開。
+- agy-pod 的 Herdr pane 全套測試仍受阻（見上）。
+- 終端機軟換行是否切開 `visible` 畫面中的長 token 未實測。
+- 附件檔案內容、`questions[].snapshot`（journal 內維持原樣以保指紋）、`stream-resume.json`（本機 state）不遮蔽。
+- `main.ts` 其他 handoff 輸入未逐路確認；bot token 的 `runBridge` 呼叫點本身沒有整合測試（只測 `registerBridgeSecrets`）。
+- agent 自己下的 `gh`／`git`、主動讀取後經其他管道外送，遮蔽擋不住。
+- `sk-` 一般規則下限 20 字，`sk-learn-…` 類長連字詞可能誤遮。
+
 ## ISSUE-250：從容器外進入 codex-pod 的 session（ssh／exec）無法對任何行程送信號，連自己的子行程也殺不掉
 
-2026-12-09。狀態：**待調查**（現象已實測確認；疊加標籤的成因未確認；沒有修正）。
+2026-12-11 更新。狀態：**待調查**（現象已實測確認；信號被拒的機制已實測確認，疊加標籤本身的成因未確認。agy-pod 已於 2026-12-11 改用自訂 AppArmor profile，ssh session 內的 kill 恢復正常並已實機驗收，見下方「agy-pod 自訂 profile」；codex-pod 仍受影響）。
 
 **使用者可見症狀：**2026-12-09 在 codex-pod 用 ssh 執行完整 `npm test`（驗收 ISSUE-247）時，整套測試兩次卡死：`herdr-pty.test.js` 與 `instance-lock.test.js` 的逾時或「殺掉 owner 行程」案例失敗後，被測的子行程沒有結束，`node --test` 一直等待。`ISSUE-240` 的兩個「真實 `git fetch` 行程在預算內被終止」案例也失敗。從新的 ssh session、或從 NAS 以 `kubectl exec` 都無法結束那些行程（`kill` 回 Permission denied），最後靠重建 pod 才清掉。
 
@@ -61,14 +245,16 @@
 
 所以降權成非 root（2026-12-02 的 `setpriv`／agent 帳號）本身沒有造成疊加；疊加只出現在從容器外進入的 session。
 
-**推論（未確認）：**containerd 預設的 AppArmor profile 只允許與同標籤的 peer 互送信號；疊加成 `//&unconfined` 後標籤不再相符，信號全被拒絕。核心 log（`dmesg`）在容器內不可讀，沒有直接看到 AppArmor 的拒絕紀錄。疊加的成因（runc／containerd 版本、節點的 AppArmor 4 設定或 exec 路徑）未查；pod 改非 root 之前是否已有同樣現象也未確認。
+**信號被拒的機制（2026-12-11 實測確認）：**同一個臨時 pod、同樣疊加成 `//&unconfined` 的 exec session，自訂 profile 若只放行特定 peer 的信號（`signal (send,receive) peer=<profile 名稱>`），CLI 對子行程的 `kill` 失敗；改成全部放行（`signal,`，含 peer=unconfined）後，exec session 殺自己的子行程與殺其他 profile 的行程都成功。containerd 預設 profile 沒有對 `unconfined` 送信號的規則，疊加後信號就被拒。疊加本身的成因仍未查。
+
+**原推論（2026-12-09，已由上方實測確認）：**containerd 預設的 AppArmor profile 只允許與同標籤的 peer 互送信號；疊加成 `//&unconfined` 後標籤不再相符，信號全被拒絕。核心 log（`dmesg`）在容器內不可讀，沒有直接看到 AppArmor 的拒絕紀錄。疊加的成因（runc／containerd 版本、節點的 AppArmor 4 設定或 exec 路徑）未查；pod 改非 root 之前是否已有同樣現象也未確認。
 
 **影響範圍：**
 - 受影響：從容器外進入的 session，包括 bridge 用 ssh 對遠端 machine 執行的一次性指令、人工 ssh 進 pod 跑的測試。
-- 不受影響（2026-12-09 實測，見下方）：bridge 在 pod 上真正跑 Agent 的 Herdr pane（`herdr server` 的子行程，標籤正常）。旁證：2026-12-08 卡片 verify 在 Herdr pane 內跑完整 `npm test` 時，`ISSUE-240` 與 `instance-lock` 這兩項不在 38 項失敗內（見 ISSUE-247）。未另外在 pane 內實測 kill。
+- 不受影響的條件：Herdr pane 只有在 `herdr server` 由容器啟動腳本帶起時才是正常標籤（codex-pod 2026-12-09 實測）；若 `herdr server` 是由 ssh session 帶起，它開出的所有 pane 也會繼承疊加標籤（agy-pod 2026-12-10 實測，見下方）。旁證：2026-12-08 卡片 verify 在 Herdr pane 內跑完整 `npm test` 時，`ISSUE-240` 與 `instance-lock` 這兩項不在 38 項失敗內（見 ISSUE-247）。未另外在 pane 內實測 kill。
 - ISSUE-247 驗收時在 ssh session 內看到的 3 項失敗與兩次卡死屬於本 issue，不是測試本身的問題。
 
-**修正範圍：**無（尚未處理）。可能方向（都涉及節點或部署設定，由使用者決定）：
+**修正範圍：**agy-pod 已改用自訂 Localhost profile `hdb-agy`（2026-12-11，pod 設定，不在 repo；目的是憑證隔離，信號放行是一併處理，見 `docs/pod-isolation-plan.md`「agy-pod 已套用」）。codex-pod 尚未處理。原列的方向：可能方向（都涉及節點或部署設定，由使用者決定）：
 - 查明疊加成因後對症修正（需要 NAS 節點的 root）。
 - Pod 改用 `appArmorProfile: Unconfined`（最快，但拿掉一層加固）。
 - 自訂 Localhost AppArmor profile，額外允許同容器內互送信號（需要在節點載入 profile）。
@@ -76,10 +262,24 @@
 
 **Herdr pane 內實測（2026-12-09，唯讀卡 `REQ-20261209-issue247-pod-acceptance`，Lead 為 codex-pod 的 codex）：不受影響。**pane 內 shell 的標籤是 `cri-containerd.apparmor.d (enforce)`（沒有疊加）；bash 對背景 `sleep 30` 送 `SIGTERM`，`kill` 退出碼 0，`wait` 回傳 143；node `child.kill("SIGKILL")` 回傳 `true`，子行程以 `SIGKILL` 結束。同一 pane 內的完整 `npm test` 沒有卡住（見 ISSUE-247）。
 
+**agy-pod（2026-12-10，本機 macOS、bridge `80d5193` 之後；agy-pod 先在 bridge config 開放遠端 Lead，見下）：**
+- ssh session 對照：標籤 `cri-containerd.apparmor.d//&unconfined`，bash `kill` Permission denied、node `child.kill` EACCES，與 codex-pod 相同。
+- 第一次唯讀卡 `REQ-20261210-issue250-agypod-kill`（03:34–03:36 UTC，Lead 為 agy-pod 的 agy）：**Herdr pane 內也是疊加標籤**，bash `kill` Permission denied、node `child.kill` EACCES。
+- 根因（實查）：agy-pod 的 pod 設定沒有在啟動腳本啟動 `herdr server`，server 是本機 bridge 第一次經 ssh 執行 `herdr remote-client-bridge` 時才順帶啟動（`herdr server` 的父行程是 `remote-client-bridge`），因此繼承 ssh 的疊加標籤，它開出的 pane 全部受影響。codex-pod 的啟動腳本以 agent 身分 `setsid herdr server`，所以 pane 正常。
+- 修正（pod 設定，不在 repo）：agy-pod 的啟動腳本比照 codex-pod，以 agent 身分在背景啟動 `herdr server`，沒有 workspace 時建立一個。03:59 UTC 重建（restarts 0），新的 `herdr server` 父行程為啟動腳本、標籤 `cri-containerd.apparmor.d`。
+- 修正後重跑（唯讀卡 `REQ-20261210-issue250-agypod-kill-r2`，04:15–04:17 UTC）：pane 標籤 `cri-containerd.apparmor.d`；bash `kill_exit=0`、`wait_status=143`；node `kill returned true`、`child exit null SIGKILL`；`node -v` v26.13.1。**通過。**
+- 原卡改回 ready 後沒有被撿（卡片 `tasks` 仍記著已完成的 task），改以複製的 `-r2` 卡重跑。
+- 同時驗證：agy-pod 擔任遠端 Lead 兩次都正常（各約 2 分鐘，沒有卡在信任提示）。bridge config 在 agy-pod 的 `cardReview` 加上 `lead: true`（2026-12-10 03:32 UTC 重啟生效）。
+- Lead 報告另記：agy 自己的沙盒模式在 pod 上無法執行（`fork/exec … operation not permitted`），改以非沙盒模式執行；見 `docs/pod-isolation-plan.md`「agent 登入憑證／安全評估」。
+
+**agy-pod 自訂 profile（2026-12-11，00:40–00:58 UTC，NAS 上以 `apparmor_parser` 載入，Deployment 改用 `appArmorProfile: Localhost`）：**
+- 新 pod 的 ssh session 標籤為 `hdb-agy//&unconfined`（仍疊加），但 bash `kill -TERM` 退出碼 0、`wait` 143；node `child.kill("SIGKILL")` 回傳 true、子行程以 SIGKILL 結束。**通過。**
+- Herdr pane 的 shell 標籤為 `hdb-agy`（不疊加）；在 pane 內以 Ctrl-C 結束互動中的 agy 正常。
+
 **未驗證／下一步：**
-1. 檢查 agy-pod 是否相同。
-2. 查疊加標籤的成因。
-3. 2026-12-09 卡在 `instance-lock.test.js` 的那次 ssh 測試執行無法終止，會留到 pod 下次重建。
+1. agy-pod：已完成（見上方）。
+2. 查疊加標籤的成因。另外：codex-pod 若也改用自訂 profile（放行 `signal,`），ssh session 內的 kill 應可一併修好（agy-pod 已實測），需要使用者決定。
+3. 2026-12-09 卡在 `instance-lock.test.js` 的那次 ssh 測試執行：已清除。2026-12-10 05:13 UTC 以 `rollout restart` 重建 codex-pod（設定未改），之後 pod 內沒有任何 `node --test` 行程；新 pod 的 `herdr server` 由啟動腳本帶起、標籤正常，`/tmp` 下測試套件遺留的暫存目錄也一併清空。第一次 apt 失敗一次後在容器內重試成功，restarts 0。
 
 ## ISSUE-249：restart 測試的 create-local 案例會執行真的 hook 安裝程式
 
@@ -109,7 +309,11 @@
 
 ## ISSUE-247：遠端 machine（codex-pod）上完整 npm test 有 38 項與改動無關的失敗
 
-更新日期：2026-12-09。狀態：**已驗收**（本卡的完整測試驗收）。先前在 codex-pod 的 Herdr pane 跑完整 `npm test`，失敗由 38 項降為 3 項。本次修正版於同一環境完整執行一次，0 項失敗。codex-pod 與 agy-pod 已於 2026-12-08 08:58 UTC 在啟動腳本的 apt 安裝清單加入 `jq` 並重建。
+更新日期：2026-12-11。狀態：**重新開啟／待調查**（2026-12-11 在 codex-pod 再出現 1 項與改動無關的失敗；以下保留 2026-12-09 的驗收紀錄）。
+
+**2026-12-11 重新開啟：**`REQ-20261211-issue253-agy-cold-start` 的 verify（codex-pod，task `task-f32f6f3d…`）連跑兩次 `npm run check`：第 1 次 2,702 項全過（約 14 分鐘）；第 2 次 2,701 過、**1 失敗**：`test/runtime-core-transport.test.ts` 的「Core transport 拒絕 json 且有界結束」，拋出 `RuntimeError: 無法連線所選 Core runtime`（逾時路徑），而不是預期的 json 錯誤。這正是下方表格已列的風險（JSON 案例可能在收到壞資料前逾時）。該卡沒有改這個測試或 `src/runtime/` 相關程式。當時本機與 pod 負載都高（本機 swap 已用約 5 GB，見 ISSUE-254），根因未確認；下一步是讓這個案例的逾時不受機器速度影響，或在 pod 上重複執行量測失敗率。
+
+先前狀態（2026-12-09）：**已驗收**（本卡的完整測試驗收）。先前在 codex-pod 的 Herdr pane 跑完整 `npm test`，失敗由 38 項降為 3 項。本次修正版於同一環境完整執行一次，0 項失敗。codex-pod 與 agy-pod 已於 2026-12-08 08:58 UTC 在啟動腳本的 apt 安裝清單加入 `jq` 並重建。
 
 **使用者可見症狀：**卡片 task 內的 verify 派到遠端 machine 時，完整 `npm test` 失敗、拖很久，task 以「no successful verification」結束，即使改動本身沒問題。2026-12-08 卡 `REQ-20261208-agent-quota-script` 的 verify 在 codex-pod 上：2,578 項中 38 項失敗，改動前的 main 也一樣，本機 macOS 全過；verify 重跑約 40 分鐘。同日 wubuntu 的 pi 當作者時也在遠端記到 18 項失敗（PR #454，本機複驗全過）。
 
@@ -213,6 +417,8 @@
 ## ISSUE-246：規劃 coding 角色時看不到候選 Agent 的剩餘額度
 
 更新日期：2026-12-08。狀態：**已修正、待驗收**。卡片：`REQ-20261208-agent-quota-script`。
+
+**2026-12-11 使用觀察：**額度摘要只給 Lead 參考，卡片 `roles` 指定的 Agent 額度低時照樣開始；`REQ-20261211-issue253-agy-cold-start` 因此跑到一半改派。當時本機 claude、agy 與所有遠端 machine 都是 `unknown`；用 ssh 讀 codex-pod 的 rollout，5h 重置時間與本機 codex 相同到秒，推定共用帳號（未另行確認）。後續卡：`REQ-20261211-quota-aware-roles`（draft）。
 
 症狀與根因：原本的 `usage` 解析 pane 畫面，`quota status` 顯示操作者回報；coding 規劃提示沒有各候選的被動額度快照。可在舊版開 coding 任務查看規劃提示重現。期望能辨識資料時間、過期與未知，交由 Lead 衡量預計用量。
 
@@ -366,7 +572,7 @@
 
 ## ISSUE-241：agy-pod 經 egress proxy 出站的實機驗收未完成
 
-2026-12-09。狀態：**待調查**（實機驗收待補；2026-12-02 兩次沙盒卡都在流程中失敗，沒有取得 proxy 行為的結果）。
+2026-12-09。狀態：**待調查**（agy-pod 的出站限制已於 2026-12-09 以 ssh 實測確認生效；經卡片派工的完整驗收仍待補，2026-12-02 兩次沙盒卡都在流程中失敗）。
 
 **使用者可見症狀：**沒有使用者可見的錯誤。驗收沒有結果：沙盒卡 `REQ-20261202-agypod-proxy`、`REQ-20261202-agypod-proxy3`（另一張 `REQ-20261202-agypod-proxy2` 已取消）當時停在 `in_progress`，2026-12-08 盤點時改為 cancelled。
 
@@ -386,6 +592,8 @@
 **修正範圍：**無（尚未處理）。
 
 **測試：**無。沒有實機驗收結果。
+
+**agy-pod 出站實測（2026-12-09，ssh session 內，只送 HEAD 請求、不帶憑證）：**pod 內已設定 `HTTPS_PROXY`。直連 example.com、oauth2.googleapis.com、github.com 都連不上；經 proxy 時 example.com 回 403（白名單擋下），oauth2.googleapis.com 與 github.com 可連。所以 agy-pod 的公網出站確實強制走 egress proxy、白名單有生效，「文件不一致」一段中 agy-pod 的部分已由實測確認。implement 派到 agy-pod 的完整卡片驗收仍未完成；codex-pod 的出站未實測。詳見 `docs/pod-isolation-plan.md`「agent 登入憑證／安全評估」。
 
 **未驗證／下一步：**
 1. 先確認 agy-pod 目前的出站設定（是否強制經 proxy）。
@@ -1727,7 +1935,7 @@
 
 ## ISSUE-172：CI 偶發失敗：`F7: concurrent writers keep both entries`（remote agy 信任並行寫入）
 
-更新日期：2026-12-09。狀態：**重新開啟／待調查**（偶發，2026-11-19、2026-11-26、2026-12-09 各一次；第二、三次留下診斷線索，原因仍未確認）。
+更新日期：2026-12-10。狀態：**已修正、待驗收**。下列 11-19 至 12-09 的診斷與下一步為當時紀錄；本輪實測與待驗收項目見末段。
 
 **症狀（2026-11-19，GitHub Actions，ubuntu-latest、Node 22）：**純文件 PR 的 CI 在 `test/remote-agy-trust.test.ts` 的 `F7: concurrent writers keep both entries` 失敗：兩個並行的 `editRemoteAgyTrust`（用真的 sh 與 `mkdir` 鎖）寫入後，設定檔的 `trustedWorkspaces` 只剩一筆（預期兩筆，少了其中一個目錄），斷言 `deepStrictEqual`。同一次執行的 macOS 通過。最近 30 次 CI 只有這一次不是成功，所以是偶發。該 PR 只改文件，與這次的程式無關。
 
@@ -1737,7 +1945,7 @@
 
 **重現嘗試（2026-11-19，本機 macOS，只跑這一個測試）：**預設 `sh` 300 次、加 12 個吃 CPU 的程序 300 次、`sh` 換成 `/bin/dash`（ubuntu 的 /bin/sh）並加負載 300 次，共 900 次 0 失敗；**沒有重現**，所以不能判斷是腳本缺陷還是 Linux 時序。觀察：正常的一次執行約 1.1 秒（一個寫入者等鎖約 1 秒、拿到 exit 15 後重讀再寫），而 CI 失敗那次整個測試只花 68 毫秒，兩個寫入者沒有任何等鎖，這與正常時序不同，但原因未知。腳本的鎖與雜湊檢查我讀過一遍，看不出會漏項的路徑。
 
-**目前沒有修正。**重跑 CI 的權限（個人存取權杖）不夠，改以推新 commit 觸發。**已做（診斷，不改行為）：**該測試改成失敗時把線索放進斷言訊息：兩次 `editRemoteAgyTrust` 的回傳值、每次 sh 呼叫的種類／起訖時間／結束碼／讀到的雜湊、備份目錄清單與設定檔內容（用刻意改壞斷言確認訊息真的會印出；其餘 15 項 remote-agy-trust 測試與 `npm run lint` 通過）。**下一步：**等這個測試在 CI 再偶發失敗，用印出的時序判斷是 F9、鎖之外的競態還是測試時序；在那之前狀態維持待調查。
+**2026-11-19 當時沒有修正。**重跑 CI 的權限（個人存取權杖）不夠，改以推新 commit 觸發。**已做（診斷，不改行為）：**該測試改成失敗時把線索放進斷言訊息：兩次 `editRemoteAgyTrust` 的回傳值、每次 sh 呼叫的種類／起訖時間／結束碼／讀到的雜湊、備份目錄清單與設定檔內容（用刻意改壞斷言確認訊息真的會印出；其餘 15 項 remote-agy-trust 測試與 `npm run lint` 通過）。**下一步：**等這個測試在 CI 再偶發失敗，用印出的時序判斷是 F9、鎖之外的競態還是測試時序；在那之前狀態維持待調查。
 
 **第二次發生（2026-11-26 09:21 UTC，GitHub Actions，ubuntu-latest、Node 22，同一次執行的 macOS 通過）：**又是純文件 PR（ISSUE-223 的驗收紀錄，PR #402），同一個測試失敗，`trustedWorkspaces` 只剩 `acme__repo__bbbbbbbbbb`，少了另一個目錄。**這次診斷訊息有印出來了：**測試整體約 55 毫秒（正常約 1.1 秒）；兩個寫入者讀到同一個雜湊 `f643c1de`——`w0 read +0..+8ms`、`w1 read +1..+10ms`，兩者的讀取時間重疊；接著兩個都用 `expect=f643c1de` 寫入，`w0 write +8..+49ms`、`w1 write +10..+49ms`，**兩次都回 `code=0`**（沒有任何一個拿到「雜湊不符」的 exit 15、也沒有等鎖）。兩次 `editRemoteAgyTrust` 都回 true。
 **判讀（推論，未驗證）：**兩個寫入者的「讀取、比對雜湊、寫入」時間區間重疊卻都成功，表示它們沒有互斥——不是 ISSUE-143 F9 那種「過期鎖被兩個等待者同時回收」（這個測試沒有製造過期的鎖，而且兩者根本沒有等待），比較像是鎖的取得（`mkdir`）在這次的時序下沒有排他，或雜湊檢查與覆寫之間有可被插入的空隙（check-then-write 沒有被鎖保護到）。**這比第一次的猜測更偏向腳本的真缺陷，但我沒有讀腳本去確認，也沒有重現。**
@@ -1745,7 +1953,27 @@
 **CI 處理：**重跑 CI 的權限（個人存取權杖）不夠，這次以推新 commit（本次的紀錄更新）觸發重跑。
 **第三次（2026-12-09 07:11 UTC，GitHub Actions ubuntu-latest、Node 22，PR #464 head `44e19ad`）：**只改文件的 commit 觸發的 CI 在同一個測試失敗；同一 PR 前一個 head `d8b47d1` 的 CI 兩平台都通過，這個 PR 沒有改 `test/remote-agy-trust.test.ts` 或對應程式。診斷輸出：`results=[true,true]`，兩個寫入者都回報成功，但結果只剩一筆（`acme__repo__bbbbbbbbbb`），缺 `acme__repo__6aa2db3c25`。時序：w0 讀取 +0..+10 ms、w1 讀取 +2..+13 ms，兩者讀到同一 hash `f643c1de`；w0 寫入（expect=`f643c1de`）+10..+71 ms、w1 寫入（expect=`f643c1de`）+13..+73 ms，兩者都 code=0。也就是兩個寫入都以相同的預期 hash 成功，後寫者覆蓋了先寫者，比對後寫入的保護沒有擋下並行寫入。根因仍未確認（推測：鎖或 hash 比對與實際寫入之間不是原子的）。
 
-**下一步：**讀 `editRemoteAgyTrust` 的 sh 腳本與 `mkdir` 鎖，對照上面兩個寫入者的時序，判斷互斥為何沒成立；用這次的時序（兩邊都在 +0..+10ms 內讀、+8..+10ms 起寫）設計能穩定重現的測試；在那之前狀態維持待調查，**不要把它當成「重跑就好」**。
+**2026-12-09 當時的下一步：**讀 `editRemoteAgyTrust` 的 sh 腳本與 `mkdir` 鎖，對照上面兩個寫入者的時序，判斷互斥為何沒成立；用這次的時序（兩邊都在 +0..+10ms 內讀、+8..+10ms 起寫）設計能穩定重現的測試；在那之前狀態維持待調查，**不要把它當成「重跑就好」**。
+
+**2026-12-10 Linux 根因與對照。**codex-pod 的 Herdr pane，Ubuntu 26.04.1、Node 26、真實 `/bin/sh`（dash 0.5.12）、暫存 HOME 與合成設定。原版 `node --test --test-name-pattern='^F7: concurrent writers' dist/test/remote-agy-trust.test.js` 重複 200 次（同時最多八個獨立 fixture），原版 1/200 漏項，修正版 0/200 漏項。失敗樣本的兩份備份的完整 SHA-256 都等於原設定。另一次以真實工具記錄同一備份目錄的兩個 writer，兩個 `mkdir lock` 都回 0，接著兩個 `mv` 成功，才有兩次 `rmdir`（第二次失敗）；沒有走到等待者的 `find`。對 uutils 0.10.0 的 `mkdir` 用 strace 只延後系統呼叫：兩者先查到 ENOENT，競爭失敗者的 mkdir 系統呼叫回 EEXIST，接著查到既有目錄，工具卻以 0 退出。shell 因而讓兩者都進入臨界區。前輪以假 find 強制回收只能作對照。歷史 ubuntu CI 缺少工具版本與 syscall 紀錄，同一根因仍是推論；不過 2026-11-19（run 44442393093）與 2026-12-09（run 48249665121）失敗的 ubuntu-latest 映像都是 `ubuntu-26.04`，與 pod 同一版本，很可能同樣預設 uutils。
+
+**修正與回歸。**agy 和 codex 的共用 writer 改以 `ln -s` 在備份目錄中排他建立同名連結，持鎖檢查 SHA-256，備份、準備暫存檔，再驗雜湊並替換，最後才釋鎖。落後者真實退出 15，bridge 重讀重算；各項拒絕碼、19 逾時與四輪上限保留。測試 adapter 原本會將被信號終止時的空 code 轉為 0，現只轉交數字退出碼，其他執行錯誤丟出；本次漏項有兩次成功替換的獨立證據。另以真實 rename 插在原讀取的 sha256sum 和 cat 之間，證實可取得舊雜湊配新內容（bridge 原有的完整比對會拒絕）。現只開啟設定檔一次，從同一份位元組同時產生內容及完整雜湊。兩種備份各自只計完整時間戳與數字 PID 格式的普通檔案，超過五份才清；回歸案例在 mv 時檢查鎖仍在，保留含換行的檔名、同前綴無關檔、目錄與符號連結。
+
+**2026-12-10 對照命令。**原 F7 在 PATH 只為舊取鎖命令加 `strace -e inject=mkdir:delay_enter=1s`、在真實 mv 前等待 0.5 秒，其他命令和退出碼原樣傳遞。相同排程原版 10/10 漏項，修正版 0/10 漏項。新增的 `node --test --test-name-pattern='prunes only|same full digest|rename after hashing' dist/test/remote-agy-trust.test.js` 五項，Linux 有可用 strace 時自動放大舊工具競態（兩項 F7 只有在「Linux＋strace＋uutils 的 mkdir」時才是舊版的回歸防護，在 macOS 與 GNU coreutils 上舊版也會通過；新版不再呼叫 `mkdir …/lock`，strace 注入對新版不起作用，所以 `ln` 的 symlink 系統呼叫沒有被放大競態過）；同一測試套用原版 5/5 失敗，修正版 5/5 通過。兩個 editor 均觀察到三個寫入退出碼（兩次 0、一次 15）且最終保留兩筆。ISSUE-143 F9 須有過期鎖和兩個回收者，仍是獨立限制。
+
+**2026-12-10 本機檢查。**codex-pod 的 `node --test dist/test/remote-agy-trust.test.js dist/test/remote-codex-trust.test.js` 對應測試在 dash 與以 bash 作 sh 的 Linux 環境各 30/30 通過（原 agy 16 項、新增 5 項、codex 9 項）。開發中第一次 build 因測試 adapter 的錯誤碼型別仍含字串而失敗；改為只接受數字後，`npm run typecheck` 與 `npm run lint` 通過。
+
+**task 中斷與人工收尾（2026-12-10）：**implement 在 codex-pod 完成上述修改與驗證後，該 codex 帳號用量耗盡，task 以等待逾時（60 分鐘）結束，成果留在 pod 的工作目錄。依使用者決定由人工取回（`git diff` 套用到本機卡片 worktree，4 個檔案、與 pod 上一致）並收尾。
+
+**本機 macOS 驗證（2026-12-10）：**`npm run typecheck`、`npm run lint`（316 個 TypeScript 檔）通過；`npm test` 2,684 項，2,683 通過、0 失敗、1 略過；ISSUE-172 相關 7 項通過。
+
+**agy-pod 驗證（2026-12-10 07:24–07:45 UTC，Herdr pane 內執行，標籤 `cri-containerd.apparmor.d`）：**環境為 dash、`mkdir`／`ln` 皆為 uutils coreutils 0.10.0、1 顆 CPU、沒有 strace（新 F7 不放大競態，以一般時序執行）。`npm ci --include=dev` 成功；完整 `npm test` 2,684 項全過、0 失敗，約 13.5 分鐘；原 F7（`^F7: concurrent writers`）單獨重複 200 次，200 通過、0 失敗。
+
+**PR #475 獨立 review（2026-12-10）：**task 內 review 因 implement 逾時沒有執行，`card review`／`card loop` 也因 task 紀錄沒有 writer 而拒絕；改由獨立的 Claude 子代理唯讀審查，判定 **pass**。macOS 實測：`ln -s` 在 `b/lock` 已存在（目錄、指向目錄的 symlink、懸空 symlink、一般檔）時都回 1、不會跟進；8 個行程同搶 200 輪每輪恰一個贏家；新舊版鎖混用仍互斥。對照建置：新版 remote-agy-trust 20/20 通過，舊版在備份清理、讀取快照與 stale symlink 鎖 4 項失敗。已知限制（讀碼確認，同 ISSUE-143 F9）：過期回收的 `find` → `readlink` → `rm -f` 不是原子操作；trap 的 `rm -f` 不確認鎖屬於自己，持鎖超過 1 分鐘被回收後可能刪到別人的鎖（與舊版 `rmdir` 相同）。
+
+**uutils `ln` 競態的證據（2026-12-10，codex-pod，uutils coreutils 0.10.0，ssh session、不需終止行程）：未能確認。**review 指出新版的 `ln -s` 系統呼叫沒有被放大競態過。pod 重建後沒有 strace（非 root 無法安裝），改以 8 個行程同搶同一名稱各 2,000 輪：`ln -s` 0 輪、`mkdir` 0 輪出現多個贏家。對照組 `mkdir` 也抓不到已知的 bug，表示自然時序的壓力測試碰不到這個窄窗口，**這個結果不能證明 uutils `ln` 沒有同類問題**。推論（讀碼，未實測）：`mkdir` 誤回 0 來自「目錄已存在視為成功」的處理；`ln -s` 沒有這種語意，uutils 遇到 EEXIST 會把錯誤往上傳。下一步：在有 strace 的 Linux 以 `inject=symlink,symlinkat:delay_enter=1s` 對 `ln` 做對照。
+
+**待驗收。**合併後觀察 Ubuntu 與 macOS 的 CI。這輪未部署、未重啟 bridge，Discord／Herdr／CLI 端到端及歷史 CI 的實際觸發條件仍未驗證。
 
 ## ISSUE-171：遠端 machine 不能擔任 implement／fixer（寫入角色）
 
@@ -2398,7 +2626,9 @@ r7-f2：Core terminal 不繼承 caller shell。現 run 的 env 前綴傳 HERDR_B
 
 ## ISSUE-147：task 內本機 agy Worker 沒有收到第一個 prompt，Herdr 回 ok 但 pane 是空的，task 一直等到逾時
 
-更新日期：2026-11-13。狀態：待調查（現象已觀察；根因未確認；2026-11-12 與 2026-11-13 三種重現嘗試共 28 次有效嘗試都沒有重現，見「重現嘗試」）。
+更新日期：2026-12-11。狀態：待調查（現象已觀察；根因未確認；2026-11-12 與 2026-11-13 三種重現嘗試共 28 次有效嘗試都沒有重現，見「重現嘗試」）。
+
+2026-12-11 的本機 agy Lead 也出現 prompt 未進輸入框的症狀，該次記錄顯示 prompt 在介面繪出前就已派送，見 [ISSUE-253](#issue-253agy-輸入框未繪出即收到第一個-prompt任務停在派送事件)。後續冷啟動實測沒有重現 `idle` 但介面尚未繪出的窗口。本案 Herdr 回 ok，且缺少足以比對的事故紀錄，兩案是否同根因仍是推測。
 
 **使用者可見症狀：**`REQ-20261111-remote-reviewer-live` 的 task 內 review（`team-review-card-file`，本機 agy Worker，pane `w6B:p4`）：07:03:37Z `role_assigned`、07:03:38.080Z `turn_dispatched`，bridge console 印出 `agent.prompt prompt+wait target=w6B:p4 chars=7266 ts=1794380618480`，**沒有任何錯誤**。之後 agy 的 pane 一直是剛啟動的歡迎畫面、輸入框是空的，Herdr 的 `agent explain` 說 `state: idle`，沒有 `hook Stop`；task 的最後一個事件就是那次 `turn_dispatched`，到 07:14:48Z 仍沒有變化（約 11 分鐘）。bridge 會等到單一回合上限（30 分鐘）才會判逾時。
 

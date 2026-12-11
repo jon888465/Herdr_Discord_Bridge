@@ -1,3 +1,4 @@
+import { agyReady } from "./helpers/agy-screen.js";
 import test from "node:test";
 import { formalWriterRecord } from "./card-author-fixtures.js";
 import { ok, deepEqual as eq, equal, throws, rejects, match } from "node:assert/strict";
@@ -126,18 +127,21 @@ function harness(o: { origin?: string; head?: string; throwOn?: string; listing?
     return { code: 0, stdout: j.includes("rev-parse") ? (o.head ?? HEAD) : "" };
   };
   const listing = [...(o.listing ?? [[agent()]])];
+  let lastStatus: string | undefined;
   const port: AgentStartPort = {
     request: async (method, params) => {
       log.push(method);
       for (const [k, v] of Object.entries(params ?? {})) if (k.endsWith("_id")) match(String(v), /^pod:/);
       if (method === "pane.layout") return { layout: { panes: [{ pane_id: "pod:w3:p1", rect: { width: 200, height: 40 } }] } };
       if (method === "pane.split") return { pane: { pane_id: "pod:w3:p2", workspace_id: "pod:w3", terminal_id: "pod:t" } };
+      if (method === "agent.read" && lastStatus !== "blocked") return { read: { text: agyReady } };
       return method === "pane.get" ? { pane: { terminal_id: "pod:t" } } : { read: { text: "Do you trust this folder?" } };
     },
     listAgentsWithWorkspaceNames: async () => {
       log.push("fresh");
       const next = listing.length > 1 ? listing.shift()! : listing[0]!;
       if (next instanceof Error) throw next;
+      lastStatus = next[0]?.agent_status;
       return next;
     },
   };

@@ -16,7 +16,7 @@ import {
   type CodingVersion,
 } from "./coding-version.js";
 import type { CodingTaskState } from "./coding-workflow.js";
-import { redactSecrets } from "./redact.js";
+import { screenSensitive } from "./redact-secrets.js";
 
 export interface CommitTaskView {
   taskId: string;
@@ -78,7 +78,7 @@ function realpath(value: string): string {
 
 function commitMessage(card: Card, task: CommitTaskView, fingerprint: string) {
   const title = card.title.replace(/\s+/g, " ").trim();
-  if (redactSecrets(title) !== title)
+  if (screenSensitive(title, "card-commit", "rejected"))
     throw new Error(
       "卡片標題疑似含機敏資料，不會放進 commit 訊息；請先修改卡片標題",
     );

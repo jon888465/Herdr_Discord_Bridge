@@ -159,6 +159,8 @@ import { existsSync, realpathSync, statSync } from "node:fs";
 import { mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { splitFinalMarkdown } from "./final-format.js";
+import { handoffTaskEvidence } from "./handoff-evidence.js";
+import { redactStreamPreview, registerExactSecret } from "./redact-secrets.js";
 import {
   extractAttachMarkers,
   extractDirectMarkers,
@@ -274,8 +276,16 @@ export async function run(): Promise<void> {
   return runWithCleanupOnFailure(runBridge, () => stopMachineControlOnFailure?.());
 }
 
+/** 把 bridge 設定中的祕密值註冊為精確值遮蔽（machine-control token 在產生時另外註冊）。 */
+export function registerBridgeSecrets(config: {
+  discord: { botToken: string };
+}): void {
+  registerExactSecret("discord-bot-token", config.discord.botToken);
+}
+
 async function runBridge(): Promise<void> {
   const config = loadConfig();
+  registerBridgeSecrets(config);
   const runtimeKind = resolveRuntimeKind({ env: process.env, config });
   if (runtimeKind === "core") {
     assertCoreConfig(config);
@@ -535,30 +545,9 @@ async function startBridge(
     config.allowedWorkspaceIds,
     config.approvalTimeoutMs,
     (agent) =>
-      JSON.stringify(
-        tasks.store
-          .list(agent.workspace_id)
-          .filter(
-            (t) =>
-              t.lead.terminal_id === agent.terminal_id ||
-              t.assignments.some(
-                (a) => a.agent?.terminal_id === agent.terminal_id,
-              ),
-          )
-          .slice(-3)
-          .map((t) => ({
-            taskId: t.taskId,
-            state: t.state,
-            prompt: t.originalPrompt,
-            assignments: t.assignments.map((a) => ({
-              id: a.plan.id,
-              state: a.state,
-              report: a.report,
-              blocker: a.blocker,
-            })),
-            synthesis: t.synthesis,
-            recovery: t.recovery,
-          })),
+      handoffTaskEvidence(
+        tasks.store.list(agent.workspace_id),
+        agent.terminal_id,
       ),
   );
   await handoffs.reconcile();
@@ -4902,7 +4891,7 @@ export async function streamAgent(
         : settled
           ? "collecting final response"
           : current.agent_status;
-    const card = `${agentHeaderFor(current)}\n${statusEmoji(current.agent_status)} **${status}** · 已耗時 ${formatElapsed(Date.now() - started)}\n${codeBlock(rollingPreview(transcript?.turn.preview || lastOutput) || "Waiting for CLI output…")}`;
+    const card = `${agentHeaderFor(current)}\n${statusEmoji(current.agent_status)} **${status}** · 已耗時 ${formatElapsed(Date.now() - started)}\n${codeBlock(rollingPreview(redactStreamPreview(transcript?.turn.preview || lastOutput)) || "Waiting for CLI output…")}`;
     if (card !== lastCard && Date.now() - lastEdit >= PROGRESS_UPDATE_MS) {
       const delivered = await edit(card);
       if (delivered) lastCard = card;

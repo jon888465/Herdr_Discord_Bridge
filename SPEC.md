@@ -204,6 +204,8 @@ mapping 過期時，一律 fail closed。
 
 共用 `waitUntilReady` 用於 autopick 來源 Lead、worktree Lead、fresh role／單一 coding profile Worker；persistent profile pool 亦接入此等待。`card review` 的 reviewer 與 `card fix` 的 fixer 也用它，且只在等待就緒這一步把 `done` 當 `idle`（ISSUE-173，2026-11-19，已修正、待驗收；codex 的 hook 只回報 session，狀態由畫面推斷，剛啟動可能顯示 done）。只有預期 CLI 已被辨識且 idle／done（呼叫端明確選用 doneAsReady）才就緒；pane／terminal／workspace／CLI 被替換即失敗。就緒不保證 Herdr 已登記 active named agent，首次 prompt 的有界 agent_not_ready 重試仍見 ISSUE-137。
 
+agy 啟動就緒（ISSUE-253）：共用 `waitUntilReady` 在狀態及身分符合後，用 `agent.read` 讀取 `visible` 畫面。兩條純 `─` 橫線之間須有一行以 `> ` 開頭的輸入列，第二條橫線下一行須有 `? for shortcuts`。輸入列的占位文字及首次使用提示不影響判斷。讀取失敗、沒有文字或尚未看到輸入框時，在既有就緒期限內繼續輪詢，逾時沿用既有就緒失敗訊息。卡片 worktree Lead 若在啟動時已回報 idle／done，仍須完成同一項畫面確認。Claude、Codex 與 pi 的就緒條件及輪詢時鐘維持原樣。只有 agy 的就緒輪詢可使用注入時鐘，更新提示確認仍沿用原有時鐘。
+
 卡片指派（有 cardId）的 Lead 在送第一個提示前若狀態是 `working`，先每 500 ms 重讀、最多等 15 秒讓它穩定（跳過更新選單後 codex 會短暫 working）；逾時仍 working 才以 busy 拒絕，一般 `team ask` 不受影響（ISSUE-185，2026-11-23，已修正、待驗收）。**等穩定之後的那一份記錄，才是交給引擎與回傳給呼叫端的記錄**（ISSUE-206，2026-11-24，已修正、待驗收）：`TeamTaskEngine` 用傳進去的 Lead 記錄檢查狀態（不是 `idle`／`done` 就丟 `Agent is <狀態>`），若傳的是最初讀到、仍是 `working` 的記錄，即使 Lead 已經穩定也會被拒絕、任務沒有啟動。
 
 卡片 worktree 的 Lead 在 `agent.start` 回傳時只要不是 `idle`／`done`（含 `working`、`blocked`、啟動初期的 `unknown`）就先等就緒再判斷，不直接判未就緒（ISSUE-183，2026-11-20，已修正、待驗收）。
@@ -331,6 +333,8 @@ Bridge pane 的 stdin 會使用同一個 command handler；啟動後可在 `brid
 `HerdrClient` 每次送 `agent.prompt`（`promptAgent`、`promptAgentAndWait`、`sendAgent` 的 agent.send 失效 fallback）會在 console 印一行 `agent.prompt <kind> target=<pane> chars=<字數> ts=<毫秒>`，不含 prompt 內容，供對照 Herdr 日誌的請求 id（ISSUE-137）。
 
 Team 首次 prompt（ISSUE-137，2026-11-09）：僅 `HerdrError.code === agent_not_ready` 每約 500 ms 重試，預設上限 15 秒且受 turn 剩餘 timeoutMs 與 abort signal 限制。回合開始時計算一次固定 deadline；初始化、重試等待、atomic prompt 耗時與後續 marker 觀察共用此期限，stalled 後不重新起算等待時間。ok（含 undefined）停止重送，stalled 沿用 marker 接收，其他錯誤原樣丟出；超限含等待秒數、第一個 prompt 未送達與最後原始訊息。假設 agent_not_ready 表示 Herdr 未接受 prompt，此為推論，Herdr 契約未讀。HerdrClient 與其他 prompt 呼叫端不變。
+
+Team 首次派送的 stalled 觀察（ISSUE-253）：收到 `agent_prompt_stalled` 後不重送。自錯誤回傳起觀察 60 秒，若狀態始終只觀察到 `idle`／`done`，沒有本回合的 hook、transcript 或報告起訖標記，而且可讀取的 `visible` 畫面符合以下條件，就明確回報 prompt 沒有進入輸入框。這個早期判斷與額外的 `working` 喚醒只對 agy 生效；claude、codex、pi 在 stalled 後維持原行為（不提早失敗、喚醒條件不變）。條件為畫面沒有本次 nonce，或 agy 輸入框為空白／回到派送前的占位內容。失敗訊息的秒數取自實際觀察時間（預設 60 秒）。原始終端中 prompt 自帶的標記說明是回顯，不能當作報告標記。觀察到 `working`、`blocked`、hook、transcript 或任一起訖標記，即取消早期判斷並沿用既有回合流程。畫面讀取失敗時繼續觀察，原回合截止時間不變。
 
 `assign` 將目前 thread 或 user 綁定至選定的 workspace/agent，並使用
 `agent.prompt`；正在工作的 Agent 或重複的 active stream 會被視為 busy 而拒絕。
@@ -741,6 +745,7 @@ Discord 傳入的附件目錄 `<cwd>/.herdr-discord-bridge/attachments/message-*
   - 每回合最多重送一次；重送用新的 nonce、畫面 baseline、transcript／rollout 查找與 hook 起點，`observeSession` 也用新的 nonce。提示照原格式先寫結尾標記再寫開頭標記。
   - 只接受新標記之間的內容：舊框、舊 hook 訊息、提示回顯、標記外的 `codingResult` JSON 都不採用；重送回合不套用 ISSUE-186 的缺開頭標記放寬，rollout 也不退回沒有框的全文。
   - 沿用原回合的截止時間，不延長；abort、pane／terminal／workspace／Agent／session 核對、blocked／unknown 規則不變。送出前同樣執行 `beforePromptAttempt`，`agent_not_ready` 與 `agent_prompt_stalled` 的處理與首次派送相同；不再呼叫 `beforeDispatch`（`turn_dispatched` 不重複）。重送只用「送出」RPC（`promptAgent`），不用 atomic 送出＋等待：送達（或 `agent_prompt_stalled`）後立刻記錄重送，之後等待回覆走可中斷的觀察迴圈。Herdr 沒有回報 session 時，記下空框那一回合 Stop hook 的 session；重送回合要看到同一個 session、且在空框之後的另一個 Stop 事件才採用報告，不同就是身分改變，沒看到就繼續等到截止。報告在期限內讀到後，hook 寬限期、`beforeComplete` 與 session 查詢等收尾不再以期限推翻它（寬限上限仍是截止時間）。
+  - ISSUE-253 的 stalled 早期失敗只適用首次派送，空框後的報告重送仍依原回合截止時間觀察。
   - 重送後仍是空框回 `Agent … completed without a report (report resend was already requested)`；等不到回覆時仍是原本的逾時錯誤（`isTurnDeadlineError` 照常辨識），訊息尾端加上同一句註記。送不出去回 `completed without a report; report resend prompt was not delivered …`；沒有剩餘時間則不送。
   - 紀錄：Team 任務寫 `report_resend_requested` 事件，task 的 `reportResends` 記時間、phase 與 assignment id（Lead 回合沒有 assignment id）；`card review`／`card fix` 在卡片流程紀錄寫 `report_resend_requested`（phase 與輪次）；handoff journal 寫同名事件。`team discuss` 與 console 直接提問會重送，但沒有持久紀錄。
   - 非空的框、缺開頭標記（ISSUE-186／188）、完全沒有框的行為不變。
@@ -807,7 +812,27 @@ Card 看板的 `project`（ISSUE-161，已實作，2026-11-16 實機驗收）：
 
 ## 機敏內容遮蔽（2026-11-02，ISSUE-056）
 
-`src/redact.ts` 的 `redactSecrets` 是 handoff 公開文字（`publicText`）與 handoff 摘要（`src/handoff-summary.ts` 的 `boundedHandoffSummary`）共用的遮蔽邏輯。涵蓋：私鑰區塊（含被截斷的）、`sk-`／`gh*_`／`github_pat_`／Slack／AWS access key、JWT、`Bearer`、名稱含 token／password／secret／api_key 等的 `name=value`，以及網址中的 `user:pass@` 與名稱像憑證的查詢參數。標記為 `[redacted private key]`、`[redacted token]`、`[redacted]`。順序是**先遮蔽再截斷**。這是黑名單式規則，**不保證完整**；它只用在 handoff 文字與摘要，一般回覆轉送到 Discord 的路徑沒有套用。待實際 handoff 驗收。
+`src/redact.ts` 的 `redactSecrets` 是 handoff 公開文字（`publicText`）與 handoff 摘要（`src/handoff-summary.ts` 的 `boundedHandoffSummary`）共用的遮蔽邏輯。涵蓋：私鑰區塊（含被截斷的）、`sk-`／`gh*_`／`github_pat_`／Slack／AWS access key、JWT、`Bearer`、名稱含 token／password／secret／api_key 等的 `name=value`，以及網址中的 `user:pass@` 與名稱像憑證的查詢參數。標記為 `[redacted private key]`、`[redacted token]`、`[redacted]`。順序是**先遮蔽再截斷**。這是黑名單式規則，**不保證完整**；此規則本身仍只用在 handoff 與卡片事件的偵測；一般輸出出口另由下節的 `redact-secrets.ts` 處理。待實際 handoff 驗收。
+
+## 對外輸出憑證遮蔽（2026-12-10，ISSUE-251，重新開啟後已修正八項 review finding；待部署與實機驗收）
+
+**分兩個 PR 合併（2026-12-10，PR 預檢上限 20 個檔案）：**PR A 含 `src/redact-secrets.ts`、Discord 出口（`format.ts`、`final-format.ts`、`discord.ts`、`main.ts` 串流預覽與精確值註冊、`machine-control-channel.ts`）、通知（`card-notify.ts`）、`card show`（`card-command.ts`）、PR／commit 送出前拒絕（`github.ts`、`card-pr-flow.ts`、`card-commit.ts`）。PR B 含卡片帳本與事件（`card-store.ts`、`card-events.ts`）、review 發現（`card-findings.ts`、`card-review.ts`）、handoff（`handoff-summary.ts`、`handoff-evidence.ts`、`main.ts` 的舊 journal 轉交）、`team-orchestration.ts`（`bounded`、Lead `instruction`）、`coding-workflow.ts`。PR A（#469）與 PR B 都合併後，上述出口全部生效。
+
+`src/redact-secrets.ts`：`redactOutbound(text, exit)` 把已知格式換成 `[REDACTED:<類型>]`，其餘文字逐字不變，只影響輸出副本；`redactStreamPreview` 另把串流結尾未完成的 token（已知前綴、註冊精確值的前綴 ≥4 字、Discord token 前段）換成 `[REDACTED:partial-token]`；路徑或副檔名裡的 `rt.`（如 `src/rt.ts`）不當前綴；`screenSensitive(text, exit, action)` 供「偵測後省略或拒絕」的出口（新規則加 `redact.ts` 舊規則任一命中即算敏感，並記實際類型）；`redactDeep` 先逐欄位遮蔽再序列化 JSON；`registerExactSecret(name, value)` 註冊精確值（≥16 字，空值或過短不註冊，長的先換）。`redact.ts` 與其政策不變。
+
+**規則（皆有長度下限與邊界）：**Google `ya29.`＋≥20、`1//`＋≥30（前一字元不得是字母數字或 `:/._-`，避免誤遮 URL）；OpenAI `rt.`＋≥40、`sk-`／`sk-proj-`＋≥20；Anthropic `sk-ant-`＋≥20（含 api03／oat01／ort01）；JWT（`eyJ` 開頭三段各 ≥10）；GitHub `ghp_ gho_ ghu_ ghs_ ghr_`＋≥20、`github_pat_`＋≥20；Discord bot token 三段，第一段須 base64 解出 17–20 位數字 id；邊界：token 前面可以貼著 Markdown 底線（`_…_`、`__…__`），前後底線留在標記外面，Markdown 結構不變；精確值：bridge 的 bot token（`runBridge` 於 `loadConfig` 後註冊）與 machine-control token（產生時註冊）。
+
+**出口（檔案：函式）：**`format.ts:splitDiscordText`（Discord 的 reply／editProgress／postOutput／postDirect／postToChannel／postToOrigin／postApprovalFollowup／postAgentTransition 都經過）；`final-format.ts:splitFinalMarkdown`（postRecoveredOutput、最終回覆）；`main.ts` 串流預覽（`redactStreamPreview` 先於 `rollingPreview`）；`discord.ts` thread 名稱；`handoff-summary.ts:boundedHandoffSummary`；`team-orchestration.ts:bounded`；`coding-workflow.ts:parseCodingResult` findings 摘要；`card-review.ts`；`card-events.ts` 的 reason／內文偵測（命中即省略）；`card-store.ts:appendLog`（含 token 即拒絕）；`github.ts:createPullRequest`（標題或內文含 token 即拒絕，不呼叫 `gh`；既有檢查不變）。順序一律「先遮蔽再切分／截斷」。bridge 沒有 `gh` 留言或 review 呼叫。
+
+**八項 review 修正的出口（2026-12-10）：**`card-commit.ts` 與 `card-pr-flow.ts` 的標題檢查改用 `screenSensitive`，命中即在 `git add`／`git commit`、`git push`（新舊 PR 分支）與 `gh` 之前拒絕，錯誤不含原值；`card-findings.ts` 的 summary 命中即整段省略、path 命中即拒絕整批（`CardStore.recordFindings` 內文因此不含 token）；`team-orchestration.ts:parseAssignmentPlan` 遮蔽 Lead 的 `instruction`（落 journal 與轉給 Worker 前；`id`／`workerPaneId` 等路由值不動，`questions[].snapshot` 與指紋、immutable 紀錄不動）；舊 journal 轉交由 `handoff-evidence.ts:handoffTaskEvidence`（逐欄位遮蔽再序列化）與 `publicText`（先遮蔽再截斷）處理；`format.ts:agentHeader` 在截短每個欄位前先遮蔽（Discord 標頭、model picker、recovery 訊息都用它），model picker 選項與 `discord.ts` 附件**顯示檔名**也先遮蔽（來源檔案路徑與附件內容不改）；`card-command.ts` 的 `card show` 在 1200／1000 字截斷前先遮蔽內文與決議；`card-notify.ts` 對 Discord 與 Agent pane 兩個目的地共用同一份已遮蔽文字（帳本歷史不改寫）。
+
+**稽核：**遮蔽時 `console.warn("[redact] exit=<出口> types=<類型,…>")`；省略或拒絕時 `exit=<出口> action=omitted|rejected types=<實際類型,…>`（舊規則命中記 `legacy-pattern`），不含原值，錯誤訊息也不回顯原值。
+
+**PR 各路徑的預期行為：**bridge 建立的 PR 標題與內文**不會把含 token 的內容送出**——不是「PR 看到遮蔽標記」，而是「送出前拒絕」：`card commit`（commit 訊息）、`card pr` 新 PR 與既有 PR 分支 push（卡片標題）、`createPullRequest`（標題、內文）都在副作用前拒絕；PR 內文是固定模板。agent 自己下的 `gh`／`git` 不在 bridge 控制內。沙盒驗收應確認含假 token 的標題被拒且沒有公開。其他出口（Discord、卡片 review 發現／事件、通知、handoff、journal）是遮蔽後送出或省略。
+
+**測試：**`test/redact-secrets.test.ts`（每格式正反例、混合、程式碼區塊／Markdown、精確值、冪等、log）；`test/redact-exits.test.ts`（切分邊界、adapter payload、串流預覽、handoff／bounded／coding、PR 拒絕、卡片檔案內容）；`test/redact-repair.test.ts`（八項 finding：假 executor 驗證無副作用、finding 落盤、新舊 journal、標頭／picker／附件名／card show、通知雙目的地、逐次串流更新與底線 Markdown、稽核 log、正式精確值註冊與真正的 `streamAgent` 進度編輯）。已逐一暫時移除生產接線確認對應測試失敗並精確還原（見 ISSUE-251）。
+
+**缺口（不宣稱涵蓋）：**只防意外輸出，擋不住 agent 主動讀取憑證後經其他管道（自己的 `gh`／`git`、網路）外送；附件檔案內容、`questions[].snapshot`、`stream-resume.json`、agent 自己的紀錄檔不遮蔽；`visible` 畫面軟換行可能切開長 token（未實測）；一般 `sk-` 可能誤遮長連字詞。未部署、未實機驗收。
 
 ### 營運卡片指令（階段 2a，已驗收 2026-11-02）
 
@@ -968,9 +993,11 @@ Autopick 建立 Lead workspace 後、啟動 Agent 前，把 id 與實際 label �
 PR #189（`88e1ce6`）已於 2026-11-09 merge，並重啟 bridge 載入（`card policy` 顯示政策載入正常）；Discord／Herdr／CLI 實機驗收仍待辦，尤其 agy／pi 的 coding 證據要求不變。
 
 
-**遠端 reviewer 的 agy 預先信任（REQ-20261111-agent-first-run-prompts，2026-11-11，主要成功路徑已實機驗過一次（寫入、reviewer 不停在提示、review 後移除；見 ISSUE-143），失敗路徑只有單元測試）：**預設 bridge 仍不替人回答信任提示；**唯一例外**是卡片的 remote reviewer 且 reviewer 是 agy 時，bridge 只把「bridge 管理、marker 相符的那一個 checkout 目錄」（`<root>/<owner>__<repo>__<hash>`）加進 pod 的 `$HOME/.gemini/antigravity-cli/settings.json` `trustedWorkspaces`，不信任 root、上層或其他路徑。時機：reviewer 啟動前寫入（固定腳本、`mkdir` 鎖、備份後 `mv`）；刪目錄前清理，只移除本次新增的項目（原本就在的不碰）。成功、失敗、例外、逾時都清理；寫入確定失敗不中止 review；**寫入狀態不明（斷線、遠端 timeout 124／137、取消）不啟動 reviewer**，清理仍嘗試移除並一律記 `cleanup_pending：trust` 且保留目錄；reviewer 卡在啟動提示而保留 pane 時**信任與目錄都保留**並記 `cleanup_pending：trust`。`cleanup_pending：trust` 不自動重試，需人工撤銷。限制與已知取捨見 ISSUE-143（F9、F10）。
+**遠端 reviewer 的 agy 預先信任（REQ-20261111-agent-first-run-prompts，2026-11-11，主要成功路徑已實機驗過一次（寫入、reviewer 不停在提示、review 後移除；見 ISSUE-143），失敗路徑只有單元測試）：**預設 bridge 仍不替人回答信任提示；**唯一例外**是卡片的 remote reviewer 且 reviewer 是 agy 時，bridge 只把「bridge 管理、marker 相符的那一個 checkout 目錄」（`<root>/<owner>__<repo>__<hash>`）加進 pod 的 `$HOME/.gemini/antigravity-cli/settings.json` `trustedWorkspaces`，不信任 root、上層或其他路徑。時機：reviewer 啟動前寫入（固定腳本、取得設定檔鎖、備份後 `mv`）；刪目錄前清理，只移除本次新增的項目（原本就在的不碰）。成功、失敗、例外、逾時都清理；寫入確定失敗不中止 review；**寫入狀態不明（斷線、遠端 timeout 124／137、取消）不啟動 reviewer**，清理仍嘗試移除並一律記 `cleanup_pending：trust` 且保留目錄；reviewer 卡在啟動提示而保留 pane 時**信任與目錄都保留**並記 `cleanup_pending：trust`。`cleanup_pending：trust` 不自動重試，需人工撤銷。限制與已知取捨見 ISSUE-143（F9、F10）。
 
 **遠端 codex 的預先信任（ISSUE-174，2026-11-19，已實作並部署；devbox 的 codex 的 implement 與 fixer 成功路徑 2026-11-19 實機驗收各一次，reviewer 呼叫點、其他失敗路徑未驗；pi 的 implement 與 fixer 成功路徑 2026-11-19 也各驗一次（pi 當 fixer 偶發提示沒送出，ISSUE-176）；使用者 2026-11-19 決定 codex 比照 agy）：**codex 對每個新資料夾都會停在信任提示，bridge 啟動遠端 codex（task 內角色、PR 階段 fixer 與 remote reviewer）前，只把「bridge 管理、marker 相符的那一個 checkout 目錄」寫成遠端 `$HOME/.codex/config.toml` 的 `[projects."<dir>"]`（`trust_level = "trusted"`），不信任 root、上層或其他路徑；寫入走與 agy 相同的固定腳本（持鎖、雜湊驗證、備份留 5 份、符號連結與 marker 檢查），結束時只移除本次新增的那一個區塊。`config.toml` 不存在、是符號連結、`[projects]` 或 `projects = {…}` 形式、路徑含引號／反斜線／控制字元一律拒絕。其他種類（claude、pi）不寫任何信任。清理與 `cleanup_pending：trust` 的規則與 agy 相同。
+
+**遠端 agy／codex 並行信任寫入（ISSUE-172）：**讀取回覆的完整 SHA-256 和設定內容須來自同一次讀取，bridge 重算不符即拒絕。兩個 writer 同時從同一版本新增不同項目，完成後須保留兩筆。每種設定以其備份目錄中的 `lock` 連結作為鎖，建立成功才進入；持鎖驗完整雜湊、備份、準備暫存檔，再驗雜湊、`mv` 替換，離開時釋鎖。版本改變回 15、重讀重算（合計最多四輪），取鎖逾時回 19。超過一分鐘的本格式鎖或舊版空目錄鎖沿用回收機制；兩個等待者同時回收過期鎖仍有 ISSUE-143 F9 限制。清理只計本設定的普通備份檔（`settings-<14 位時間>-<數字 PID>.json` 或 `config-<14 位時間>-<數字 PID>.toml`），依檔名倒序留五份，略過鎖、目錄、符號連結與其他檔案。
 
 **遠端 codex 的 session 身分（ISSUE-175，2026-11-19，已實作並部署；devbox 的 codex 當 implement 作者、本機 codex 當獨立 reviewer 的完整 `--coding` task 已實機驗收一次；遠端 codex 當 PR 階段 reviewer 已於 2026-12-09 修正原始碼、本機測試通過，尚未部署與實機驗收）：**codex 的 `agent_session` 不可信（ISSUE-088），bridge 只認「本回合 prompt 的 nonce 出現在哪個 rollout 檔」。遠端 codex 的 rollout 在遠端機器上，所以 `--coding` task 的作者或 reviewer、卡片 PR 階段的 reviewer 與 fixer 是遠端 codex 時，依「實際執行該 agent 的 machine」改由固定的遠端腳本在該機器的 `$CODEX_HOME`（預設 `~/.codex`）`/sessions` 找（只看最近寫入、小於 64 MiB 的 rollout，排除子 agent，恰好一個 session 才採用）；找不到、不唯一、遠端失敗或 nonce 格式不合一律是「不明」，獨立審查閘門照樣 fail closed，不降低標準。遠端掃描被截斷（候選 rollout 超過 200 個，或輸出超過 20 行）一律是「不明」，不採用所見的唯一結果。**PR 階段 reviewer** 的探測回合與正式回合各用當回合 nonce 獨立查證，任一回合查無唯一 session、查詢失敗或等於作者都拒絕；**遠端 fixer** 只用探測回合的 session 通過獨立性檢查（`independentFixerSession`），正式回合的 session 不另外核對。兩者都不回退本機、前回合 session 或 Herdr `agent_session`；遠端查詢只需 machine 設定與唯讀 SSH（`src/card-flow-turn.ts`），不要求 `write: true`。本機 codex 與非 codex 的 agent 行為不變。
 
