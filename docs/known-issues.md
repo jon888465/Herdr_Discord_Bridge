@@ -68,7 +68,7 @@ PR B 單獨驗證（2026-12-10，本機 macOS，以 `5891983` 為基礎）：`sr
 
 ## ISSUE-250：從容器外進入 codex-pod 的 session（ssh／exec）無法對任何行程送信號，連自己的子行程也殺不掉
 
-2026-12-10。狀態：**待調查**（現象已實測確認；疊加標籤的成因未確認。agy-pod 的 pane 也受影響的部分已於 2026-12-10 以 pod 設定修正並實機驗收，見下方「agy-pod」）。
+2026-12-11 更新。狀態：**待調查**（現象已實測確認；信號被拒的機制已實測確認，疊加標籤本身的成因未確認。agy-pod 已於 2026-12-11 改用自訂 AppArmor profile，ssh session 內的 kill 恢復正常並已實機驗收，見下方「agy-pod 自訂 profile」；codex-pod 仍受影響）。
 
 **使用者可見症狀：**2026-12-09 在 codex-pod 用 ssh 執行完整 `npm test`（驗收 ISSUE-247）時，整套測試兩次卡死：`herdr-pty.test.js` 與 `instance-lock.test.js` 的逾時或「殺掉 owner 行程」案例失敗後，被測的子行程沒有結束，`node --test` 一直等待。`ISSUE-240` 的兩個「真實 `git fetch` 行程在預算內被終止」案例也失敗。從新的 ssh session、或從 NAS 以 `kubectl exec` 都無法結束那些行程（`kill` 回 Permission denied），最後靠重建 pod 才清掉。
 
@@ -86,14 +86,16 @@ PR B 單獨驗證（2026-12-10，本機 macOS，以 `5891983` 為基礎）：`sr
 
 所以降權成非 root（2026-12-02 的 `setpriv`／agent 帳號）本身沒有造成疊加；疊加只出現在從容器外進入的 session。
 
-**推論（未確認）：**containerd 預設的 AppArmor profile 只允許與同標籤的 peer 互送信號；疊加成 `//&unconfined` 後標籤不再相符，信號全被拒絕。核心 log（`dmesg`）在容器內不可讀，沒有直接看到 AppArmor 的拒絕紀錄。疊加的成因（runc／containerd 版本、節點的 AppArmor 4 設定或 exec 路徑）未查；pod 改非 root 之前是否已有同樣現象也未確認。
+**信號被拒的機制（2026-12-11 實測確認）：**同一個臨時 pod、同樣疊加成 `//&unconfined` 的 exec session，自訂 profile 若只放行特定 peer 的信號（`signal (send,receive) peer=<profile 名稱>`），CLI 對子行程的 `kill` 失敗；改成全部放行（`signal,`，含 peer=unconfined）後，exec session 殺自己的子行程與殺其他 profile 的行程都成功。containerd 預設 profile 沒有對 `unconfined` 送信號的規則，疊加後信號就被拒。疊加本身的成因仍未查。
+
+**原推論（2026-12-09，已由上方實測確認）：**containerd 預設的 AppArmor profile 只允許與同標籤的 peer 互送信號；疊加成 `//&unconfined` 後標籤不再相符，信號全被拒絕。核心 log（`dmesg`）在容器內不可讀，沒有直接看到 AppArmor 的拒絕紀錄。疊加的成因（runc／containerd 版本、節點的 AppArmor 4 設定或 exec 路徑）未查；pod 改非 root 之前是否已有同樣現象也未確認。
 
 **影響範圍：**
 - 受影響：從容器外進入的 session，包括 bridge 用 ssh 對遠端 machine 執行的一次性指令、人工 ssh 進 pod 跑的測試。
 - 不受影響的條件：Herdr pane 只有在 `herdr server` 由容器啟動腳本帶起時才是正常標籤（codex-pod 2026-12-09 實測）；若 `herdr server` 是由 ssh session 帶起，它開出的所有 pane 也會繼承疊加標籤（agy-pod 2026-12-10 實測，見下方）。旁證：2026-12-08 卡片 verify 在 Herdr pane 內跑完整 `npm test` 時，`ISSUE-240` 與 `instance-lock` 這兩項不在 38 項失敗內（見 ISSUE-247）。未另外在 pane 內實測 kill。
 - ISSUE-247 驗收時在 ssh session 內看到的 3 項失敗與兩次卡死屬於本 issue，不是測試本身的問題。
 
-**修正範圍：**無（尚未處理）。可能方向（都涉及節點或部署設定，由使用者決定）：
+**修正範圍：**agy-pod 已改用自訂 Localhost profile `hdb-agy`（2026-12-11，pod 設定，不在 repo；目的是憑證隔離，信號放行是一併處理，見 `docs/pod-isolation-plan.md`「agy-pod 已套用」）。codex-pod 尚未處理。原列的方向：可能方向（都涉及節點或部署設定，由使用者決定）：
 - 查明疊加成因後對症修正（需要 NAS 節點的 root）。
 - Pod 改用 `appArmorProfile: Unconfined`（最快，但拿掉一層加固）。
 - 自訂 Localhost AppArmor profile，額外允許同容器內互送信號（需要在節點載入 profile）。
@@ -111,9 +113,13 @@ PR B 單獨驗證（2026-12-10，本機 macOS，以 `5891983` 為基礎）：`sr
 - 同時驗證：agy-pod 擔任遠端 Lead 兩次都正常（各約 2 分鐘，沒有卡在信任提示）。bridge config 在 agy-pod 的 `cardReview` 加上 `lead: true`（2026-12-10 03:32 UTC 重啟生效）。
 - Lead 報告另記：agy 自己的沙盒模式在 pod 上無法執行（`fork/exec … operation not permitted`），改以非沙盒模式執行；見 `docs/pod-isolation-plan.md`「agent 登入憑證／安全評估」。
 
+**agy-pod 自訂 profile（2026-12-11，00:40–00:58 UTC，NAS 上以 `apparmor_parser` 載入，Deployment 改用 `appArmorProfile: Localhost`）：**
+- 新 pod 的 ssh session 標籤為 `hdb-agy//&unconfined`（仍疊加），但 bash `kill -TERM` 退出碼 0、`wait` 143；node `child.kill("SIGKILL")` 回傳 true、子行程以 SIGKILL 結束。**通過。**
+- Herdr pane 的 shell 標籤為 `hdb-agy`（不疊加）；在 pane 內以 Ctrl-C 結束互動中的 agy 正常。
+
 **未驗證／下一步：**
 1. agy-pod：已完成（見上方）。
-2. 查疊加標籤的成因。
+2. 查疊加標籤的成因。另外：codex-pod 若也改用自訂 profile（放行 `signal,`），ssh session 內的 kill 應可一併修好（agy-pod 已實測），需要使用者決定。
 3. 2026-12-09 卡在 `instance-lock.test.js` 的那次 ssh 測試執行：已清除。2026-12-10 05:13 UTC 以 `rollout restart` 重建 codex-pod（設定未改），之後 pod 內沒有任何 `node --test` 行程；新 pod 的 `herdr server` 由啟動腳本帶起、標籤正常，`/tmp` 下測試套件遺留的暫存目錄也一併清空。第一次 apt 失敗一次後在容器內重試成功，restarts 0。
 
 ## ISSUE-249：restart 測試的 create-local 案例會執行真的 hook 安裝程式

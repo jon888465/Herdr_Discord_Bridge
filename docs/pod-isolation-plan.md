@@ -149,6 +149,35 @@ agent 自己的登入憑證（例如 agy 的 OAuth 憑證）存放在 pod 的持
 
 **評估：**能明顯縮小「被誘導的 shell 指令偷 token」這條路，對 codex 最有效，但無法完全隔離憑證；投入不小（wrapper、共用卷、兩套 pod 設定）。建議先做成本最低的緩解（pod 的 agent 改用專用帳號、bridge 輸出遮蔽，見上節），之後若要再收緊，先針對 codex-pod 做「shell 轉送到執行 pod」的原型，並查證 agy、claude 的內建檔案工具能否限制範圍。
 
+### agy-pod 已套用 AppArmor 憑證隔離（2026-12-11）
+
+依上節結論，agy-pod 改用自訂 Localhost profile。profile 與 Deployment 都是 pod 設定，不在 repo。
+
+**設計：**
+- `hdb-agy`（主容器）：以 containerd 預設 profile 為底；拒讀寫 `~/.gemini/antigravity-cli/antigravity-oauth-token*` 與 `~/.config/antigravity/credential-user-scope*`；`~/.gemini/`、`~/.gemini/antigravity-cli/`、`~/.config/`、`~/.config/antigravity/` 這幾個目錄本身拒寫（防止整個目錄改名後繞過路徑規則）；同目錄的 `settings.json` 照常可讀寫（bridge 寫入信任設定要用）；信號全部放行；只能 ptrace／讀取同 profile 的行程。執行 `~/.local/bin/agy` 時以 `Px` 切到 `hdb-agy-cli`。
+- `hdb-agy-cli`（agy 本身）：可讀寫憑證；重新執行自己時留在本 profile；執行其他任何程式都以 `Px` 切回 `hdb-agy`。
+- **no_new_privs 不能開：**`allowPrivilegeEscalation: false` 會開啟 no_new_privs，kernel 因此禁止切到權限更大的 profile（臨時 pod 實測：假 CLI 一執行就 `Operation not permitted`）。改由啟動腳本在 apt 之後移除所有 setuid／setgid 位元，agent 帳號無法經 setuid 程式提權；即使取得 root，AppArmor 不看 uid，照樣讀不到憑證。之後要裝的套件一律寫進 Deployment 的 apt 清單，每次啟動都是「先裝、再清」。
+
+**臨時 pod 實測（比照 agy-pod 的 capabilities，不開 no_new_privs）：**root 與 agent 讀、複製、覆寫憑證都被拒；目錄改名被拒；`settings.json` 以暫存檔加 mv 寫入正常；假 agy 讀得到憑證，它開出的 sh／bash／dash 讀不到，也讀不到它的 `environ`／`mem`；雙向 kill 正常；從 exec 進入、疊加 `//&unconfined` 的 session 也能 kill 且讀不到憑證。
+
+**agy-pod 實機驗收（2026-12-11 00:40–00:58 UTC）：**
+- 標籤：PID 1、`herdr server`、pane shell 為 `hdb-agy`；agy 為 `hdb-agy-cli`；ssh session 為 `hdb-agy//&unconfined`。setuid／setgid 檔案 0 個。
+- ssh session 讀憑證：`Permission denied`；`settings.json` 可讀。
+- 真實 agy 在 Herdr pane 以 `agy -p` 執行：可正常呼叫模型（exit 0）。請它直接讀憑證時，模型自己拒絕；改請它以 `run_command` 執行工作目錄內的檢查腳本，結果：指令的標籤為 `hdb-agy`、讀憑證 `Permission denied`、`/bin/sh`／`/bin/bash`／`/usr/bin/dash` 都讀不到、讀不到 agy 的 `environ` 與 `mem`、`settings.json` 可讀。
+- 互動模式：Herdr 偵測得到 agy（agent=agy，cwd 正確；狀態為 blocked，推測是新暫存目錄的信任提示，未確認），Ctrl-C 結束正常。
+- ssh session 內 kill 恢復正常（ISSUE-250）。
+
+**仍擋不住：**agy 內建的讀檔工具（`read_file`）與 agy 同一行程，讀得到憑證；token 也在 agy 的記憶體裡。
+
+**未驗證／待辦：**
+1. **token refresh 能否寫回：**驗收時 token 檔的修改時間為 00:42 UTC。若 agy 在自己的行程內寫回，不受影響；若交給子行程寫，refresh 會失敗，約一小時後 agy 失效。要在之後使用 agy 時確認修改時間有更新。
+2. **NAS 重開機後 profile 要能自動載入：**2026-12-11 已把 profile 放進 host 的 `/etc/apparmor.d/`；`apparmor.service` 為 enabled，且排在 `sysinit.target` 之前，k3s 在其後才啟動，依設定判斷開機時會先載入。尚未實際重開機驗證。沒有載入時，agy-pod 會無法啟動（失敗但不外洩）。
+3. **agy 更新後換了執行檔路徑：**新路徑不會切到 `hdb-agy-cli`，agy 讀不到憑證而無法運作（失敗但不外洩），要同步改 profile。
+4. **herdr 讀不到 agy 的 `/proc/<pid>/cwd`、`exe`**（臨時 pod 實測為空值，`comm` 可讀）；這次互動測試 Herdr 仍顯示正確的 agent 與 cwd，長期是否影響狀態偵測待觀察。
+5. **新 volume 第一次啟動：**`~/.gemini/` 目錄本身拒寫，root 啟動腳本若要建立 `~/.gemini/config` 而 `~/.gemini` 不存在，會失敗；現有 volume 已有該目錄，不受影響。
+6. profile 是依 containerd 預設 profile 重寫，不是從 host 上實際執行中的那份複製；尚未逐條對照。
+7. codex-pod 尚未套用。
+
 ## openab/auth-proxy 調查（2026-12-09，只讀文件與程式，未實際執行）
 
 來源：GitHub `openabdev/auth-proxy` main 分支的 `README.md`、`deploy/k8s/pod.yaml`、`docs/session-plane.md`、`deploy/k8s/netinit/netinit.sh`、`docs/recipes/` 目錄，以及作者的開發紀錄 `https://notes.pahud.dev/auth-proxy-dev-log/`（記錄的是較舊的 commit，與 main 不一致時以 main 為準）。`docs/design/phase1.md` 只讀到前約三分之二。沒有 clone、build 或部署。
