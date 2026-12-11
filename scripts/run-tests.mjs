@@ -43,4 +43,12 @@ if (result.error) {
   console.error(result.error.message);
   process.exit(1);
 }
-process.exit(result.status ?? (result.signal ? 1 : 0));
+if (result.signal) {
+  // 保留中止語意：子程序被訊號終止時，對自己重送同一個訊號，讓父程序同樣以該訊號結束
+  // （shell 看到 128+N，與直接執行 node --test 相同）。
+  process.removeAllListeners(result.signal);
+  process.kill(process.pid, result.signal);
+  // 訊號被忽略或尚未送達時的後備：沿用 shell 慣例 128+signo。
+  process.exit(128 + (os.constants.signals[result.signal] ?? 1));
+}
+process.exit(result.status ?? 0);
