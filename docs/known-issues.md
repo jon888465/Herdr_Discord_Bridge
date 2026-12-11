@@ -1,5 +1,38 @@
 # Known Issues
 
+## ISSUE-259：pod 只有 1 核時 `npm test` 一次只跑一個測試檔，完整測試約 14 分鐘
+
+2026-12-11。狀態：**已修正、待驗收**（原始碼、build、本機 macOS 自動化測試完成；尚未在 pod 上以 `limits.cpu` 1 或 2 實測，也未部署或重啟任何 bridge）。
+
+**使用者可見症狀：**pod（codex-pod、agy-pod）上 `npm test` 很慢：約 843 秒；本機 macOS 約 212 秒。
+
+**預期行為：**即使只有 1–2 核，也能同時跑兩個測試檔；本機 4 核維持 3 個。
+
+**已確認根因（2026-12-11 量測與 Node 行為）：**原 `test` 指令是 `npm run build && node --test dist/test/*.test.js`。Node 測試執行器預設平行數是 `os.availableParallelism() - 1`（至少 1）。pod 的 k8s `limits.cpu` 為 1，Node 讀到 1 核，只能一次跑一個檔案；即使日後放寬到 2 核，「2 減 1」仍是 1。pod 的 `limits.cpu` 在 repo 外，由使用者另行處理，本 issue 不處理。
+
+**量測（2026-12-11，修正前，環境為執行者提供）：**
+- 本機 macOS 4 核：同時 3 個檔案，2,705 項測試，耗時加總約 568 秒，實際約 212 秒。
+- pod 1 核：一次一個檔案，實際約 843 秒。
+
+**修正範圍（2026-12-11，原始碼）：**
+- `src/test-concurrency.ts`（新）：純函式。預設 `max(2, availableParallelism() - 1)`；環境變數 `HDB_TEST_CONCURRENCY` 有設定就必須是正整數，否則丟出明確錯誤，不默默退回。
+- `scripts/run-tests.mjs`（新）：讀取上述結果，以 `node --test --test-concurrency=N` 執行 `dist/test/*.test.js`，傳遞結束碼；設定不合法時印錯誤並以結束碼 2 結束。
+- `package.json`：`test` 改為 `npm run build && node scripts/run-tests.mjs`；`npm test`、`npm run check` 名稱與結束碼語意不變。`.github/` 未修改。
+- `README.md`、`README.zh-TW.md` 說明如何調整。`SPEC.md`、`CONTEXT.md` 不需修改（不涉及行為契約與索引）。
+- `test/test-concurrency.test.ts`（新，3 項）：模擬 1、2、3、4、8 核；合法覆寫；不合法值（0、負數、非整數、空字串、空白、非數字、`1e2`、`Infinity`）。
+
+**共用資源檢查（2026-12-11）：**以 `rg` 靜態掃描測試中的固定 port、固定 socket 路徑、`process.chdir`，沒有發現會在兩檔同時執行時互相干擾的用法（`/tmp/...` 多為不實際存取的假路徑）；並以平行數 2 與 3 各完整跑一次（見下）全數通過。因此沒有修改任何測試的隔離或斷言。這只證明兩次執行未出現干擾，不保證偶發競爭不存在。
+
+**驗證（2026-12-11，本機 macOS 4 核，`npm test` 含 build；原始碼與自動化測試，不是 pod 或端到端驗收）：**
+- `HDB_TEST_CONCURRENCY=2 npm test`：2,731 項、2,730 通過、0 失敗、1 略過，退出碼 0，runner 回報 216 秒。
+- `HDB_TEST_CONCURRENCY=3 npm test`：2,731 項、2,730 通過、0 失敗、1 略過，退出碼 0，runner 回報 157 秒。
+- `HDB_TEST_CONCURRENCY=0` 與空字串執行 `node scripts/run-tests.mjs`：印出明確錯誤、退出碼 2。
+- 這些是在同一台機器上依序執行的單次量測（不是平均），且前面有一次因我重複啟動而重疊的執行已捨棄、重跑。
+
+**未驗證／下一步：**
+- 在 pod 上以 `limits.cpu` 1 實跑 `npm test`，確認實際平行數為 2 與耗時，並確認 1 核同時跑兩個檔案不會讓逾時型測試失敗（ISSUE-247 已有逾時類失敗的紀錄）。
+- 預設平行數與 `package.json` 修改屬敏感路徑，merge 若被擋由人決定。
+
 ## ISSUE-258：沒有 Discord bot token，bridge 無法啟動（需要「無 Discord 模式」）
 
 2026-12-11 改號：原記為 ISSUE-251，與 main 上同日新增的 ISSUE-251（遮蔽憑證）撞號，合併最新 main 時改為 ISSUE-258。

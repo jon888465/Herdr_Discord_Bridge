@@ -284,6 +284,11 @@ npm test
 npm run build
 ```
 
+`npm test` 透過 `scripts/run-tests.mjs` 執行 `node --test`。同時執行的測試檔數預設為
+`max(2, availableParallelism() - 1)`（4 核為 3，1–2 核為 2）。可用環境變數覆寫為正整數，
+例如 `HDB_TEST_CONCURRENCY=1 npm test`；不合法的值（0、負數、非整數、空字串）會明確報錯，
+不會默默退回預設。
+
 主要 output adapter 位於 `src/cli-adapter.ts`，Discord/Herdr routing 主流程位於 `src/main.ts`。
 
 ### Discord 與 bridge console 共用 mapping
