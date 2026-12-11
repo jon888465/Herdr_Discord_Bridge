@@ -55,7 +55,7 @@ export interface PrepareDeps {
   leadArgs?: string[];
   /**
    * 啟動回來時 Agent 還在初始化（例如 codex 先是 working）或卡在已知更新提示（blocked，可跳過）時，等它就緒；
-   * 沒有提供就維持只看啟動回傳的狀態。逾時或仍 blocked 時回傳 undefined，沿用原本「還沒準備好、不啟動任務」的處理。
+   * agy 即使已是 idle／done 也須透過此函式確認畫面。逾時或仍 blocked 時回傳 undefined，不啟動任務。
    */
   awaitReady?(agent: AgentRecord): Promise<AgentRecord | undefined>;
   worktrees: Pick<CardWorktreeStore, "active" | "record"> & Partial<Pick<CardWorktreeStore, "markRepoWorkspace">>;
@@ -149,12 +149,17 @@ export async function prepareCardWorktree(
       created.path,
     );
   }
-  // 不是 idle／done 就等：codex 啟動後前幾秒是 unknown，之後才變 blocked 的更新選單（ISSUE-183）。
-  if (!["idle", "done"].includes(agent.agent_status) && deps.awaitReady) {
+  // agy 回報 idle／done 時，輸入框可能還沒繪出（ISSUE-253）。
+  let agentReady = kind !== "agy" && ["idle", "done"].includes(agent.agent_status);
+  if (!agentReady && deps.awaitReady) {
     try {
-      agent = (await deps.awaitReady(agent)) ?? agent;
+      const ready = await deps.awaitReady(agent);
+      if (ready) {
+        agent = ready;
+        agentReady = ["idle", "done"].includes(ready.agent_status);
+      }
     } catch {
-      /* 等不到就維持啟動回傳的狀態，由呼叫端說明 */
+      /* 等不到就維持啟動回傳的紀錄，由呼叫端說明 */
     }
   }
   // 路由一律切過去：Agent 在等人確認時，人處理完仍可在這個 thread 直接 `card assign`。
@@ -166,7 +171,7 @@ export async function prepareCardWorktree(
     repoPath,
     baseSha,
     agent,
-    agentReady: ["idle", "done"].includes(agent.agent_status),
+    agentReady,
   };
 }
 

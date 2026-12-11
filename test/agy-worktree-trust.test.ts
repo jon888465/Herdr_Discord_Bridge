@@ -1,3 +1,4 @@
+import { agyReady } from "./helpers/agy-screen.js";
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -274,6 +275,7 @@ test("agent start --cwd cannot authorize even an indexed worktree", async () => 
     prepareWorkspaceTrust: () =>
       assert.fail("agent start must not request preauthorization"),
     async request(method: string) {
+      if (method === "agent.read") return { read: { text: agyReady } };
       if (method === "pane.layout")
         return {
           layout: {
@@ -315,6 +317,7 @@ test("agent start trusts a configured directory only; indexed worktrees and othe
     prepareConfiguredDirectoryTrust: (kind: string, pane: string, cwd?: string) =>
       trust.beforeLaunchConfigured(kind, pane, cwd),
     async request(method: string) {
+      if (method === "agent.read") return { read: { text: agyReady } };
       if (method === "pane.layout")
         return {
           layout: {

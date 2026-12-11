@@ -1,9 +1,11 @@
+import { prepareCardWorktree } from "../src/card-worktree-flow.js";
 import test, { type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { doneAsReady, waitUntilReady } from "../src/agent-ready.js";
 import type { ReadyDeps } from "../src/agent-ready.js";
 import type { AgentStartPort } from "../src/agent-start.js";
 import type { AgentRecord } from "../src/types.js";
+import { agyReady } from "./helpers/agy-screen.js";
 
 const pane = { paneId: "w5:p9", terminalId: "term_new" };
 const update =
@@ -374,3 +376,146 @@ test("concurrent waits send the skip key once", async (t) => {
   assert.equal(calls.filter((c) => c.method === "pane.send_keys").length, 1);
   assert.equal(results.filter((r) => r.updateSkip).length, 1);
 });
+
+const agyShell = "<user>@<host> demo-project % agy";
+const agySigningIn = [
+  agyShell,
+  "Antigravity CLI",
+  "Signing in as <account>",
+].join("\n");
+test("ISSUE-253 等到 agy 畫出輸入框才送第一個 prompt", async () => {
+  const idle = agent("agy", "idle");
+  const screens = [agyShell, agySigningIn, agyReady];
+  let elapsed = 0;
+  let sends = 0;
+  const port: AgentStartPort = {
+    listAgentsWithWorkspaceNames: async () => [idle],
+    request: async (method, params) => {
+      if (method === "agent.prompt") {
+        sends++;
+        assert.equal(elapsed, 20);
+        return {};
+      }
+      assert.equal(method, "agent.read");
+      assert.equal(params?.source, "visible");
+      assert.equal(sends, 0);
+      return { read: { text: screens.shift() } };
+    },
+  };
+  const result = await waitUntilReady(
+    {
+      panePort: port,
+      now: () => elapsed,
+      sleep: async (ms) => {
+        elapsed += ms;
+      },
+      readyPollMs: 10,
+      readyTimeoutMs: 100,
+    },
+    pane,
+    idle,
+  );
+  assert.equal(result.ok, true);
+  assert.deepEqual(screens, []);
+  if (result.ok)
+    await port.request("agent.prompt", { target: result.agent.pane_id });
+  assert.equal(sends, 1);
+});
+
+for (const screen of [agySigningIn, new Error("agent.read 失敗")]) {
+  test(`ISSUE-253 agy 無法確認輸入框時在期限內結束（${typeof screen}）`, async () => {
+    const idle = agent("agy", "idle");
+    let elapsed = 0;
+    const reads: number[] = [];
+    const result = await waitUntilReady(
+      {
+        panePort: {
+          listAgentsWithWorkspaceNames: async () => [idle],
+          request: async (method) => {
+            assert.equal(method, "agent.read");
+            reads.push(elapsed);
+            if (screen instanceof Error) throw screen;
+            return { text: screen };
+          },
+        },
+        role: "Lead",
+        now: () => elapsed,
+        sleep: async (ms) => {
+          elapsed += ms;
+        },
+        readyPollMs: 400,
+        readyTimeoutMs: 1000,
+      },
+      pane,
+      idle,
+    );
+    assert.deepEqual(reads, [0, 400, 800]);
+    assert.equal(elapsed, 1000);
+    assert.deepEqual(result, {
+      ok: false,
+      reason: "Lead 在 1 秒內沒有就緒（狀態 idle）",
+    });
+  });
+}
+
+for (const status of ["idle", "done"]) {
+  for (const drawsInput of [true, false]) {
+    test(`ISSUE-253 worktree Lead 為 ${status} 時依 agy 畫面決定是否可派送（${drawsInput}）`, async () => {
+      const agy = agent("agy", status);
+      let elapsed = 0;
+      const panePort = doneAsReady({
+        request: async (method, params) => {
+          assert.equal(method, "agent.read");
+          assert.equal(params?.source, "visible");
+          return { text: drawsInput && elapsed >= 10 ? agyReady : agySigningIn };
+        },
+        listAgentsWithWorkspaceNames: async () => [agy],
+      });
+      const result = await prepareCardWorktree(
+        {
+          port: {
+            async request<T>(method: string) {
+              if (method === "ping") return { version: "0.9.1" } as T;
+              if (method === "worktree.create")
+                return {
+                  type: "worktree_created",
+                  workspace: { workspace_id: agy.workspace_id },
+                  worktree: { path: "/tmp/demo-worktree", branch: "card/demo" },
+                  root_pane: { pane_id: pane.paneId },
+                } as T;
+              throw new Error(`unexpected ${method}`);
+            },
+          },
+          lead: { ...agy, cwd: "/tmp/demo-repo" },
+          repoRoot: async (directory) => directory,
+          headSha: async () => undefined,
+          startAgent: async () => agy,
+          awaitReady: async (initial) => {
+            const ready = await waitUntilReady(
+              {
+                panePort,
+                role: "Lead",
+                now: () => elapsed,
+                sleep: async (ms) => {
+                  elapsed += ms;
+                },
+                readyPollMs: 10,
+                readyTimeoutMs: 30,
+              },
+              pane,
+              initial,
+            );
+            return ready.ok ? ready.agent : undefined;
+          },
+          worktrees: { active: () => undefined, record: () => {} },
+          authorize: () => {},
+          switchRoute: () => {},
+          now: () => "2026-12-11T00:00:00Z",
+        },
+        "REQ-20000101-demo",
+      );
+      assert.equal(result.agentReady, drawsInput);
+      assert.equal(elapsed, drawsInput ? 10 : 30);
+    });
+  }
+}

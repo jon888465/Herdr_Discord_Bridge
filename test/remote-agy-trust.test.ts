@@ -1,3 +1,4 @@
+import { agyReady } from "./helpers/agy-screen.js";
 import test, { type TestContext } from "node:test";
 import { ok, deepEqual as eq, equal, rejects, match, fail } from "node:assert/strict";
 import { createHash } from "node:crypto";
@@ -260,14 +261,19 @@ function harness(o: { listing?: AgentRecord[][]; turn?: () => Promise<{ state: "
     return { code, stdout: cmd === "realpath" ? `${argv[2]}\n` : cmd === "cat" ? MARKER : argv.includes("rev-parse") ? "0".repeat(40) : "" };
   };
   const listing = [...(o.listing ?? [[agent({ agent: o.kind ?? "agy" })]])];
+  let lastStatus: string | undefined;
   const port: AgentStartPort = {
     request: async (method) =>
       ({
         "pane.layout": { layout: { panes: [{ pane_id: "pod:w3:p1", rect: { width: 200, height: 40 } }] } },
         "pane.split": { pane: { pane_id: "pod:w3:p2", workspace_id: "pod:w3", terminal_id: "pod:t" } },
         "pane.get": { pane: { terminal_id: "pod:t" } },
-      })[method] ?? { read: { text: "Do you trust this folder? SCREEN_SECRET" } },
-    listAgentsWithWorkspaceNames: async () => (listing.length > 1 ? listing.shift()! : listing[0]!),
+      })[method] ?? { read: { text: lastStatus === "blocked" ? "Do you trust this folder? SCREEN_SECRET" : agyReady } },
+    listAgentsWithWorkspaceNames: async () => {
+      const agents = listing.length > 1 ? listing.shift()! : listing[0]!;
+      lastStatus = agents[0]?.agent_status;
+      return agents;
+    },
   };
   const remote: RemoteReviewDeps = {
     machine: () => ({ id: "pod", ssh: "pod", socket: "/s", cardReview: { root: ROOT, kinds: ["agy"] } }), exec: () => exec, originUrl: async () => "git@github.com:acme/repo.git", createWorkspace: async () => ({ workspaceId: "pod:w3", paneId: "pod:w3:p1" }), closeWorkspace: async () => void log.push("close"), closeWorkspaceLabeled: async () => 1, panePort: () => port, startAgent: async (input) => (log.push(`start:${input.kind}`), agent({ agent_status: "working", agent: input.kind })),

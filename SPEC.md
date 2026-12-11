@@ -204,6 +204,8 @@ mapping 過期時，一律 fail closed。
 
 共用 `waitUntilReady` 用於 autopick 來源 Lead、worktree Lead、fresh role／單一 coding profile Worker；persistent profile pool 亦接入此等待。`card review` 的 reviewer 與 `card fix` 的 fixer 也用它，且只在等待就緒這一步把 `done` 當 `idle`（ISSUE-173，2026-11-19，已修正、待驗收；codex 的 hook 只回報 session，狀態由畫面推斷，剛啟動可能顯示 done）。只有預期 CLI 已被辨識且 idle／done（呼叫端明確選用 doneAsReady）才就緒；pane／terminal／workspace／CLI 被替換即失敗。就緒不保證 Herdr 已登記 active named agent，首次 prompt 的有界 agent_not_ready 重試仍見 ISSUE-137。
 
+agy 啟動就緒（ISSUE-253）：共用 `waitUntilReady` 在狀態及身分符合後，用 `agent.read` 讀取 `visible` 畫面。兩條純 `─` 橫線之間須有一行以 `> ` 開頭的輸入列，第二條橫線下一行須有 `? for shortcuts`。輸入列的占位文字及首次使用提示不影響判斷。讀取失敗、沒有文字或尚未看到輸入框時，在既有就緒期限內繼續輪詢，逾時沿用既有就緒失敗訊息。卡片 worktree Lead 若在啟動時已回報 idle／done，仍須完成同一項畫面確認。Claude、Codex 與 pi 的就緒條件及輪詢時鐘維持原樣。只有 agy 的就緒輪詢可使用注入時鐘，更新提示確認仍沿用原有時鐘。
+
 卡片指派（有 cardId）的 Lead 在送第一個提示前若狀態是 `working`，先每 500 ms 重讀、最多等 15 秒讓它穩定（跳過更新選單後 codex 會短暫 working）；逾時仍 working 才以 busy 拒絕，一般 `team ask` 不受影響（ISSUE-185，2026-11-23，已修正、待驗收）。**等穩定之後的那一份記錄，才是交給引擎與回傳給呼叫端的記錄**（ISSUE-206，2026-11-24，已修正、待驗收）：`TeamTaskEngine` 用傳進去的 Lead 記錄檢查狀態（不是 `idle`／`done` 就丟 `Agent is <狀態>`），若傳的是最初讀到、仍是 `working` 的記錄，即使 Lead 已經穩定也會被拒絕、任務沒有啟動。
 
 卡片 worktree 的 Lead 在 `agent.start` 回傳時只要不是 `idle`／`done`（含 `working`、`blocked`、啟動初期的 `unknown`）就先等就緒再判斷，不直接判未就緒（ISSUE-183，2026-11-20，已修正、待驗收）。
@@ -331,6 +333,8 @@ Bridge pane 的 stdin 會使用同一個 command handler；啟動後可在 `brid
 `HerdrClient` 每次送 `agent.prompt`（`promptAgent`、`promptAgentAndWait`、`sendAgent` 的 agent.send 失效 fallback）會在 console 印一行 `agent.prompt <kind> target=<pane> chars=<字數> ts=<毫秒>`，不含 prompt 內容，供對照 Herdr 日誌的請求 id（ISSUE-137）。
 
 Team 首次 prompt（ISSUE-137，2026-11-09）：僅 `HerdrError.code === agent_not_ready` 每約 500 ms 重試，預設上限 15 秒且受 turn 剩餘 timeoutMs 與 abort signal 限制。回合開始時計算一次固定 deadline；初始化、重試等待、atomic prompt 耗時與後續 marker 觀察共用此期限，stalled 後不重新起算等待時間。ok（含 undefined）停止重送，stalled 沿用 marker 接收，其他錯誤原樣丟出；超限含等待秒數、第一個 prompt 未送達與最後原始訊息。假設 agent_not_ready 表示 Herdr 未接受 prompt，此為推論，Herdr 契約未讀。HerdrClient 與其他 prompt 呼叫端不變。
+
+Team 首次派送的 stalled 觀察（ISSUE-253）：收到 `agent_prompt_stalled` 後不重送。自錯誤回傳起觀察 60 秒，若狀態始終只觀察到 `idle`／`done`，沒有本回合的 hook、transcript 或報告起訖標記，而且可讀取的 `visible` 畫面符合以下條件，就明確回報 prompt 沒有進入輸入框。這個早期判斷與額外的 `working` 喚醒只對 agy 生效；claude、codex、pi 在 stalled 後維持原行為（不提早失敗、喚醒條件不變）。條件為畫面沒有本次 nonce，或 agy 輸入框為空白／回到派送前的占位內容。失敗訊息的秒數取自實際觀察時間（預設 60 秒）。原始終端中 prompt 自帶的標記說明是回顯，不能當作報告標記。觀察到 `working`、`blocked`、hook、transcript 或任一起訖標記，即取消早期判斷並沿用既有回合流程。畫面讀取失敗時繼續觀察，原回合截止時間不變。
 
 `assign` 將目前 thread 或 user 綁定至選定的 workspace/agent，並使用
 `agent.prompt`；正在工作的 Agent 或重複的 active stream 會被視為 busy 而拒絕。
@@ -724,6 +728,7 @@ Discord 傳入的附件目錄 `<cwd>/.herdr-discord-bridge/attachments/message-*
   - 每回合最多重送一次；重送用新的 nonce、畫面 baseline、transcript／rollout 查找與 hook 起點，`observeSession` 也用新的 nonce。提示照原格式先寫結尾標記再寫開頭標記。
   - 只接受新標記之間的內容：舊框、舊 hook 訊息、提示回顯、標記外的 `codingResult` JSON 都不採用；重送回合不套用 ISSUE-186 的缺開頭標記放寬，rollout 也不退回沒有框的全文。
   - 沿用原回合的截止時間，不延長；abort、pane／terminal／workspace／Agent／session 核對、blocked／unknown 規則不變。送出前同樣執行 `beforePromptAttempt`，`agent_not_ready` 與 `agent_prompt_stalled` 的處理與首次派送相同；不再呼叫 `beforeDispatch`（`turn_dispatched` 不重複）。重送只用「送出」RPC（`promptAgent`），不用 atomic 送出＋等待：送達（或 `agent_prompt_stalled`）後立刻記錄重送，之後等待回覆走可中斷的觀察迴圈。Herdr 沒有回報 session 時，記下空框那一回合 Stop hook 的 session；重送回合要看到同一個 session、且在空框之後的另一個 Stop 事件才採用報告，不同就是身分改變，沒看到就繼續等到截止。報告在期限內讀到後，hook 寬限期、`beforeComplete` 與 session 查詢等收尾不再以期限推翻它（寬限上限仍是截止時間）。
+  - ISSUE-253 的 stalled 早期失敗只適用首次派送，空框後的報告重送仍依原回合截止時間觀察。
   - 重送後仍是空框回 `Agent … completed without a report (report resend was already requested)`；等不到回覆時仍是原本的逾時錯誤（`isTurnDeadlineError` 照常辨識），訊息尾端加上同一句註記。送不出去回 `completed without a report; report resend prompt was not delivered …`；沒有剩餘時間則不送。
   - 紀錄：Team 任務寫 `report_resend_requested` 事件，task 的 `reportResends` 記時間、phase 與 assignment id（Lead 回合沒有 assignment id）；`card review`／`card fix` 在卡片流程紀錄寫 `report_resend_requested`（phase 與輪次）；handoff journal 寫同名事件。`team discuss` 與 console 直接提問會重送，但沒有持久紀錄。
   - 非空的框、缺開頭標記（ISSUE-186／188）、完全沒有框的行為不變。

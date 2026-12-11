@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { normalizeTerminalResponse } from "./cli-adapter.js";
+import { readAgyInput } from "./agent-ready.js";
 import type { Clock } from "./agent-start.js";
 import { HerdrError } from "./herdr.js";
 import { stripAnsi } from "./format.js";
@@ -40,7 +41,12 @@ export function isTurnStoppedError(error: unknown): error is TurnStoppedError {
 }
 
 export interface TeamTurnContext {
-  promptRetry?: { timeoutMs?: number; intervalMs?: number; clock?: Clock };
+  promptRetry?: {
+    timeoutMs?: number;
+    intervalMs?: number;
+    clock?: Clock;
+    stallFailMs?: number;
+  };
   taskId?: string;
   phase?: "planning" | "assignment" | "synthesis";
   assignmentId?: string;
@@ -73,6 +79,7 @@ export interface TeamTurnContext {
 
 /** 終端畫面已看到框、但 hook 事件可能還在路上時，最多再等多久。 */
 const HOOK_GRACE_MS = 1500;
+const PROMPT_STALL_FAIL_MS = 60_000;
 
 const sources: ReadSource[] = [
   "recent_unwrapped",
@@ -322,11 +329,14 @@ async function runAttempt(
     terminal: false,
   };
   // `paired`：兩個標記都在（只有這種空框會要求重送）。重送回合只認新標記之間的內容。
+  const stallFailMs = context?.promptRetry?.stallFailMs ?? PROMPT_STALL_FAIL_MS;
+  let stallFailAt: number | undefined;
   const hookFrame = (
     current: AgentRecord,
   ): { text: string; paired: boolean } | undefined => {
     const message = context?.hookFinal?.(current, since);
     if (message === undefined) return;
+    stallFailAt = undefined;
     const paired = extractFrame(message, begin, end);
     if (paired !== undefined) return { text: paired, paired: true };
     if (resend) return;
@@ -341,8 +351,15 @@ async function runAttempt(
     return reason === "stop" ? undefined : reason;
   };
   const stoppedError = (reason: string) =>
-    new TurnStoppedError(agent.pane_id, reason, resend ? ` (${RESEND_NOTE})` : "");
-  const readScreenFrame = async (source: ReadSource): Promise<string | undefined> => {
+    new TurnStoppedError(
+      agent.pane_id,
+      reason,
+      resend ? ` (${RESEND_NOTE})` : "",
+    );
+  const screenReads = new Map<ReadSource, string>();
+  const readScreenFrame = async (
+    source: ReadSource,
+  ): Promise<string | undefined> => {
     let output: string;
     try {
       output = await herdr.readAgent(agent.pane_id, source, lines);
@@ -350,8 +367,26 @@ async function runAttempt(
       return;
     }
     checkReportBudget();
+    if (stallFailAt !== undefined) {
+      const screen = stripAnsi(output);
+      if (source === "visible") screenReads.set(source, screen);
+      // prompt 本身在標籤後列出標記，原始 PTY 的這類回顯不算報告證據。
+      const withoutPromptMarkers = screen
+        .replace(/\s/g, "")
+        .replaceAll(`Closingmarker(lastline):${end}`, "")
+        .replaceAll(`Openingmarker(firstline):${begin}`, "");
+      if (
+        withoutPromptMarkers.includes(begin) ||
+        withoutPromptMarkers.includes(end)
+      )
+        stallFailAt = undefined;
+    }
     if (output === baseline.get(source)) return;
-    return extractFrame(normalizeTerminalResponse(agent.agent, output), begin, end);
+    return extractFrame(
+      normalizeTerminalResponse(agent.agent, output),
+      begin,
+      end,
+    );
   };
   const completePairedHook = (record: AgentRecord) => {
     const report = hookFrame(record);
@@ -452,6 +487,8 @@ async function runAttempt(
       if (isPromptStalled(error)) {
         // Delivery may have succeeded; observe this nonce without resending.
         promptStalled = true;
+        if (agent.agent === "agy" && !resend && !transcript)
+          stallFailAt = clock.now() + stallFailMs;
         break;
       }
       if (!(error instanceof HerdrError) || error.code !== "agent_not_ready")
@@ -487,7 +524,9 @@ async function runAttempt(
       current = await abortable(
         herdr.waitAgent(
           agent.pane_id,
-          ["idle", "done", "blocked", "unknown"],
+          stallFailAt === undefined
+            ? ["idle", "done", "blocked", "unknown"]
+            : ["idle", "done", "blocked", "unknown", "working"],
           Math.max(1, deadline - clock.now()),
         ),
         signal,
@@ -496,6 +535,8 @@ async function runAttempt(
     current = validateIdentity(current, true);
     lastStatus = current.agent_status;
     lastRecord = current;
+    if (lastStatus !== "idle" && lastStatus !== "done") stallFailAt = undefined;
+    screenReads.clear();
     if (lastStatus === "blocked" && onBlocked) {
       await onBlocked(current);
       check();
@@ -535,6 +576,7 @@ async function runAttempt(
       }
     }
     if (transcript) {
+      stallFailAt = undefined;
       try {
         await transcript.poll();
       } catch {
@@ -669,10 +711,47 @@ async function runAttempt(
       if (report) return report;
       throw stoppedError(stopped);
     }
+    if (stallFailAt !== undefined) {
+      const visible = screenReads.get("visible");
+      if (
+        hookEvents.stopForPane(agent.pane_id, since) ||
+        (hasAgentSession(record.agent_session) &&
+          hookEvents.stopSince(sessionKey(record), since)) ||
+        context?.hookFinal?.(record, since) !== undefined ||
+        context?.hookFinal?.stopReason?.(record, since) !== undefined
+      ) {
+        stallFailAt = undefined;
+      } else if (
+        clock.now() >= stallFailAt &&
+        clock.now() < deadline &&
+        visible !== undefined
+      ) {
+        const input = agent.agent === "agy" ? readAgyInput(visible) : undefined;
+        const baselineInput = readAgyInput(baseline.get("visible") ?? "");
+        if (
+          !visible.replace(/\s/g, "").includes(nonce) ||
+          (input !== undefined && (input === "" || input === baselineInput))
+        )
+          throw new Error(
+            `Agent ${agent.pane_id} 的 prompt 沒有進入輸入框：agent_prompt_stalled 後 ${Math.round(stallFailMs / 1000)} 秒內畫面沒有本次 prompt、狀態一直是 idle、沒有 hook 事件與報告 marker；已送出的 prompt 不會重送`,
+          );
+      }
+    }
     current = undefined;
-    const remaining = deadline - clock.now();
+    const now = clock.now();
+    const remaining = deadline - now;
+    const stallRemaining = stallFailAt === undefined ? 0 : stallFailAt - now;
     if (remaining > 0)
-      await abortable(clock.sleep(Math.min(100, remaining)), signal);
+      await abortable(
+        clock.sleep(
+          Math.min(
+            100,
+            remaining,
+            stallRemaining > 0 ? stallRemaining : Infinity,
+          ),
+        ),
+        signal,
+      );
   } while (clock.now() < deadline);
   // ISSUE-186：agy 偶爾回覆完整（pane 有成對標記、Stop hook 也到了）卻被判 no verified completion，
   // 原因未確認。逾時前把兩條取框路徑各自「看到什麼」記成一行（只有數字，沒有內容），之後才有證據判斷。

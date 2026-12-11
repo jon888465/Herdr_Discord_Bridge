@@ -1,3 +1,4 @@
+import { agyReady } from "./helpers/agy-screen.js";
 import { runAutopick } from "../src/autopick.js";
 import { createAutopickSteps } from "../src/autopick-wiring.js";
 import { CardStore } from "../src/card-store.js";
@@ -1496,6 +1497,10 @@ function wiringRun(options: {
   const agents = () => [lead, ...(started ? [authorRecord()] : [])];
   const prompts: string[] = [];
   const port = {
+    request: async (method: string) => {
+      assert.equal(method, "agent.read");
+      return { read: { text: agyReady } };
+    },
     listAgentsWithWorkspaceNames: async () => agents(),
     startProfile: async (
       _lead: AgentRecord,

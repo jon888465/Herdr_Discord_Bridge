@@ -1,5 +1,33 @@
 # Known Issues
 
+## ISSUE-253：agy 輸入框未繪出即收到第一個 prompt，任務停在派送事件
+
+更新日期：2026-12-11。狀態：已修正、待驗收。
+
+**使用者可見症狀：**本機 agy Lead 的第一個規劃 prompt 出現在原始終端的啟動畫面上方。介面繪出後輸入框仍空白，任務停在 `turn_dispatched`；該回合上限為 1 小時，使用者約 6 分鐘後取消。
+
+**預期行為：**agy 畫出輸入框後才可派送。若首次回傳 stalled 且持續沒有送達跡象，應提早回報失敗並避免重送。
+
+**重現／環境：**2026-12-11，本機 macOS、Antigravity CLI 1.5.28。autopick 啟動 agy 後約 0.5 秒，Herdr 已辨識 agy；建立任務時記錄為 `idle`、`interactive_ready: true`，但介面尚未繪出。派送約 4,291 字元的規劃 prompt 後約 8 秒，Herdr 回報 `agent.prompt` 錯誤。
+
+**已確認的缺口／推定根因：**本機冷啟動實測沒有重現 Herdr 已回報 `idle` 但 TUI 尚未繪出的窗口。原就緒流程以 Herdr 狀態與種類判斷，沒有檢查輸入框。事故中即使 `interactive_ready: true` 也無法排除這個窗口。先前以 Herdr 0.9.5 的 `herdr --skill` 核對送出後的錯誤契約。若觀察不到 `working` 或 `blocked`，Herdr 可能回 `agent_prompt_stalled`；事故日誌未記錯誤碼，該次錯誤是否就是 stalled 仍是推測。原 stalled 路徑會繼續等本次報告，最長到回合上限。
+
+**修正範圍：**用 `agent.read` 確認 agy 的可見輸入框，並在既有就緒期限內輪詢。卡片 worktree Lead 若啟動時已是 idle／done，也由 worktree 流程呼叫共用就緒檢查，未就緒便保留 worktree 並停止派送。agy 首次派送 stalled 後（claude／codex／pi 不適用，行為與 b4721cb 相同），連續觀察 60 秒（失敗訊息的秒數取自實際 `stallFailMs`）仍符合無送達跡象的條件時，以一般回合失敗回報；既有不重送契約與回合上限維持。
+
+**第二輪驗證歷史（2026-12-11）：**`npm run check` 首次執行發現具 agy 啟動情境的假 port 缺少就緒的 `agent.read` 畫面。另以原版 `test/agent-pool.test.ts` 搭配本輪建置重跑兩個代表案例，分別重現 `agyFixture`／`guardFixture` 因未實作此請求而在 Worker 仍為 idle 時等滿 30 秒。已讓這些測試使用去識別化的就緒畫面，並保留原本的 blocked 與信任提示情境。worktree 就緒案例移入既有測試檔後，初次驗證因假卡片識別碼格式錯誤而失敗，已改為符合格式的假識別碼。第二輪 `npm run lint` 通過，`node --test dist/test/agent-ready.test.js dist/test/agent-start.test.js dist/test/team-turn.test.js dist/test/agent-pool.test.js dist/test/card-worktree-flow.test.js` 共 267 項通過。第二輪末次 `npm run check` 通過。
+
+**第三輪回歸與第四輪修正（2026-12-11）：**注入時鐘最初套用到所有 Agent 的就緒輪詢。當 `confirmClock` 還原為記錄每次 `sleep` 時，其中一個 Codex 案例在更新提示消失後多記了一次 1 毫秒等待（實際 `[10, 10, 1]`，原斷言為 `[10, 10]`）。第四輪修正為只有 agy 的就緒輪詢可使用注入時鐘，Claude、Codex 與 pi 的就緒輪詢沿用系統時鐘和計時器，更新提示確認沿用原有時鐘。既有案例、斷言及 `confirmClock` 與基準版本相同。第三輪亦補上 Claude 閒置 60 秒只派送一次，以及 blocked、transcript 取消早判的案例。
+
+**測試命令與結果（2026-12-11，macOS 26.5／arm64、Node.js v26.12.0）：**第四輪連續執行兩次 `npm run check`，型別檢查與建置均通過。第一次 2,701 項通過、0 項失敗、1 項跳過，第二次 2,701 項通過、0 項失敗、1 項跳過，兩次結束碼皆為 0。兩次均跳過同一項僅限 Linux 的鎖測試。`node --test dist/test/agent-ready.test.js` 的 38 項測試全數通過，`npm run lint` 與 `git diff --check` 通過。
+
+**第八輪修正（2026-12-11）：**review 指出 stalled 後的早期失敗與額外 `working` 喚醒原本適用所有 Agent。已在 `src/team-turn.ts` 限定 agy；`test/team-turn.test.ts` 的 claude、codex、pi 案例證明 stalled 後不提早失敗、等到回合期限、喚醒條件不含 `working`。失敗訊息改用實際 `stallFailMs` 換算秒數，新增 3 秒案例驗證。
+
+**第八輪測試（2026-12-11，本機 macOS）：**`npm run check` 結束碼 0；2,705 項、2,704 通過、0 失敗、1 跳過（僅限 Linux 的鎖測試）。`dist/test/team-turn.test.js` 110 項全過。只在本機跑一次；codex-pod 的連跑兩次由 verify 負責。ISSUE-147 維持待調查，指向 ISSUE-253。
+
+**ISSUE-013 回顯測試的連帶觀察（2026-12-11）：**第三輪 Linux 全量驗證曾記錄 0 次 prompt，預期為 1 次。本輪修正共用時鐘後，兩次 macOS 全量測試均通過該案例。此案例直接走 `runTeamTask` 的回合派送，未呼叫 `waitUntilReady`，因此共用時鐘與該次失敗的因果關係仍未確認。第四輪未在 Linux 重驗。
+
+**未驗證項目與下一步：**先前診斷在本機冷啟動實測觀察到 shell、登入畫面與可輸入介面，沒有重現 `idle` 但介面未繪出的窗口，因此畫面條件是防禦性檢查。另開沙盒卡，以本機 agy 冷啟動分別當 Lead／Worker，驗收首次派送和失敗回報。本輪未部署或重啟執行中的 bridge，舊 prompt 不會補送。
+
 ## ISSUE-252：workspace id 被重複使用時，autopick Lead 清理每分鐘記一次 label mismatch
 
 2026-12-10。狀態：**待調查**（讀碼與實查確認原因；沒有修正；不造成誤關，只是重複記錄）。
@@ -2461,7 +2489,9 @@ r7-f2：Core terminal 不繼承 caller shell。現 run 的 env 前綴傳 HERDR_B
 
 ## ISSUE-147：task 內本機 agy Worker 沒有收到第一個 prompt，Herdr 回 ok 但 pane 是空的，task 一直等到逾時
 
-更新日期：2026-11-13。狀態：待調查（現象已觀察；根因未確認；2026-11-12 與 2026-11-13 三種重現嘗試共 28 次有效嘗試都沒有重現，見「重現嘗試」）。
+更新日期：2026-12-11。狀態：待調查（現象已觀察；根因未確認；2026-11-12 與 2026-11-13 三種重現嘗試共 28 次有效嘗試都沒有重現，見「重現嘗試」）。
+
+2026-12-11 的本機 agy Lead 也出現 prompt 未進輸入框的症狀，該次記錄顯示 prompt 在介面繪出前就已派送，見 [ISSUE-253](#issue-253agy-輸入框未繪出即收到第一個-prompt任務停在派送事件)。後續冷啟動實測沒有重現 `idle` 但介面尚未繪出的窗口。本案 Herdr 回 ok，且缺少足以比對的事故紀錄，兩案是否同根因仍是推測。
 
 **使用者可見症狀：**`REQ-20261111-remote-reviewer-live` 的 task 內 review（`team-review-card-file`，本機 agy Worker，pane `w6B:p4`）：07:03:37Z `role_assigned`、07:03:38.080Z `turn_dispatched`，bridge console 印出 `agent.prompt prompt+wait target=w6B:p4 chars=7266 ts=1794380618480`，**沒有任何錯誤**。之後 agy 的 pane 一直是剛啟動的歡迎畫面、輸入框是空的，Herdr 的 `agent explain` 說 `state: idle`，沒有 `hook Stop`；task 的最後一個事件就是那次 `turn_dispatched`，到 07:14:48Z 仍沒有變化（約 11 分鐘）。bridge 會等到單一回合上限（30 分鐘）才會判逾時。
 

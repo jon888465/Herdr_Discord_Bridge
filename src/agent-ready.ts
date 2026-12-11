@@ -2,6 +2,7 @@
 // `agent.start` 回來時 Agent 常常還在初始化（實測：codex 啟動後先是 working），不能一看到不是 idle 就放棄。
 
 import type { AgentStartPort } from "./agent-start.js";
+import { stripAnsi } from "./format.js";
 import type { AgentRecord } from "./types.js";
 import { hasAgentSession, sameAgentSession } from "./response-stream.js";
 import { matchUpdatePrompt } from "./update-prompts.js";
@@ -14,7 +15,7 @@ export interface ReadyDeps {
   /** 送出更新選單的跳過鍵後，等畫面不再是選單的上限（預設 3 秒）與重讀間隔（預設 100 毫秒）。 */
   skipConfirmMs?: number;
   skipConfirmPollMs?: number;
-  /** Optional clock and delay used only to confirm the update menu dismissal. */
+  /** 就緒輪詢與更新提示確認可共用的時鐘。 */
   now?: () => number;
   sleep?: (ms: number) => Promise<void>;
   /** 訊息裡稱呼被等的 Agent（預設 reviewer；autopick 的 Lead 用 Lead）。 */
@@ -95,20 +96,9 @@ async function skipKnownUpdate(
         Date.now() - dismissedAt < SKIP_STATUS_GRACE_MS,
     };
   }
-  const readScreen = async (): Promise<string | undefined> => {
-    const result = await deps.panePort.request("agent.read", {
-      target: paneId,
-      source: "visible",
-      lines: 80,
-    });
-    if (!result || typeof result !== "object") return undefined;
-    const record = result as { read?: { text?: unknown }; text?: unknown };
-    const text = record.read?.text ?? record.text;
-    return typeof text === "string" ? text : undefined;
-  };
   let skip: UpdateSkip | undefined;
   try {
-    const screen = await readScreen();
+    const screen = await readVisibleScreen(deps.panePort, paneId);
     const entry =
       screen === undefined ? undefined : matchUpdatePrompt(kind, screen);
     if (!entry) return { proceed: false };
@@ -152,14 +142,14 @@ async function skipKnownUpdate(
       ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
     const confirmDeadline = now() + (deps.skipConfirmMs ?? SKIP_CONFIRM_MS);
     const confirmPollMs = deps.skipConfirmPollMs ?? SKIP_CONFIRM_POLL_MS;
-    let after = await readScreen();
+    let after = await readVisibleScreen(deps.panePort, paneId);
     while (
       after !== undefined &&
       entry.match.every((text) => after!.includes(text)) &&
       now() < confirmDeadline
     ) {
       await sleep(confirmPollMs);
-      after = await readScreen();
+      after = await readVisibleScreen(deps.panePort, paneId);
     }
     // 選單要「整組字樣都還在」才算沒消失：跳過後 codex 會在頂端留下「Update available!」橫幅，
     // 只比對其中一句會把已經就緒的 Agent 誤判成還卡在選單（ISSUE-181）。
@@ -179,10 +169,33 @@ async function skipKnownUpdate(
   }
 }
 
+async function readVisibleScreen(
+  port: AgentStartPort,
+  paneId: string,
+  timeoutMs?: number,
+): Promise<string | undefined> {
+  const result = (await port.request(
+    "agent.read",
+    { target: paneId, source: "visible", lines: 80 },
+    timeoutMs === undefined ? undefined : { timeoutMs, retries: 0 },
+  )) as { read?: { text?: unknown }; text?: unknown } | undefined;
+  const text = result?.read?.text ?? result?.text;
+  return typeof text === "string" ? text : undefined;
+}
+
+/** agy 輸入列的內容（包含可能顯示的占位文字）；沒有輸入框時回傳 undefined。 */
+export function readAgyInput(screen: string): string | undefined {
+  const boxes = stripAnsi(screen).matchAll(
+    /^[ \t]*─+[ \t]*\r?\n[ \t]*>(?:[ \t]([^\r\n]*))?\r?\n[ \t]*─+[ \t]*\r?\n[ \t]*\? for shortcuts(?:[ \t]|\r?$)/gm,
+  );
+  let input: string | undefined;
+  for (const box of boxes) input = (box[1] ?? "").trim();
+  return input;
+}
+
 /**
  * ISSUE-079：`agent.start` 回來時 Agent 常常還在初始化（實測：codex 啟動後先是 working），不能一看到不是 idle
- * 就放棄。已經 idle 就直接用；blocked 只嘗試跳過已知更新提示，其餘保持原失敗；其他狀態輪詢到 idle、blocked、
- * pane 消失或逾時為止。
+ * 就放棄。agy 到 idle 後還需確認輸入框；blocked 只嘗試跳過已知更新提示，其餘保持原失敗。
  */
 export async function waitUntilReady(
   deps: ReadyDeps,
@@ -199,28 +212,52 @@ export async function waitUntilReady(
     current.terminal_id === pane.terminalId &&
     current.workspace_id === started.workspace_id &&
     (!current.agent || current.agent === (deps.expectedKind ?? started.agent));
-  const isReady = (current: AgentRecord) =>
-    current.agent_status === "idle" &&
-    (!deps.expectedKind || current.agent === deps.expectedKind);
+  const timeout = deps.readyTimeoutMs ?? READY_TIMEOUT_MS;
+  const poll = deps.readyPollMs ?? READY_POLL_MS;
+  const expectsAgy = (deps.expectedKind ?? started.agent) === "agy";
+  const now = (expectsAgy ? deps.now : undefined) ?? Date.now;
+  const sleep =
+    (expectsAgy ? deps.sleep : undefined) ??
+    ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+  let deadline = expectsAgy ? now() + timeout : 0;
+  const isReady = async (current: AgentRecord) => {
+    if (
+      current.agent_status !== "idle" ||
+      (deps.expectedKind && current.agent !== deps.expectedKind)
+    )
+      return false;
+    if (current.agent !== "agy") return true;
+    const remaining = deadline - now();
+    if (remaining <= 0) return false;
+    try {
+      const screen = await readVisibleScreen(
+        deps.panePort,
+        pane.paneId,
+        remaining,
+      );
+      return (
+        screen !== undefined &&
+        now() < deadline &&
+        readAgyInput(screen) !== undefined
+      );
+    } catch {
+      return false;
+    }
+  };
   if (!identityMatches(agent))
     return { ok: false, reason: `${role} 啟動身分與要求不符` };
-  if (isReady(agent)) return { ok: true, agent };
+  if (await isReady(agent)) return { ok: true, agent };
   if (agent.agent_status === "blocked") {
     const handled = await skipKnownUpdate(deps, agent);
     updateSkip = handled.skip ?? updateSkip;
     if (!handled.proceed)
       return withSkip({ ok: false as const, reason: blockedAtStart(role) });
   }
-  const timeout = deps.readyTimeoutMs ?? READY_TIMEOUT_MS;
-  const poll = deps.readyPollMs ?? READY_POLL_MS;
-  const deadline = Date.now() + timeout;
-  for (;;) {
-    if (Date.now() >= deadline)
-      return withSkip({
-        ok: false as const,
-        reason: `${role} 在 ${Math.round(timeout / 1000)} 秒內沒有就緒（狀態 ${agent.agent_status}）`,
-      });
-    await new Promise((resolve) => setTimeout(resolve, poll));
+  // 保留其他 CLI 在處理初始更新提示後才起算就緒等待的行為。
+  if (!expectsAgy) deadline = now() + timeout;
+  while (now() < deadline) {
+    await sleep(expectsAgy ? Math.min(poll, deadline - now()) : poll);
+    if (expectsAgy && now() >= deadline) break;
     let listed: AgentRecord[];
     try {
       listed = await deps.panePort.listAgentsWithWorkspaceNames();
@@ -242,7 +279,7 @@ export async function waitUntilReady(
     if (!identityMatches(current))
       return withSkip({ ok: false as const, reason: `${role} 啟動身分已改變` });
     agent = current;
-    if (isReady(agent)) return withSkip({ ok: true as const, agent });
+    if (await isReady(agent)) return withSkip({ ok: true as const, agent });
     if (agent.agent_status === "blocked") {
       const handled = await skipKnownUpdate(deps, agent);
       updateSkip = handled.skip ?? updateSkip;
@@ -250,4 +287,8 @@ export async function waitUntilReady(
         return withSkip({ ok: false as const, reason: blockedAtStart(role) });
     }
   }
+  return withSkip({
+    ok: false as const,
+    reason: `${role} 在 ${Math.round(timeout / 1000)} 秒內沒有就緒（狀態 ${agent.agent_status}）`,
+  });
 }
