@@ -147,7 +147,46 @@ agent 自己的登入憑證（例如 agy 的 OAuth 憑證）存放在 pod 的持
 - 另有 symlink 跟隨與「token 在 CLI 程序記憶體內」等漏洞。
 - 有效的限制必須在作業系統層、涵蓋所有執行路徑（內建工具、shell 與其子行程）：Landlock／seccomp 之類讓 shell 及子行程讀不到憑證（但 CLI 本身要讀得到，需要 CLI 能把 shell 包進另一個受限沙盒，目前沒有現成設定），或讓執行指令的行程用不同 uid／不同容器（即上面的 A／B 拆分），由檔案權限直接擋住。工具層目錄限制只能減少「順手讀到」，擋不住被誘導的刻意讀取。
 
-**評估：**能明顯縮小「被誘導的 shell 指令偷 token」這條路，對 codex 最有效，但無法完全隔離憑證；投入不小（wrapper、共用卷、兩套 pod 設定）。建議先做成本最低的緩解（pod 的 agent 改用專用帳號、bridge 輸出遮蔽，見上節），之後若要再收緊，先針對 codex-pod 做「shell 轉送到執行 pod」的原型，並查證 agy、claude 的內建檔案工具能否限制範圍。
+**評估（2026-12-10 實測後已改判，見下節：改建議同一個 pod 內的 AppArmor exec 轉換）：**能明顯縮小「被誘導的 shell 指令偷 token」這條路，對 codex 最有效，但無法完全隔離憑證；投入不小（wrapper、共用卷、兩套 pod 設定）。建議先做成本最低的緩解（pod 的 agent 改用專用帳號、bridge 輸出遮蔽，見上節），之後若要再收緊，先針對 codex-pod 做「shell 轉送到執行 pod」的原型，並查證 agy、claude 的內建檔案工具能否限制範圍。
+
+### 同一個 pod 內隔離憑證的實測（2026-12-10）
+
+目標：agent CLI 本身讀得到登入憑證，但它開出來的 shell 與所有子行程讀不到。經兩張唯讀調查卡（REQ-20261210-pod-cred-isolation-probe、REQ-20261210-cli-shell-probe）與一次臨時 pod 實測，結果如下。
+
+**核心支援（實測，agy-pod 與 codex-pod 相同）：**kernel 7.0，AppArmor 已啟用，Landlock 可用（ABI 8，非特權即可套用）。
+
+**各 CLI 怎麼開 shell、內建工具在哪裡執行：**
+
+| CLI | 決定 shell 的方式 | 內建讀寫檔工具 | 繞過 shell wrapper 的路徑 |
+|---|---|---|---|
+| claude | `SHELL` 環境變數，檔名須是可辨識的 shell 名稱，否則默默退回預設 shell（實測） | `Read` 在 CLI 行程內執行（實測） | 內建 Read／Edit／Grep 等工具 |
+| agy | 從 `PATH` 找 `bash`；只改 `SHELL` 或 passwd 無效（實測） | `read_file` 在 CLI 行程內執行（實測） | 內建工具；直接呼叫 `/bin/sh` 或絕對路徑時攔不到（推測） |
+| codex | passwd 的 shell 欄位，不看 `SHELL`（讀碼） | 沒有通用讀檔工具；`apply_patch`、`view_image` 在行程內讀寫檔（讀碼） | 模型在 `exec_command` 帶 `shell: "/bin/sh"`、`"sh"` 或任何無法辨識的字串時，改用 `/bin/sh` 等，繞過 passwd 指定的 wrapper（讀碼） |
+
+**Landlock shell wrapper（實測可行，但會被繞過）：**把 shell 換成先以 Landlock 限制自己再 exec 真 shell 的 wrapper。實測受限的子 shell 讀憑證目錄得到 `Permission denied`，用 symlink 繞到 `/tmp` 也一樣；也讀不到 CLI 的 `/proc/<pid>/{environ,mem}`。`node`、`git`、`npm` 照常可用，但因為 `/usr/local/bin/{node,npm,codex,agy}` 都指向 `~/.local/` 底下，白名單要逐一放行 `~/.local`、`~/.npm`，不能放行整個家目錄。問題是 wrapper 只在 CLI「選中」它當 shell 時才生效，上表的繞過路徑都會漏掉。
+
+**AppArmor exec 轉換（臨時 pod 實測可行，沒有繞過問題）：**容器 profile 以 containerd 預設 profile 為底並拒讀假憑證目錄；假 CLI 的執行檔以 `Px` 轉到可讀憑證的 CLI profile，CLI profile 對它 exec 的任何程式再以 `Px` 轉回容器 profile。以 pod 直接啟動的行程實測：
+
+- CLI 以 bash 內建指令在行程內讀假憑證：成功（模擬內建讀檔工具）。
+- `/bin/sh -c cat`、`/bin/bash -c cat`、`dash -c cat`、直接 `cat`：全部 `Permission denied`，子行程標籤切回容器 profile。
+- 子行程讀 CLI 的 `/proc/<pid>/environ`、`mem`：`Permission denied`。
+- CLI 對子行程送 `kill`：成功。
+
+限制是在 exec 當下由 kernel 套用，不管 CLI 怎麼選 shell、用不用絕對路徑都逃不掉，因此也涵蓋 codex 的 `/bin/sh` 繞過。需要 host 的 root 以 `apparmor_parser` 載入 profile，pod 用 `securityContext.appArmorProfile: Localhost` 指定，並重建 pod。測試用 profile 是依 containerd 預設 profile 重寫的，不是從 host 上實際執行中的那份複製；套到正式 pod 前要先對照。
+
+**順帶確認 ISSUE-250 的機制：**同一個測試改由 `kubectl exec` 執行時，標籤被疊成 `…//&unconfined`，憑證與 `/proc` 照樣擋得住，但 **CLI 對子行程的 `kill` 失敗**；由 pod 直接啟動、沒有疊加時 `kill` 正常。正式環境的 agent 必須由啟動腳本帶起（agy-pod 目前即如此），不能從 exec／ssh session 啟動。
+
+**三種做法都擋不住的：**CLI 內建的讀寫檔工具與 CLI 同一個行程，CLI 必須讀得到 token，這些工具也就讀得到；token 也在 CLI 的記憶體裡。要連這一層都擋，只能讓 token 不在 CLI 讀得到的檔案系統裡（由 proxy 持有並注入；訂閱制 OAuth 能否這樣做未查證）。
+
+**結論與比較：**
+
+| 做法 | shell 及子行程讀憑證 | 繞過路徑 | 內建讀檔工具 | 成本 |
+|---|---|---|---|---|
+| Landlock shell wrapper | 擋得住（實測） | 有（codex `/bin/sh`、agy 絕對路徑） | 擋不住 | 低，不需 host root |
+| AppArmor exec 轉換 | 擋得住（實測） | 沒有（exec 時由 kernel 套用） | 擋不住 | 中，需 host root 與重建 pod |
+| A／B 兩個 pod | 擋得住（推測） | 有：轉送同樣是在「選 shell」這一層，與 Landlock wrapper 有一樣的繞過路徑，除非 A pod 內完全沒有其他可執行的 shell | 擋不住（A pod 持有 token） | 高：wrapper、共用卷、兩套 pod，且要處理 ISSUE-250 的信號問題 |
+
+A／B 拆分與 AppArmor 的防護上限相同（都擋不住內建工具），但繞過路徑更多、成本更高，**不再建議**；同一個 pod 內的 AppArmor exec 轉換是目前最好的選項。下一步：為 agy-pod 寫專用 profile（只有真正的 agy 執行檔讀得到 `~/.gemini/antigravity-cli`），驗證 agy 本身、hook 與 Herdr pane 狀態照常，且 `run_command` 讀不到 token；需要修改 agy-pod 的 Deployment 並重建 pod。
 
 ### agy-pod 已套用 AppArmor 憑證隔離（2026-12-11）
 
