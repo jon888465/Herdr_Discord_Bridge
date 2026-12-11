@@ -2,13 +2,13 @@
 
 ## ISSUE-259：pod 只有 1 核時 `npm test` 一次只跑一個測試檔，完整測試約 14 分鐘
 
-2026-12-11。狀態：**已修正、待驗收**（原始碼、build、本機 macOS 自動化測試完成；尚未在 pod 上以 `limits.cpu` 1 或 2 實測，也未部署或重啟任何 bridge）。
+2026-12-11。狀態：**已修正、待驗收**（原始碼、build、本機 macOS 自動化測試完成；尚未在 pod 上實測，也未部署或重啟任何 bridge）。
 
 **使用者可見症狀：**pod（codex-pod、agy-pod）上 `npm test` 很慢：約 843 秒；本機 macOS 約 212 秒。
 
 **預期行為：**即使只有 1–2 核，也能同時跑兩個測試檔；本機 4 核維持 3 個。
 
-**已確認根因（2026-12-11 量測與 Node 行為）：**原 `test` 指令是 `npm run build && node --test dist/test/*.test.js`。Node 測試執行器預設平行數是 `os.availableParallelism() - 1`（至少 1）。pod 的 k8s `limits.cpu` 為 1，Node 讀到 1 核，只能一次跑一個檔案；即使日後放寬到 2 核，「2 減 1」仍是 1。pod 的 `limits.cpu` 在 repo 外，由使用者另行處理，本 issue 不處理。
+**已確認根因（2026-12-11 量測與 Node 行為）：**原 `test` 指令是 `npm run build && node --test dist/test/*.test.js`。Node 測試執行器預設平行數是 `os.availableParallelism() - 1`（至少 1）。pod 上 Node 讀到的可用核心數（`availableParallelism()`）為 1，只能一次跑一個檔案；即使日後可用核心數變成 2，「2 減 1」仍是 1。pod 的 CPU 上限屬於 repo 外的部署設定，由使用者另行處理，本 issue 不處理。
 
 **量測（2026-12-11，修正前，環境為執行者提供）：**
 - 本機 macOS 4 核：同時 3 個檔案，2,705 項測試，耗時加總約 568 秒，實際約 212 秒。
@@ -30,7 +30,7 @@
 - 這些是在同一台機器上依序執行的單次量測（不是平均），且前面有一次因我重複啟動而重疊的執行已捨棄、重跑。
 
 **未驗證／下一步：**
-- 在 pod 上以 `limits.cpu` 1 實跑 `npm test`，確認實際平行數為 2 與耗時，並確認 1 核同時跑兩個檔案不會讓逾時型測試失敗（ISSUE-247 已有逾時類失敗的紀錄）。
+- 在 pod 上（Node 讀到 1 核）實跑 `npm test`，確認實際平行數為 2 與耗時，並確認 1 核同時跑兩個檔案不會讓逾時型測試失敗（ISSUE-247 已有逾時類失敗的紀錄）。
 - 預設平行數與 `package.json` 修改屬敏感路徑，merge 若被擋由人決定。
 
 ## ISSUE-258：沒有 Discord bot token，bridge 無法啟動（需要「無 Discord 模式」）
