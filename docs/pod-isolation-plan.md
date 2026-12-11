@@ -351,6 +351,11 @@ agent 與 bridge 若以同一個身分跑在同一台機器，agent 讀得到 `p
 - 各種 agent 的 skill 位置與格式、是否有「信任子資料夾」之類的限制。
 - agent 登入憑證的外部注入或更小範圍憑證是否可行。
 - 預建映像與長駐 pod 自動恢復（herdr server 自動啟動）的做法。
+  - **第一筆實機證據（2026-12-11，pod 所在主機重開機一次）：**主機重開機前確認 bridge 沒有進行中的遠端任務（`active-streams.json` 為空、沒有執行中的 Team 任務）。重開機後 codex-pod、agy-pod 都由部署定義裡的啟動腳本自動恢復，沒有人工介入：herdr server 以 agent 身分自動啟動，`herdr pane list` 正常回應，bridge 的 `machine-status.json` 兩台都回到 `connected`。從 pod 重新啟動到 bridge 恢復連線約 4 分鐘。
+  - **期間 bridge 顯示 `unreachable` 的原因：**bridge 經 ssh 連進 pod 時使用的 sshd 設定 `/etc/hdb-sshd/sshd_config`，由啟動腳本在 apt 安裝（含 `openssh-server`）之後才產生；在那之前 ssh 會因找不到 `sshd` 或設定檔而失敗。設定檔產生後，bridge 自動回到 `connected`。
+  - **agy-pod 首次 apt 連不上 egress proxy：**啟動 log 出現連不上 egress proxy、抓不到套件索引的錯誤，推測是 proxy pod 比 agy-pod 晚就緒；啟動腳本既有的 apt 重試（最多 5 次）接手，sshd 等套件最後都裝好。
+  - **重開機後原本的 agent session 會結束：**codex-pod 上原本閒置的 codex session 不會保留，herdr 還原的 pane 只剩 shell；之後 bridge 派工會開新 session。這是預期行為，但代表重開機前未完成的遠端工作會中斷。
+  - **仍未驗證：**這只是一個樣本；沒有測試 bridge 在恢復期間收到派工的行為，也沒有預建映像（恢復時間主要花在每次重新安裝套件）。
 - DeerFlow 的 Provisioner Setup Guide、`SECURITY.md`、compose 檔與 `config.example.yaml` 尚未讀取；其文件對「CLI 憑證目錄是否預設掛載」前後自相矛盾，未核實。
 
 ## 後續
