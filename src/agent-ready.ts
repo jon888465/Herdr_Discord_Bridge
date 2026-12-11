@@ -186,10 +186,10 @@ async function readVisibleScreen(
 /** agy 輸入列的內容（包含可能顯示的占位文字）；沒有輸入框時回傳 undefined。 */
 export function readAgyInput(screen: string): string | undefined {
   const boxes = stripAnsi(screen).matchAll(
-    /^[ \t]*─+[ \t]*\r?\n[ \t]*> ([^\r\n]*)\r?\n[ \t]*─+[ \t]*\r?\n[ \t]*\? for shortcuts(?:[ \t]|\r?$)/gm,
+    /^[ \t]*─+[ \t]*\r?\n[ \t]*>(?:[ \t]([^\r\n]*))?\r?\n[ \t]*─+[ \t]*\r?\n[ \t]*\? for shortcuts(?:[ \t]|\r?$)/gm,
   );
   let input: string | undefined;
-  for (const box of boxes) input = box[1]?.trim();
+  for (const box of boxes) input = (box[1] ?? "").trim();
   return input;
 }
 
