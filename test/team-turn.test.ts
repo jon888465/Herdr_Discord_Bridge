@@ -815,6 +815,201 @@ for (const outcome of ["ok", "undefined", "stalled"]) {
   });
 }
 
+for (const scenario of [
+  "idle",
+  "visible-echo",
+  "claude-idle",
+  "codex-idle",
+  "pi-idle",
+  "prompt-in-input",
+  "working",
+  "blocked",
+  "report",
+  "working-then-report",
+  "marker",
+  "hook",
+]) {
+  test(`ISSUE-253 stalled 後依觀察證據處理回合（${scenario}）`, async () => {
+    const clock = retryClock();
+    const otherAgent = scenario.endsWith("-idle")
+      ? scenario.replace("-idle", "")
+      : undefined;
+    const agent = otherAgent ? { ...base, agent: otherAgent } : base;
+    const status = scenario.startsWith("working")
+      ? "working"
+      : scenario === "blocked"
+        ? "blocked"
+        : "idle";
+    const port = fakePort([{ ...agent, agent_status: status }, agent]);
+    const wait = port.waitAgent;
+    port.waitAgent = (target, until, timeout) => {
+      // 只有 agy 才在 stalled 後額外等 working；其他 Agent 與 b4721cb 相同。
+      if (clock.now() === 100)
+        assert.equal(until?.includes("working"), otherAgent === undefined);
+      return wait(target, until, timeout);
+    };
+    const send = port.promptAgent;
+    const report = port.readAgent;
+    const emptyInput = otherAgent
+      ? "❯ Ask anything"
+      : [
+          "Antigravity CLI",
+          "────────────────────────────",
+          "> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)",
+          "────────────────────────────",
+          "  ? for shortcuts          auto · Orchestrator",
+        ].join("\n");
+    let prompt = "";
+    let calls = 0;
+    port.promptAgent = async () => assert.fail("stalled 不得重送");
+    port.promptAgentAndWait = async (target, text) => {
+      calls++;
+      prompt = text;
+      await send(target, text);
+      await clock.sleep(100);
+      throw new HerdrError("agent.prompt", "agent_prompt_stalled", "stalled");
+    };
+    port.readAgent = async (target, source, lines) => {
+      if (!prompt) return emptyInput;
+      const reportAt = scenario === "report" ? 300 : 400;
+      if (scenario.endsWith("report") && clock.now() >= reportAt)
+        return report(target, source, lines);
+      if (scenario === "prompt-in-input" && source === "visible") {
+        const nonce = prompt.match(/BRIDGE_BEGIN_([a-f0-9]+)/)![1];
+        return emptyInput.replace(/^> .*$/m, `> ${nonce}`);
+      }
+      if (scenario === "marker" && clock.now() === 100 && source === "recent")
+        return prompt.match(/BRIDGE_BEGIN_[a-f0-9]+/)![0];
+      if (
+        source === "recent_unwrapped" ||
+        (source === "visible" && scenario === "visible-echo")
+      )
+        return `${prompt}\n${emptyInput}`;
+      return emptyInput;
+    };
+    const claudeIdle = otherAgent !== undefined;
+    let blockedCalls = 0;
+    const result = runTeamTurn(
+      agent,
+      "plan",
+      port,
+      claudeIdle ? 120_000 : 600,
+      20,
+      {
+        promptRetry: claudeIdle ? { clock } : { clock, stallFailMs: 250 },
+        ...(scenario === "hook"
+          ? { hookFinal: () => (clock.now() === 100 ? "已收到" : undefined) }
+          : {}),
+      },
+      scenario === "blocked"
+        ? () => {
+            blockedCalls++;
+          }
+        : undefined,
+    );
+    if (claudeIdle) {
+      // claude／codex／pi：stalled 後不提早失敗，照舊等到回合期限。
+      await assert.rejects(result, isTurnDeadlineError);
+      assert.equal(clock.now(), 120_000);
+    } else if (scenario === "idle" || scenario === "visible-echo") {
+      await assert.rejects(result, (error: unknown) => {
+        assert.match(
+          String(error),
+          /prompt 沒有進入輸入框：agent_prompt_stalled.*已送出的 prompt 不會重送/,
+        );
+        assert.equal(isTurnDeadlineError(error), false);
+        return true;
+      });
+      assert.equal(clock.now(), 350);
+    } else if (scenario.endsWith("report")) {
+      assert.equal((await result).state, "done");
+      assert.equal(clock.now(), scenario === "report" ? 300 : 400);
+    } else {
+      await assert.rejects(result, isTurnDeadlineError);
+      assert.equal(clock.now(), 600);
+    }
+    assert.equal(calls, 1);
+    assert.equal(blockedCalls, scenario === "blocked" ? 1 : 0);
+  });
+}
+
+test("ISSUE-253 提早失敗訊息的秒數取自 stallFailMs，不寫死 60 秒", async () => {
+  const clock = retryClock();
+  const port = fakePort([{ ...base, agent_status: "idle" }, base]);
+  port.promptAgent = async () => assert.fail("stalled 不得重送");
+  port.promptAgentAndWait = async () => {
+    await clock.sleep(100);
+    throw new HerdrError("agent.prompt", "agent_prompt_stalled", "stalled");
+  };
+  port.readAgent = async () =>
+    [
+      "Antigravity CLI",
+      "────────────────────────────",
+      "> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)",
+      "────────────────────────────",
+      "  ? for shortcuts          auto · Orchestrator",
+    ].join("\n");
+  await assert.rejects(
+    runTeamTurn(base, "plan", port, 20_000, 20, {
+      promptRetry: { clock, stallFailMs: 3_000 },
+    }),
+    (error: unknown) => {
+      const text = String(error);
+      assert.match(text, /agent_prompt_stalled 後 3 秒內/);
+      assert.doesNotMatch(text, /60 秒/);
+      assert.doesNotMatch(
+        text,
+        /^Error: Timed out waiting for current response/,
+      );
+      assert.equal(isTurnDeadlineError(error), false);
+      return true;
+    },
+  );
+});
+
+test("ISSUE-253 stalled 後有本回合的 transcript 就繼續等待報告", async (t) => {
+  const clock = retryClock();
+  const agent = { ...base, agent: "codex" };
+  const home = mkdtempSync(join(tmpdir(), "codex-stalled-"));
+  const previous = process.env.CODEX_HOME;
+  process.env.CODEX_HOME = home;
+  t.after(() => {
+    if (previous === undefined) delete process.env.CODEX_HOME;
+    else process.env.CODEX_HOME = previous;
+    rmSync(home, { recursive: true, force: true });
+  });
+  const day = join(home, "sessions", "2026", "12", "11");
+  mkdirSync(day, { recursive: true });
+  const file = join(
+    day,
+    "rollout-2026-12-11T10-00-00-01a1a9e0-0000-7000-8000-000000000253.jsonl",
+  );
+  const event = (payload: object) =>
+    JSON.stringify({ type: "event_msg", payload }) + "\n";
+  const port = fakePort([agent]);
+  let calls = 0;
+  port.promptAgent = async () => assert.fail("stalled 不得重送");
+  port.promptAgentAndWait = async (_target, prompt) => {
+    calls++;
+    await clock.sleep(100);
+    writeFileSync(
+      file,
+      event({ type: "task_started", turn_id: "t1" }) +
+        event({ type: "user_message", message: prompt }),
+    );
+    throw new HerdrError("agent.prompt", "agent_prompt_stalled", "stalled");
+  };
+  port.readAgent = async () => "› Ask Codex to do anything";
+  await assert.rejects(
+    runTeamTurn(agent, "plan", port, 600, 20, {
+      promptRetry: { clock, stallFailMs: 250 },
+    }),
+    isTurnDeadlineError,
+  );
+  assert.equal(clock.now(), 600);
+  assert.equal(calls, 1);
+});
+
 test("ISSUE-137 abort during retry sleep prevents another dispatch", async () => {
   const port = fakePort([base]);
   const controller = new AbortController();
@@ -1623,7 +1818,11 @@ updated: 2026-12-07
 }
 
 // ISSUE-242：Stop 事件帶非 stop 的停止原因且沒有報告框時，立即失敗。
-const piAgent: AgentRecord = { ...base, agent: "pi", agent_session: { kind: "path", value: "pi-s" } };
+const piAgent: AgentRecord = {
+  ...base,
+  agent: "pi",
+  agent_session: { kind: "path", value: "pi-s" },
+};
 
 async function stoppedTurn(
   events: InstanceType<typeof import("../src/hook-events.js").HookEventStore>,
@@ -1647,7 +1846,11 @@ async function stoppedTurn(
   return { ...outcome, prompts };
 }
 
-const stop = (extra: { message?: string; stopReason?: string; sessionId?: string }) => ({
+const stop = (extra: {
+  message?: string;
+  stopReason?: string;
+  sessionId?: string;
+}) => ({
   event: "Stop" as const,
   sessionId: "pi-s",
   paneId: base.pane_id,
@@ -1665,7 +1868,10 @@ test("ISSUE-242 a non-stop reason fails the turn at once, not as a deadline, wit
       events.record(stop({ stopReason: "length" })),
     );
     assert.ok(isTurnStoppedError(error), String(error));
-    assert.match(error.message, /completed without a report \(stop reason: length\)/);
+    assert.match(
+      error.message,
+      /completed without a report \(stop reason: length\)/,
+    );
     assert.equal(isTurnDeadlineError(error), false);
     assert.equal(prompts.length, 1);
     assert.ok(Date.now() - started < 3_000);
@@ -1688,12 +1894,14 @@ for (const arrival of ["during grace", "before resend dispatch"] as const) {
             ...clock,
             sleep: async (ms) => {
               await clock.sleep(ms);
-              if (arrival === "during grace" && clock.now() >= 100) recordStop();
+              if (arrival === "during grace" && clock.now() >= 100)
+                recordStop();
             },
           },
         },
         beforePromptAttempt: () => {
-          if (arrival === "before resend dispatch" && prompts.length) recordStop();
+          if (arrival === "before resend dispatch" && prompts.length)
+            recordStop();
         },
       }),
       /completed without a report \(stop reason: length\)/,
@@ -1705,8 +1913,16 @@ for (const arrival of ["during grace", "before resend dispatch"] as const) {
 test("ISSUE-242 a paired report frame wins over the stop reason, from the hook or the screen", async () => {
   const { HookEventStore } = await import("../src/hook-events.js");
   let events = new HookEventStore();
-  const fromHook = await stoppedTurn(events, () => "", (prompt) =>
-    events.record(stop({ stopReason: "length", message: framedBy(prompt, "hook report") })),
+  const fromHook = await stoppedTurn(
+    events,
+    () => "",
+    (prompt) =>
+      events.record(
+        stop({
+          stopReason: "length",
+          message: framedBy(prompt, "hook report"),
+        }),
+      ),
   );
   assert.equal(fromHook.result?.text, "hook report");
   events = new HookEventStore();
@@ -1722,15 +1938,20 @@ test("ISSUE-242 uses a paired hook report arriving during an empty screen read",
   const { HookEventStore } = await import("../src/hook-events.js");
   const { createTurnHookFinal } = await import("../src/turn-hook-final.js");
   const events = new HookEventStore();
-  const { port, prompts } = resendPort((_n, sent) => framedBy(sent[0]!, ""), piAgent);
+  const { port, prompts } = resendPort(
+    (_n, sent) => framedBy(sent[0]!, ""),
+    piAgent,
+  );
   const readAgent = port.readAgent;
   port.readAgent = async (target, source, lines) => {
     const output = await readAgent(target, source, lines);
     if (prompts.length && source === "recent_unwrapped") {
-      events.record(stop({
-        stopReason: "length",
-        message: framedBy(prompts[0]!, "late hook report"),
-      }));
+      events.record(
+        stop({
+          stopReason: "length",
+          message: framedBy(prompts[0]!, "late hook report"),
+        }),
+      );
     }
     return output;
   };
@@ -1792,13 +2013,20 @@ test("ISSUE-242 uses another screen source when Stop arrives during resend prepa
 test("ISSUE-242 older events, other sessions and events without a stop reason change nothing", async () => {
   const { HookEventStore } = await import("../src/hook-events.js");
   const cases = [
-    (events: InstanceType<typeof HookEventStore>) => events.record(stop({ stopReason: "length" }), Date.now() - 60_000),
-    (events: InstanceType<typeof HookEventStore>) => events.record(stop({ stopReason: "length", sessionId: "other" })),
+    (events: InstanceType<typeof HookEventStore>) =>
+      events.record(stop({ stopReason: "length" }), Date.now() - 60_000),
+    (events: InstanceType<typeof HookEventStore>) =>
+      events.record(stop({ stopReason: "length", sessionId: "other" })),
     (events: InstanceType<typeof HookEventStore>) => events.record(stop({})),
   ];
   for (const record of cases) {
     const events = new HookEventStore();
-    const { error } = await stoppedTurn(events, () => "", () => record(events), 300);
+    const { error } = await stoppedTurn(
+      events,
+      () => "",
+      () => record(events),
+      300,
+    );
     assert.ok(error && isTurnDeadlineError(error), String(error));
   }
 });
@@ -1806,7 +2034,11 @@ test("ISSUE-242 older events, other sessions and events without a stop reason ch
 for (const [name, final, expected] of [
   ["an empty paired frame", (p: string) => outside(p), undefined],
   ["unframed text", () => "partial text", undefined],
-  ["a usable paired frame", (p: string) => framedBy(p, "rollout report"), "rollout report"],
+  [
+    "a usable paired frame",
+    (p: string) => framedBy(p, "rollout report"),
+    "rollout report",
+  ],
 ] as const) {
   test(`ISSUE-242 a completed transcript with ${name} and a non-stop reason`, async () => {
     const { HookEventStore } = await import("../src/hook-events.js");
@@ -1816,7 +2048,11 @@ for (const [name, final, expected] of [
     const previous = process.env.CODEX_HOME;
     process.env.CODEX_HOME = home;
     const id = "01a1a9e0-0000-7000-8000-000000000242";
-    const codex: AgentRecord = { ...base, agent: "codex", agent_session: session(id) };
+    const codex: AgentRecord = {
+      ...base,
+      agent: "codex",
+      agent_session: session(id),
+    };
     const day = join(home, "sessions", "2026", "12", "08");
     mkdirSync(day, { recursive: true });
     const file = join(day, `rollout-2026-12-08T10-00-00-${id}.jsonl`);
@@ -1832,7 +2068,11 @@ for (const [name, final, expected] of [
         file,
         event({ type: "task_started", turn_id: "t1" }) +
           event({ type: "user_message", message: text }) +
-          event({ type: "agent_message", phase: "final_answer", message: final(text) }) +
+          event({
+            type: "agent_message",
+            phase: "final_answer",
+            message: final(text),
+          }) +
           event({ type: "task_complete", turn_id: "t1" }),
       );
       events.record(stop({ stopReason: "length", sessionId: id }));
@@ -1861,8 +2101,16 @@ test("ISSUE-242 a hook message without its opening marker is not a report when t
   const { HookEventStore } = await import("../src/hook-events.js");
   const { isTurnStoppedError } = await import("../src/team-turn.js");
   const events = new HookEventStore();
-  const { error } = await stoppedTurn(events, () => "", (prompt) =>
-    events.record(stop({ stopReason: "length", message: `partial\n${markers(prompt).end}` })),
+  const { error } = await stoppedTurn(
+    events,
+    () => "",
+    (prompt) =>
+      events.record(
+        stop({
+          stopReason: "length",
+          message: `partial\n${markers(prompt).end}`,
+        }),
+      ),
   );
   assert.ok(isTurnStoppedError(error), String(error));
 });

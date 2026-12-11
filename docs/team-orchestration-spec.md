@@ -76,7 +76,7 @@ Profile pool、lazy acquire/session continuity、Lead 多輪 replanning 與本�
 
 1. Bridge 以 Discord thread 的 active Agent 作為 Lead。
 2. Lead 必須處於 `idle` 或 `done`；`working`、`blocked`、`unknown` 或 stale
-   target 不得接收新的 planning prompt。
+   target 不得接收新的 planning prompt。共用啟動就緒流程也會確認新啟動的 agy 已在可見畫面繪出輸入框（ISSUE-253）。
 3. Bridge 使用 `agent.prompt(target, planningPrompt)` 發送一次規劃請求。請求
    必須要求 bounded JSON Assignment plan，不允許 Lead 在 planning 階段修改檔案。
 4. Bridge 使用 `agent.wait(target, until=[idle, done, blocked, unknown])` 等待
@@ -122,7 +122,9 @@ partial synthesis 必須明確標示未完成工作。
 6. Worker 進入 `unknown`、pane 不存在或 bounded wait timeout 時標記 `failed`，
    不靜默改派另一個 Worker；相依 Assignment 標記 failed／skipped。Herdr
    `agent_prompt_stalled` 不代表送達失敗；不得重送 prompt，須使用本次 marker
-   繼續觀察至 timeout，再依是否取得有效 report 決定 done 或 failed。
+   繼續觀察，再依是否取得有效 report 決定 done 或 failed。首次派送 stalled 後，
+   若 agy 在 60 秒內始終只見 idle／done、沒有 hook／transcript／報告標記，且可見畫面
+   沒有本次 prompt 或 agy 輸入框為空，可在回合截止前回報失敗（ISSUE-253）。
 
 ### Timeout、重試與送達
 
