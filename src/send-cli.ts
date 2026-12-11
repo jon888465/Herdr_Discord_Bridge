@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
-import { sendRequest } from "./send-ipc.js";
+import { sendRequestAuto } from "./send-ipc.js";
 
 const USAGE = `Usage: herdr-discord-send [--file PATH]... [--stdin] [TEXT...]
 Sends text and/or files to the Discord thread mapped to this Herdr pane
@@ -41,7 +41,7 @@ async function main(): Promise<number> {
     console.error(USAGE);
     return 2;
   }
-  const response = await sendRequest({ paneId, text, files });
+  const response = await sendRequestAuto({ paneId, text, files });
   (response.ok ? console.log : console.error)(response.message);
   return response.ok ? 0 : 1;
 }

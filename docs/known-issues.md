@@ -18,7 +18,7 @@
 - `src/discord-disabled.ts`（新）：停用版 Discord 替身（不建立 discord.js Client、不登入）；送訊息類方法一律以固定訊息「bridge 未啟用 Discord」拒絕。
 - `src/main.ts`：兩個 runtime 啟動時各印一行無 Discord 提示；Herdr 照常啟動 console／card、autopick、card loop、PR／CI／merge 輪詢、流程紀錄、遠端 machine、`notify: agent:` 通知，略過白名單與 messageContent 檢查與 Stream 還原；Core 只做原有 Core 初始化（不新增 console／card 等功能），持有鎖並保持程序，SIGINT／SIGTERM 正常釋放鎖後結束。
 - `src/card-notify.ts`：`discord:` 通知在無 Discord 時略過，只記固定短句「Discord 未啟用，通知略過」，不呼叫 Discord、不寫 try／error 紀錄、不重試。其他 Discord 路徑（PR／CI 報告、卡片被刪除通知、格式錯誤卡片診斷、agent transition／核准恢復貼文）無 Discord 時改記 console 或略過。
-- `herdr-discord-send`：無 Discord 模式不綁定預設（每個 OS 使用者共用）的 send socket，避免先啟動的無 Discord bridge 擋住之後的 Discord bridge；只有明確設 `HERDR_DISCORD_SEND_SOCKET` 時才綁定並回「bridge 未啟用 Discord」。CLI 兩種情況都非零結束（無 socket 時回「bridge is not running (no send socket)」）。console 的 `threads`／`thread` 在路由使用前先回報 Discord 未啟用，不列出、不寫入選擇。
+- `herdr-discord-send`（r2 版本，已被 r3（F11–F14）取代，見下）：無 Discord 模式不綁定預設 send socket；只有明確設 `HERDR_DISCORD_SEND_SOCKET` 時才綁定並回停用訊息，否則 CLI 回「bridge is not running (no send socket)」。console 的 `threads`／`thread` 在路由使用前先回報 Discord 未啟用，不列出、不寫入選擇。
 - Discord 專屬核准（按鈕與 thread 回覆）明確不可用：`onApproval` 入口守衛丟「Discord 核准不可用；未放行」，不放行；無 Discord 時沒有送出核准提示，Claude PermissionRequest hook 在入口立即結束、不輸出決定（r1–r3 後修正，見下）。
 - `scripts/run.sh`：Core 前置檢查在 `discord.enabled` 為布林 false 時放行（不再因環境 token 拒絕；Core 啟動本來就清除 token 環境變數）。
 - 範例 `config.example.jsonc`、`README.md`、`README.zh-TW.md`、`SPEC.md` 已同步。
@@ -40,6 +40,28 @@
 - F8：無 Discord 模式不再綁定預設 send socket（每個 OS 使用者共用），只在明確設 `HERDR_DISCORD_SEND_SOCKET` 時綁定並回停用訊息；新增測試確認 Core 無 Discord 啟動後預設 socket 路徑仍可被後來的 server 綁定。
 - F9：console `threads`／`thread` 在無 Discord 時先於路由使用回報停用，不列出、不寫入選擇；新增測試。
 - F10：新增測試共 3 項（`test/no-discord.test.ts` 2 項、`test/console.test.ts` 1 項）；本 PR 現行 diff 共 15 個檔案之外另含上述修正與 Core 操作文件（`docs/herdr-core-runtime.md`）的 launcher／send socket 說明。修正後檢查（2026-12-09，本機 macOS，對應本修正 commit）：`npm run typecheck` 通過；`npm run lint` 通過（314 個 TypeScript 檔）；`npm test`（含 build）2642 項、2641 通過、0 失敗、1 略過。未做暫時還原確認新測試失敗（未驗證）。
+
+**review 退回 r3（F11–F14，2026-12-11，本機 macOS，未部署、未重啟）：**
+- **F11（重現）：**未設自訂 send socket 時，無 Discord 實例沒有綁任何 socket，預設 CLI 回「bridge is not running」（誤報）；同一使用者另有 Discord bridge 時 CLI 連到其 `send.sock`，訊息可能送進該實例。**修正：**無 Discord 實例改綁獨立的停用標記 `send-disabled.sock`（`src/send-ipc.ts` `disabledSendSocketPath`），預設 CLI（`sendRequestAuto`）先查標記，有回應就回報「bridge 未啟用 Discord」、非零結束、不連 `send.sock`；標記不存在才走 `send.sock`。明確設 `HERDR_DISCORD_SEND_SOCKET` 時只連該 socket，無 Discord 實例也在該路徑回報停用（行為同 r2）。**限制：**標記存在期間，預設 CLI 一律回報停用（無法知道 pane 屬於哪個實例）；要送到另一個 Discord 實例須設 `HERDR_DISCORD_SEND_SOCKET`。
+- **F12（重現）：**無 Discord 實例仍綁預設 `hooks.sock`；先啟動時後啟動的 Discord 實例綁定失敗（Hook socket unavailable），核准請求落入停用分支。**修正：**`src/main.ts` 無 Discord 實例（Herdr）不綁預設 `hooks.sock`，只在明確設 `HERDR_DISCORD_HOOK_SOCKET` 時才綁定（PermissionRequest 立即結束）；Core 本來就不綁 hook socket。Discord 實例的行為不變。
+- **F13：**`test/no-discord.test.ts` 新增 5 項：Herdr 與 Core 預設設定（以隔離 HOME、不設自訂 socket）下 CLI 退出碼 1、輸出「bridge 未啟用 Discord」、不含「not running」，且同 HOME 內的假 Discord 實例收不到任何請求；沒有無 Discord 實例時預設 CLI 仍送到 Discord 實例、都沒有時回「bridge is not running」；F12 兩種啟動順序（無 Discord 先、Discord 先）下 Discord 的 hook socket 都可用且核准請求等待並可被 `decide`，後者另確認無 Discord 實例結束後 `hooks.sock` 仍在。
+- **F14：**SPEC、README 兩份與 `docs/herdr-core-runtime.md` 同步上述行為；本分支新增內容中指「無 Discord 模式」的 ISSUE-251 引用改為 ISSUE-258（`git diff origin/main | grep -n 'ISSUE-251'` 只剩本 issue 的改號說明，main 的 ISSUE-251 遮蔽憑證內容未動）。
+- **驗證（2026-12-11，本機 macOS）：**原始碼＋`npm run build`（tsc）通過；`node --test dist/test/no-discord.test.js` 22 項全部通過。2026-12-11 本機 macOS 完整 `npm test`（含 build）2728 項、2727 通過、0 失敗、1 略過。**部署／重啟：**未做，執行中的 bridge 仍是舊程式。**實機驗收：**未做（本輪不要求）。
+
+**間歇性測試失敗紀錄（2026-12-11，本機 macOS，未部署）：**對本分支跑完整 `npm test` 出現間歇性失敗，如實記錄如下（上方「完整 `npm test` 2728 項、2727 通過」為另一次執行的結果，數字與日期不變）。
+- scope-verify 第一次 `npm test`：2728 項、2726 通過、1 失敗、1 略過。失敗為 card-fix-flow「an Agent that is still starting up is waited for, then the fix goes on」（預期 `fixed`、實際 `failed`）。
+- r2-verify-rerun-tests 第一次 `npm test`：2728 項、2725 通過、2 失敗、1 略過。失敗為「Claude terminal answers reach the shared Team turn receiver」（回合預算在首次 prompt 發送前耗盡）與「run.sh Core matrix --core」（Core status 失敗或逾時，退出碼 1、預期 0）。第二次 `npm test`：2728 項、2727 通過、0 失敗、1 略過。同輪 `node --test dist/test/card-fix-flow.test.js` 連跑 5 次皆 exit 0；`node --test dist/test/no-discord.test.js` 22 項全過。
+- 診斷（唯讀，r2-diagnose-card-fix-failure）：card-fix-flow 失敗判斷為既有的負載下時序 flaky（真實計時器加 1000 ms 就緒期限）。本分支沒改 `src/agent-ready.ts`、`src/card-fix-flow.ts`、`test/card-fix-flow.test.ts`。單檔連跑 10 次 exit 0；並行負載下 6 次中 2 次 exit 1（失敗時未保存輸出，未逐項確認是否同一項測試）。
+- **尚未確認：**診斷期間背景有並行全套測試，與 verify 同時執行，可能互相加重負載；另兩項失敗（Claude turn receiver、`run.sh Core matrix --core`）是否同屬負載造成，尚未確認。
+- 本項為既有時序風險，非本分支改動造成；根治不在本卡範圍。同類負載逾時已見於本檔「慢機器風險」表與 ISSUE-152 的 2026-11-12 紀錄（未新增 issue 編號）。
+- **待驗收／下一步：**序列化重跑 `node --test --test-concurrency=1`（避免其他測試同時執行）確認全綠；若仍有失敗，再回頭調查另兩項。本段不改變 ISSUE-258 狀態（維持「已修正、待驗收」），部署／重啟與實機驗收仍未做。
+- **序列化重跑後的後續失敗與診斷（2026-12-11，本機 macOS，未部署）：**
+  - r3-serial-verify 在沒有其他背景工作時，`node --test --test-concurrency=1` 跑 card-fix-flow、card-review-flow、no-discord 共 79 項全過；但完整 `npm test` 仍有 1 項失敗：`test/no-discord.test.ts`「scripts/run.sh --core：明確關閉放行到 Core 檢查；漏設 token 且環境有 token 仍拒絕」，`assert.equal(off.called, true)` 為 false（`dist/test/no-discord.test.js:434`）。2728 項中 2726 通過、1 失敗、1 略過。
+  - r4 診斷（唯讀）：該斷言只檢查 `run.sh --core` 在 `discord.enabled:false` 時有走到 Core status 檢查並呼叫假 `herdr-core`。本分支對 `scripts/run.sh` 只改兩處（設定解析多輸出 `disabled`、token 拒絕條件加上 `!= disabled`），沒有改 Core status、逾時、socket 或 state；`core_status()` 以 1000 ms 的 `spawnSync` 逾時呼叫 `herdr-core`，是既有行為。
+  - 診斷時實測：`node --test dist/test/no-discord.test.js` 連跑 5 次全 exit 0；完整 `npm test` 連跑 2 次皆 exit 0（2727 通過、0 失敗）；人工 CPU 負載下只跑 `run.sh --core` 相關測試 6 次皆 exit 0，無法重現。
+  - **疑似成因（推論，尚未確認）：**並行全套負載下假 `herdr-core` 啟動超過 1000 ms 被 `spawnSync` 逾時殺掉，與 r2 的「run.sh Core matrix --core」失敗訊息（Core status failed or timed out）吻合。沒有取得失敗當下的 `run.sh` 輸出，無法直接證明；r3 驗證者回報當時沒有其他測試併行，但 `npm test` 本身會並行跑多個測試檔。**根因未完全確認，不宣稱已確認。**
+  - 判斷：非本分支邏輯缺陷，屬既有的逾時敏感風險。根治（放寬 `scripts/run.sh` 約第 74 行的 1000 ms 逾時或改為環境變數可覆寫、測試失敗訊息納入 `run.sh` 輸出）不在本卡範圍，列為後續項目。
+  - **待驗收／下一步：**實機驗收未做。之後若同一測試再次失敗，請保留失敗當下 `run.sh` 的完整輸出，並重新開啟／更新此紀錄。ISSUE-258 狀態維持「已修正、待驗收」。
 
 **未驗證項目與下一步：**尚未實機驗收。驗收：在不含 token 的設定下以 `scripts/run.sh` 啟動 bridge，從 console 建一張測試卡跑到 PR，確認 `notify: agent:` 通知送達；另在 Core 實機確認無 Discord 啟動與關閉。Core 無 Discord 時沒有任何輸入管道（Core 本來就沒有 console／card），只是可啟動並持有鎖。已存在的殘留 `notify: discord:` 卡片與 thread 路由只會被略過，不會補送。無 Discord 時舊 `notify: discord:` 通知事件被記為已處理，之後重新啟用 Discord 也不會補發。
 
@@ -391,7 +413,7 @@ PR B 單獨驗證（2026-12-10，本機 macOS，以 `5891983` 為基礎）：`sr
 | `test/codex-update-startup.test.ts:112`、`:135` | 30／30 | Lead 和 pool Worker 正向案例需完成就緒等待。 |
 | `test/agent-launch.test.ts:164` | 50 | 共用啟動 fixture；起始非 idle 的案例進入實時等待，立即回傳 idle／blocked 的路徑風險較低。 |
 | `test/card-role-flow.test.ts:91` | 10 | 共用 review／fix 就緒期限；進入輪詢的案例可能在驗證身分前逾時。 |
-| `test/card-fix-flow.test.ts:103` | 60 | working → idle 正向案例需要多次輪詢，可能提前逾時；常駐 working 的案例預期逾時。 |
+| `test/card-fix-flow.test.ts` 約 :193 | 60 | working → idle 正向案例需要多次輪詢，可能提前逾時；常駐 working 的案例預期逾時。 |
 | `test/card-review-flow.test.ts:149` | 60 | 啟動等待邊界案例已用假時鐘；共用 fixture 若在其他未凍結時鐘的案例進入多次輪詢，仍可能提前逾時。 |
 | `test/card-review-wiring.test.ts:228` | 40 | 現有 fixture 直接回 idle 或 blocked，通常不進入倒數；日後加 working 路徑才會依賴此期限。 |
 | `test/agent-ready.test.ts:53` | 30 | 本卡兩個確認窗口案例用可控時鐘；持續顯示選單的其他案例仍用實時 30 ms，斷言只要求 blocked 與至少一次重讀，較慢不會使選單提早消失。 |

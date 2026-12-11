@@ -18,7 +18,7 @@
   // The real config is gitignored. Environment variables override file values.
   "discord": {
     // true（或不寫）時必須有 botToken，缺少會明確報錯。
-    // 只有布林 false 會進「無 Discord 模式」（ISSUE-251）：不登入 Discord，即使環境有 token 也不使用；
+    // 只有布林 false 會進「無 Discord 模式」（ISSUE-258）：不登入 Discord，即使環境有 token 也不使用；
     // console／card、autopick、PR／CI／merge 輪詢、遠端 machine、notify: agent: 照常，
     // notify: discord: 與 herdr-discord-send 不可用，Discord 核准不可用。Core 只做原有 Core 初始化並持有鎖。
     "enabled": true,

@@ -659,3 +659,176 @@ test("F8：無 Discord 的 Core 不綁定預設 send socket，不擋後來的 Di
   );
   stop();
 });
+
+// ---- F11／F12／F13（ISSUE-258）：預設 CLI 停用辨識與 hook socket 隔離 ----
+
+/** 不指定自訂 socket：CLI 與 bridge 都走預設路徑（以 HOME 隔離）。 */
+function runSendDefault(
+  home: string,
+): Promise<{ status: number | null; stdout: string; stderr: string }> {
+  // 非同步執行：同一程序內的假 Discord 實例要能回應。
+  return new Promise((resolve) => {
+    const child = spawn(process.execPath, [sendCli, "hello", "SECRET-BODY"], {
+      env: {
+        ...process.env,
+        HOME: home,
+        HERDR_PANE_ID: "w1:p1",
+        HERDR_DISCORD_SEND_SOCKET: "",
+      },
+    });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.on("data", (d) => (stdout += d));
+    child.stderr.on("data", (d) => (stderr += d));
+    child.on("close", (status) => resolve({ status, stdout, stderr }));
+  });
+}
+
+const defaultDir = (home: string) =>
+  path.join(home, ".config", "herdr-discord-bridge");
+
+/** 假的 Discord 實例：綁預設 send.sock 並記錄收到的請求。 */
+async function fakeDiscordSend(t: TestContext, home: string) {
+  const { startSendServer } = await import("../src/send-ipc.js");
+  const received: string[] = [];
+  const stop = await startSendServer(async (request) => {
+    received.push(request.text ?? "");
+    return { ok: true, message: "sent to discord" };
+  }, path.join(defaultDir(home), "send.sock"));
+  t.after(stop);
+  return received;
+}
+
+const isolatedEnv = (home: string) => ({
+  HOME: home,
+  HERDR_DISCORD_SEND_SOCKET: "",
+  HERDR_DISCORD_HOOK_SOCKET: "",
+});
+
+test("F13：Herdr runtime 預設設定（無自訂 socket）：CLI 非零退出並回報停用；共存的 Discord 實例收不到訊息", async (t) => {
+  const dir = tempDir(t);
+  fs.writeFileSync(
+    path.join(dir, "config.json"),
+    JSON.stringify({ discord: { enabled: false } }),
+  );
+  const home = tempDir(t, "nd-home-");
+  const socket = await fakeHerdr(t, dir);
+  const received = await fakeDiscordSend(t, home);
+  const bridge = spawnBridge(dir, {
+    HERDR_SOCKET_PATH: socket,
+    ...isolatedEnv(home),
+  });
+  t.after(() => bridge.stop());
+  await waitFor(bridge, /pane console ready/);
+  const send = await runSendDefault(home);
+  assert.equal(send.status, 1);
+  assert.match(send.stderr, /bridge 未啟用 Discord/);
+  assert.doesNotMatch(send.stderr, /not running/);
+  assert.ok(!send.stderr.includes("SECRET-BODY"));
+  assert.deepEqual(received, []);
+});
+
+test("F13：Core runtime 預設設定（無自訂 socket）：CLI 非零退出並回報停用；共存的 Discord 實例收不到訊息", async (t) => {
+  const fake = await fakeCoreServer();
+  t.after(() => fake.close());
+  const dir = path.dirname(fake.socketPath);
+  fs.writeFileSync(
+    path.join(dir, "config.json"),
+    JSON.stringify({ discord: { enabled: false } }),
+  );
+  const home = tempDir(t, "nd-home-");
+  const received = await fakeDiscordSend(t, home);
+  const bridge = spawnBridge(dir, {
+    HERDR_BRIDGE_RUNTIME: "core",
+    HC_SOCKET: fake.socketPath,
+    ...isolatedEnv(home),
+  });
+  t.after(() => bridge.stop());
+  await waitFor(bridge, /無 Discord 模式/);
+  await new Promise((resolve) => setTimeout(resolve, 500));
+  const send = await runSendDefault(home);
+  assert.equal(send.status, 1);
+  assert.match(send.stderr, /bridge 未啟用 Discord/);
+  assert.deepEqual(received, []);
+});
+
+test("F11：沒有無 Discord 實例時，預設 CLI 仍送到 Discord 實例；都沒有時回報 bridge 未運行", async (t) => {
+  const home = tempDir(t, "nd-home-");
+  const none = await runSendDefault(home);
+  assert.equal(none.status, 1);
+  assert.match(none.stderr, /bridge is not running/);
+  const received = await fakeDiscordSend(t, home);
+  const ok = await runSendDefault(home);
+  assert.equal(ok.status, 0);
+  assert.deepEqual(received, ["hello SECRET-BODY"]);
+});
+
+async function hookDeps(t: TestContext) {
+  const hooks = await import("../src/hook-events.js");
+  const log = console.log;
+  console.log = () => undefined;
+  t.after(() => {
+    console.log = log;
+  });
+  return hooks;
+}
+
+test("F12：無 Discord 先啟動、Discord 後啟動，Discord 仍取得預設 hook socket 並等待核准", async (t) => {
+  const dir = tempDir(t);
+  fs.writeFileSync(
+    path.join(dir, "config.json"),
+    JSON.stringify({ discord: { enabled: false } }),
+  );
+  const home = tempDir(t, "nd-home-");
+  const hookPath = path.join(defaultDir(home), "hooks.sock");
+  const socket = await fakeHerdr(t, dir);
+  const bridge = spawnBridge(dir, {
+    HERDR_SOCKET_PATH: socket,
+    ...isolatedEnv(home),
+  });
+  t.after(() => bridge.stop());
+  await waitFor(bridge, /pane console ready/);
+  assert.equal(fs.existsSync(hookPath), false); // 無 Discord 不佔預設 hook socket
+
+  const { startHookServer, HookEventStore, PermissionBroker } =
+    await hookDeps(t);
+  const broker = new PermissionBroker();
+  const stop = await startHookServer(new HookEventStore(), hookPath, broker);
+  t.after(stop);
+  const pending = hookRequest(hookPath);
+  await new Promise((r) => setTimeout(r, 200));
+  assert.equal(broker.has("p1"), true);
+  broker.decide("p1", "allow");
+  assert.match((await pending).output, /allow/);
+});
+
+test("F12：Discord 先啟動、無 Discord 後啟動，Discord 的 hook socket 不受影響", async (t) => {
+  const dir = tempDir(t);
+  fs.writeFileSync(
+    path.join(dir, "config.json"),
+    JSON.stringify({ discord: { enabled: false } }),
+  );
+  const home = tempDir(t, "nd-home-");
+  const hookPath = path.join(defaultDir(home), "hooks.sock");
+  const { startHookServer, HookEventStore, PermissionBroker } =
+    await hookDeps(t);
+  const broker = new PermissionBroker();
+  const stop = await startHookServer(new HookEventStore(), hookPath, broker);
+  t.after(stop);
+
+  const socket = await fakeHerdr(t, dir);
+  const bridge = spawnBridge(dir, {
+    HERDR_SOCKET_PATH: socket,
+    ...isolatedEnv(home),
+  });
+  t.after(() => bridge.stop());
+  await waitFor(bridge, /pane console ready/);
+  assert.doesNotMatch(bridge.out(), /Hook socket unavailable/);
+  const pending = hookRequest(hookPath);
+  await new Promise((r) => setTimeout(r, 200));
+  assert.equal(broker.has("p1"), true);
+  broker.decide("p1", "deny");
+  assert.match((await pending).output, /deny/);
+  await bridge.stop(); // 無 Discord 實例結束後，Discord 的 socket 仍在
+  assert.equal(fs.existsSync(hookPath), true);
+});

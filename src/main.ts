@@ -65,7 +65,7 @@ import {
   startHookServer,
 } from "./hook-events.js";
 import { acquireInstanceLock } from "./instance-lock.js";
-import { startSendServer } from "./send-ipc.js";
+import { disabledSendSocketPath, startSendServer } from "./send-ipc.js";
 import {
   DISCORD_DISABLED_MESSAGE,
   DISCORD_DISABLED_NOTICE,
@@ -366,19 +366,30 @@ function noDiscordLockKey(): string {
 }
 
 /**
- * 無 Discord 模式的 send socket：預設路徑由同一 OS 使用者的所有 bridge 共用，
- * 無 Discord 的 bridge 佔住它會讓之後啟動的 Discord bridge 無法綁定。
- * 因此只在明確指定 HERDR_DISCORD_SEND_SOCKET 時才綁定並回報停用；否則不綁定，
- * CLI 看到無 socket 的明確錯誤。
+ * 無 Discord 模式的 send socket：預設 send.sock 由同一 OS 使用者的 Discord bridge 使用，不可佔用。
+ * 改綁定獨立的停用標記 socket（disabledSendSocketPath），CLI 先查它就能回報「bridge 未啟用 Discord」
+ * 並以非零結束，不會連到 Discord 實例。明確指定 HERDR_DISCORD_SEND_SOCKET 時則綁該路徑回報停用。
  */
 async function startDisabledSendServer(): Promise<() => void> {
-  if (!process.env.HERDR_DISCORD_SEND_SOCKET) return () => undefined;
-  return startSendServer(async () => ({
-    ok: false,
-    message: DISCORD_DISABLED_MESSAGE,
-  })).catch((error) => {
+  const path = process.env.HERDR_DISCORD_SEND_SOCKET || disabledSendSocketPath();
+  return startSendServer(
+    async () => ({ ok: false, message: DISCORD_DISABLED_MESSAGE }),
+    path,
+  ).catch((error) => {
     console.error(`Send socket unavailable: ${safeError(error)}`);
     return () => undefined;
+  });
+}
+
+/**
+ * 無 Discord 的 hook socket（ISSUE-258）：預設 hooks.sock 屬於 Discord bridge，不綁定，
+ * 兩種啟動順序都不互相干擾；沒有 bridge 時 PermissionRequest hook 無決定、回到 TUI，未放行。
+ * 明確指定 HERDR_DISCORD_HOOK_SOCKET 的隔離環境才綁定（核准回報不可用）。
+ */
+function startDisabledHookServer(): Promise<() => void> {
+  if (!process.env.HERDR_DISCORD_HOOK_SOCKET) return Promise.resolve(() => undefined);
+  return startHookServer(undefined, undefined, undefined, {
+    approvalAvailable: false,
   });
 }
 
@@ -783,9 +794,10 @@ async function startBridge(
     herdr,
     config.allowedWorkspaceIds,
   );
-  const stopHooks = await startHookServer(undefined, undefined, undefined, {
-    approvalAvailable: !isDiscordDisabled(discord),
-  }).catch((error) => {
+  const stopHooks = await (isDiscordDisabled(discord)
+    ? startDisabledHookServer()
+    : startHookServer()
+  ).catch((error) => {
     console.error(`Hook socket unavailable: ${safeError(error)}`);
     return () => undefined;
   });
