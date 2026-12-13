@@ -12,7 +12,7 @@
     "format:check": "prettier --check 'src/**/*.ts' 'test/**/*.ts' 'scripts/**/*.mjs' '*.json' '*.jsonc' '*.md'",
     "typecheck": "tsc --noEmit",
     "lint": "node scripts/lint.mjs",
-    "test": "npm run build && node --test dist/test/*.test.js",
+    "test": "npm run build && node scripts/run-tests.mjs",
     "check": "npm run typecheck && npm test",
     "start": "node dist/src/index.js",
     "dry-run": "node dist/src/index.js --dry-run"

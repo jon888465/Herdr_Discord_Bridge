@@ -306,6 +306,12 @@ npm test
 npm run build
 ```
 
+`npm test` runs `node --test` through `scripts/run-tests.mjs`. The number of
+test files run at once defaults to `max(2, availableParallelism() - 1)` (3 on
+4 cores, 2 on 1–2 cores). Override it with a positive integer, for example
+`HDB_TEST_CONCURRENCY=1 npm test`; an invalid value (0, negative, non-integer,
+empty) fails with an error instead of silently falling back.
+
 See [SPEC.md](./SPEC.md) for the protocol, security model, routing semantics,
 failure behavior, and acceptance criteria.
 
