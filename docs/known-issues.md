@@ -2,7 +2,7 @@
 
 ## ISSUE-260：pane 太窄時 codex 更新選單的「Release notes」折成兩行，bridge 認不出選單，reviewer 卡在啟動提示
 
-更新日期：2026-12-14。狀態：**待調查**（根因已以現行比對函式重現確認；尚未修正）。
+更新日期：2026-12-14。狀態：**已修正、待驗收**。
 
 **使用者可見症狀（2026-12-11，`REQ-20261211-test-concurrency`，PR #482）：**PR 階段的 reviewer 是本機 codex（`gpt-6-luna` medium），當時本機 codex 有新版可更新，每次新開都會先出現更新選單。第 1 輪 bridge 有自動跳過（卡片記錄 `update_prompt_skipped`），review 正常完成；第 2、3 輪的 reviewer 停在更新選單（Herdr 狀態 `blocked`），bridge 沒有跳過，判 `inconclusive`、原因「reviewer 卡在啟動提示」。第 2 輪從派工到判定約 40 分鐘，第 3 輪幾十秒就判定。人工在選單上選「Skip」只對當次有效；改選「Skip until next version」後，第 4 輪 reviewer 才正常完成。
 
@@ -14,7 +14,7 @@
 
 **暫時處理：**在該 codex 版本的選單上人工選一次「Skip until next version」（codex 記住到下一個版本）。2026-12-11 已在本機 codex（0.174.0，選單提示可更新到 0.176.0）上這樣做，所以本機目前不會再出現 0.176.0 的更新選單；codex 發出更新的版本後會再出現。
 
-**未驗證／下一步：**修正比對與測試；修正後在窄 pane 實機看到選單被跳過。
+**未驗證／下一步：**窄 pane 實機看到折行選單被跳過；目前僅完成原始碼修改；自動化測試及 build 尚未驗證，尚未驗證執行中的 bridge、部署／重啟或 Herdr／CLI 實際情境。
 
 ## ISSUE-259：pod 只有 1 核時 `npm test` 一次只跑一個測試檔，完整測試約 14 分鐘
 
