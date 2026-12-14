@@ -10,11 +10,18 @@
 
 **已確認根因（2026-12-11 觀察、2026-12-14 以 main `986f9dc` 的 `dist/src/update-prompts.js` 重現）：**卡住的 reviewer pane 畫面上，`Release notes:` 與網址分成兩行（pane 較窄，文字被折行）。`matchUpdatePrompt`（`src/update-prompts.ts`）要求整組選單逐行完全相符，只接受 `Release notes: <網址>` 在同一行；折成兩行時第二行網址不是選項，比對失敗、回傳 `undefined`，bridge 就不跳過。以同一份選單文字測試：寬版（同一行）回傳 skip 鍵 `2`；折行版回傳 `undefined`。**未確認：**第 1 輪 pane 的實際寬度（推測較寬、沒有折行；當時沒有保存畫面）。
 
-**修正方向（未實作）：**比對前把 `Release notes:` 與緊接的網址行合併，或允許網址單獨成行；仍維持「整組選單完全相符、混雜敏感字樣不跳過」的保守規則，並補上折行畫面的單元測試。
+**修正範圍（2026-12-14，原始碼與測試）：**
+- `src/update-prompts.ts`：`matchUpdatePrompt` 在原本同一行 `Release notes: <網址>` 的分支之外，新增嚴格相等分支，只接受 `Release notes:` 單獨一行、下一行正好是 `https://github.com/openai/codex/releases/latest`。之後逐行完全相符及多餘行即不比對的規則不變；`SENSITIVE_SCREEN` 檢查仍在比對之前。
+- `test/update-prompts.test.ts`：新增 4 個測試：折行格式可比對並回傳 skip 鍵 `2`；折行但網址不同、`Release notes:` 後接其他文字、折行版多一行其他文字時均不比對。
+
+**測試命令與結果（2026-12-14）：**
+- `npm ci`：成功，退出碼 0。
+- `npm run build`：成功，退出碼 0。
+- `node --test dist/test/update-prompts.test.js`：6 項測試通過、0 失敗，退出碼 0。
 
 **暫時處理：**在該 codex 版本的選單上人工選一次「Skip until next version」（codex 記住到下一個版本）。2026-12-11 已在本機 codex（0.174.0，選單提示可更新到 0.176.0）上這樣做，所以本機目前不會再出現 0.176.0 的更新選單；codex 發出更新的版本後會再出現。
 
-**未驗證／下一步：**窄 pane 實機看到折行選單被跳過；目前僅完成原始碼修改；自動化測試及 build 尚未驗證，尚未驗證執行中的 bridge、部署／重啟或 Herdr／CLI 實際情境。
+**未驗證／下一步：**窄 pane 實機看到折行選單被跳過；執行中的 bridge 尚未驗證，亦未部署或重啟 bridge，Herdr／CLI 實際情境仍待驗收。建置與指定單元測試已於 2026-12-14 通過，不代表實機驗收完成。
 
 ## ISSUE-259：pod 只有 1 核時 `npm test` 一次只跑一個測試檔，完整測試約 14 分鐘
 
