@@ -1,5 +1,50 @@
 # Known Issues
 
+## ISSUE-261：最慢的測試靠真實等待拖長 `npm test`（merge 條件拒絕 27 秒、F7 鎖逾時 12 秒等）
+
+更新日期：2026-12-14。狀態：**已修正、待驗收**（第一批；其餘項目見「尚未處理」）。
+
+**使用者可見症狀：**`npm test` 很慢。2026-12-14 在本機 macOS（4 核、`--test-concurrency=3`、TAP reporter）量測：2,733 項測試、牆鐘 152 秒；各測試耗時加總約 403 秒。最慢前 5 項為 27.0、12.4、10.7、6.6、6.4 秒。
+
+**預期行為：**慢測試不靠真實等待，同樣的情境與斷言仍然成立，`npm test` 縮短。
+
+**環境與量測方法：**本機 macOS、4 核；`node --test --test-reporter=tap --test-concurrency=3 dist/test/*.test.js`（與 `npm test` 的平行數相同）；輸出存在暫存目錄、不放進 repo。
+
+**已確認根因（第一批）：**
+- 「each failing condition refuses the merge…」（27.0 秒）：其中「already merged」情境的 `mergeable` 是 `UNKNOWN`，`mergeCardPullRequest` 依 ISSUE-100 的有界等待真的 `sleep` 9 次 × 3 秒；`MergeWiringDeps.sleep` 早已可注入，只是這個測試沒注入。
+- 「F7: a fresh lock is kept and times out…」（12.4 秒）：被測的是真的 `sh` 腳本，取鎖重試迴圈 6 次 × `sleep 1`，測試跑兩次逾時路徑（直接呼叫腳本一次、`editRemoteAgyTrust` 一次）。
+
+**修正範圍（2026-12-14，只改測試，未改 `src/`、未改 `SPEC.md`）：**
+- `test/card-merge-wiring.test.ts`：該測試的每個情境注入假 `sleep`（只記錄毫秒數）；新增斷言：「already merged」情境確實呼叫 9 次 sleep（證明有界等待真的發生並耗盡），其他情境 0 次。原本的拒絕原因與「從未呼叫 merge」斷言不變。
+- `test/remote-agy-trust.test.ts`：`shPod` 新增選用參數 `instantSleep`，只在 F7 逾時測試開啟：在 PATH 最前面放一個立刻返回的 `sleep`；腳本仍是真的 `sh`，重試迴圈次數與逾時判斷照跑，原本的斷言（退出碼 19、鎖目錄仍在、設定檔未被寫入、`取得 agy 設定檔鎖逾時` 且非 uncertain、過期鎖與符號連結鎖被回收）全部不變。
+
+**改動前後（同一台機器、同一方法，2026-12-14）：**
+
+| 測試 | 前 | 後 |
+| --- | --- | --- |
+| each failing condition refuses the merge, lists every reason, and never calls merge | 27.0 秒 | 約 0.001 秒 |
+| F7: a fresh lock is kept and times out without writing; a stale lock is reclaimed | 12.4 秒 | 約 0.5 秒 |
+| 完整 `npm test`（牆鐘／node 回報 duration） | 152 秒（TAP，平行數 3） | 150 秒／145.5 秒（`npm test`，含 build；平行數 3） |
+
+整體牆鐘只少約 5 秒，因為這兩項原本就和其他測試檔平行執行，完整套件的下限由其他最慢的測試檔決定。
+
+**測試命令與結果（2026-12-14）：**
+- `npm run build`：成功。`npm run typecheck`：退出碼 0。`npm run lint`：`lint ok (321 TypeScript files)`。
+- `node --test dist/test/card-merge-wiring.test.js dist/test/remote-agy-trust.test.js`：35 項通過、0 失敗。
+- `npm test`：2733 項、2732 通過、0 失敗、1 略過（略過數與改動前相同）。
+- `prettier --check` 對這兩個測試檔在改動前的 `main` 版本就已有警告（既有狀況），本次沒有重新格式化以免放大 diff。
+
+**尚未處理的慢測試（2026-12-14 量測，秒；原因為讀碼／剖析的判斷）：**
+- 「Core readiness 等待有界，未就緒不 run 且只 start 一次」（10.7）：`scripts/run.sh` 用 bash 的 `$SECONDS` 與真的 10 秒期限；PATH 上換假 `sleep` 不會讓期限提前，要改需在 `run.sh` 加可覆寫的期限（環境變數），且訊息／斷言的「within 10 seconds」要一起處理，屬於行為契約的調整，留待另案。
+- `test/coding-workflow.test.ts` 的「a changed version, a missing verify, and a Lead edit cannot complete」（5.8）、「verify drift and an earlier pass…」（4.6）、「same-session and unknown reviewers…」（5.4）、ISSUE-089（3.0）：剖析（單項）顯示每次 engine 執行約 100 次同步 `git` 子程序（約 3.4 秒）加上 `TeamTaskStore` 每次寫入的 `fsync`（約 1.8 秒，是持久性契約，不宜在測試外繞過）。要快需讓 git／store 可注入，或把三個 repo 改成範本複製；本輪未做。
+- `test/team-discuss.test.ts` 的「fresh launch consults exact live quota…」（6.6）、「partial roster…」（6.4）、「bounded input, output…」（6.4）等：單項剖析顯示 CPU 只佔約 12%，`git` 呼叫只有 23 次共約 0.7 秒，其餘約 5 秒是閒置等待；沒有 setTimeout／spawn 命中，**原因尚未確認**，下一步用 async hook 或在 `snapshot`／`runDiscussion` 加時間點追查。
+- 其餘 3–5 秒級（Discord command with only a Lead…、round barriers…、ISSUE-240 真實 git fetch 被殺、ISSUE-187 delivery precheck 等）尚未逐項剖析。
+- `test/remote-agy-trust.test.ts` 的「F7: concurrent writers…」等其他用真 `sh` 的測試未改。
+
+**未驗證／下一步：**
+- 驗收：在 CI 與 pod（1–2 核）重量一次，確認縮短。這兩項只改測試，不需要重啟 bridge。
+- 下一步建議：先查 `team-discuss` 閒置等待的原因（多項 6 秒級同源，收益最大），再處理 `run.sh` 的 Core readiness 期限可覆寫。
+
 ## ISSUE-260：pane 太窄時 codex 更新選單的「Release notes」折成兩行，bridge 認不出選單，reviewer 卡在啟動提示
 
 更新日期：2026-12-14。狀態：**已修正、待驗收**。
