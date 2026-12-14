@@ -1,8 +1,24 @@
 # Known Issues
 
+## ISSUE-260：pane 太窄時 codex 更新選單的「Release notes」折成兩行，bridge 認不出選單，reviewer 卡在啟動提示
+
+更新日期：2026-12-14。狀態：**待調查**（根因已以現行比對函式重現確認；尚未修正）。
+
+**使用者可見症狀（2026-12-11，`REQ-20261211-test-concurrency`，PR #482）：**PR 階段的 reviewer 是本機 codex（`gpt-6-luna` medium），當時本機 codex 有新版可更新，每次新開都會先出現更新選單。第 1 輪 bridge 有自動跳過（卡片記錄 `update_prompt_skipped`），review 正常完成；第 2、3 輪的 reviewer 停在更新選單（Herdr 狀態 `blocked`），bridge 沒有跳過，判 `inconclusive`、原因「reviewer 卡在啟動提示」。第 2 輪從派工到判定約 40 分鐘，第 3 輪幾十秒就判定。人工在選單上選「Skip」只對當次有效；改選「Skip until next version」後，第 4 輪 reviewer 才正常完成。
+
+**預期行為：**同一個更新選單，不論 pane 寬窄都被認出並以「Skip」跳過（ISSUE-185 等既有行為），reviewer 正常開始 review。
+
+**已確認根因（2026-12-11 觀察、2026-12-14 以 main `986f9dc` 的 `dist/src/update-prompts.js` 重現）：**卡住的 reviewer pane 畫面上，`Release notes:` 與網址分成兩行（pane 較窄，文字被折行）。`matchUpdatePrompt`（`src/update-prompts.ts`）要求整組選單逐行完全相符，只接受 `Release notes: <網址>` 在同一行；折成兩行時第二行網址不是選項，比對失敗、回傳 `undefined`，bridge 就不跳過。以同一份選單文字測試：寬版（同一行）回傳 skip 鍵 `2`；折行版回傳 `undefined`。**未確認：**第 1 輪 pane 的實際寬度（推測較寬、沒有折行；當時沒有保存畫面）。
+
+**修正方向（未實作）：**比對前把 `Release notes:` 與緊接的網址行合併，或允許網址單獨成行；仍維持「整組選單完全相符、混雜敏感字樣不跳過」的保守規則，並補上折行畫面的單元測試。
+
+**暫時處理：**在該 codex 版本的選單上人工選一次「Skip until next version」（codex 記住到下一個版本）。2026-12-11 已在本機 codex（0.174.0，選單提示可更新到 0.176.0）上這樣做，所以本機目前不會再出現 0.176.0 的更新選單；codex 發出更新的版本後會再出現。
+
+**未驗證／下一步：**修正比對與測試；修正後在窄 pane 實機看到選單被跳過。
+
 ## ISSUE-259：pod 只有 1 核時 `npm test` 一次只跑一個測試檔，完整測試約 14 分鐘
 
-2026-12-11。狀態：**已修正、待驗收**（原始碼、build、本機 macOS 自動化測試完成；尚未在 pod 上實測，也未部署或重啟任何 bridge）。
+更新日期：2026-12-14。狀態：**已驗收**（PR #482 於 2026-12-13 合併為 `986f9dc`；2026-12-14 在 agy-pod 實跑完整 `npm test` 通過，見文末「pod 實機驗收」。只影響 `npm test`，不需要重啟 bridge。pod 只有 1 核時的整套執行未取得乾淨結果，見同段限制）。
 
 **使用者可見症狀：**pod（codex-pod、agy-pod）上 `npm test` 很慢：約 843 秒；本機 macOS 約 212 秒。
 
@@ -29,9 +45,15 @@
 - `HDB_TEST_CONCURRENCY=0` 與空字串執行 `node scripts/run-tests.mjs`：印出明確錯誤、退出碼 2。
 - 這些是在同一台機器上依序執行的單次量測（不是平均），且前面有一次因我重複啟動而重疊的執行已捨棄、重跑。
 
-**未驗證／下一步：**
-- 在 pod 上（Node 讀到 1 核）實跑 `npm test`，確認實際平行數為 2 與耗時，並確認 1 核同時跑兩個檔案不會讓逾時型測試失敗（ISSUE-247 已有逾時類失敗的紀錄）。
-- 預設平行數與 `package.json` 修改屬敏感路徑，merge 若被擋由人決定。
+**未驗證／下一步（2026-12-11 原列；2026-12-14 結果見下方「pod 實機驗收」）：**
+- ~~在 pod 上實跑 `npm test`，確認實際平行數為 2 與耗時~~：agy-pod 已完成。1 核情境未取得乾淨結果（ISSUE-250）。
+- 預設平行數與 `package.json` 修改屬敏感路徑：PR #482 由人工 merge。
+
+**pod 實機驗收（2026-12-14，main `986f9dc`，pod 內從 GitHub clone 後 `npm ci`、`npm test`，ssh session 內執行）：**
+- **環境變更：**同日由使用者授權放寬 codex-pod、agy-pod 的 CPU 上限（repo 外的部署設定），重建後兩個 pod 內 Node 的 `availableParallelism()` 由 1 變成 2。
+- **agy-pod（2 核）：**runner 印出 `test concurrency = 2`；2,731 項、2,731 通過、0 失敗、0 取消、0 略過，結束碼 0；runner 回報約 424 秒，含 build 共 507 秒。修正前在 pod 上（1 核、一次一個檔案）約 843 秒。**這個差距同時包含核心數 1→2 與平行數 1→2 兩個改變，無法拆開歸因。**
+- **codex-pod（放寬前，1 核、平行數 2）：**runner 印出 `test concurrency = 2`，確認 1 核時預設為 2；但整套執行在 `herdr-pty.test.js` 與 `instance-lock.test.js` 卡住約 30 分鐘沒有結束，`ISSUE-240` 兩項「真實 `git fetch` 在預算內被終止」失敗。這與 ISSUE-250 記錄的現象相同（從 ssh 進入 codex-pod 的 session 無法對子行程送信號），不是平行數造成的；卡住的行程在 pod 重建時清除。因此「1 核同時跑兩個檔案不會讓逾時型測試失敗」**沒有取得乾淨證據**；放寬後 pod 已不再是 1 核，這項改列為限制，不再追。
+
 
 ## ISSUE-258：沒有 Discord bot token，bridge 無法啟動（需要「無 Discord 模式」）
 
@@ -335,6 +357,8 @@ PR B 單獨驗證（2026-12-10，本機 macOS，以 `5891983` 為基礎）：`sr
 1. agy-pod：已完成（見上方）。
 2. 查疊加標籤的成因。另外：codex-pod 若也改用自訂 profile（放行 `signal,`），ssh session 內的 kill 應可一併修好（agy-pod 已實測），需要使用者決定。
 3. 2026-12-09 卡在 `instance-lock.test.js` 的那次 ssh 測試執行：已清除。2026-12-10 05:13 UTC 以 `rollout restart` 重建 codex-pod（設定未改），之後 pod 內沒有任何 `node --test` 行程；新 pod 的 `herdr server` 由啟動腳本帶起、標籤正常，`/tmp` 下測試套件遺留的暫存目錄也一併清空。第一次 apt 失敗一次後在容器內重試成功，restarts 0。
+
+**再次觀察（2026-12-14，codex-pod，main `986f9dc`）：**驗收 ISSUE-259 時在 codex-pod 以 ssh 執行完整 `npm test`，同樣卡在 `herdr-pty.test.js` 與 `instance-lock.test.js` 約 30 分鐘，`ISSUE-240` 兩項失敗；改在 agy-pod（自訂 profile）執行則 2,731 項全數通過。卡住的行程在 pod 因放寬 CPU 上限重建時清除。重建後 codex-pod 的 AppArmor 標籤仍是 `cri-containerd.apparmor.d//&unconfined`，狀態不變。
 
 ## ISSUE-249：restart 測試的 create-local 案例會執行真的 hook 安裝程式
 
@@ -1340,7 +1364,7 @@ PR B 單獨驗證（2026-12-10，本機 macOS，以 `5891983` 為基礎）：`sr
 - **部署後的觀察（2026-11-24）：**Lead 版（#367）與 Worker 版（#368）都部署之後（06:58 UTC 起）連續 2 次撿卡（07:00 的 S4、07:05 的 S5）Lead 與 Worker 都正常啟動。**樣本很小，這不代表已解決**：這個失敗是間歇性的，當天部署前 7 次撿卡有 2 次 Lead 版失敗、1 次 Worker 版失敗；狀態維持「已修正、待驗收」，要累積更多次撿卡才有意義。
 ## ISSUE-205：2026-11-03 建立的 Team task 卡在 `cancelling`，每次 bridge 重啟都只被對帳一次，從沒結束
 
-更新日期：2026-11-24。狀態：**待調查**（現象已確認；**成因未確認，未修正**）。
+更新日期：2026-12-14。狀態：**待調查**（現象已確認、2026-12-11 仍持續；**成因未確認，未修正**）。
 
 - **使用者可見症狀：**2026-11-24 部署重啟前檢查「有沒有進行中的任務」時發現：`team-tasks` 的 task 檔案 `task-efb29d5c-…`（建立於 2026-11-03）狀態是 `cancelling`，共 207 個事件，最後一串事件全是 `restart_reconciled`（最近一次是 2026-11-24 的重啟）。這不是進行中的工作（沒有任何 Agent 在做它），但狀態永遠不會變成終態，會讓「確認沒有進行中的任務」的判斷多一個需要人工排除的例外。
 - **預期行為：**被取消的 task 在收尾完成後進入終態（`cancelled`）；或對帳發現它的 Agent 與 pane 都已不存在時，直接收尾，而不是每次重啟都重複記一筆 `restart_reconciled` 然後維持 `cancelling`。
@@ -1348,6 +1372,8 @@ PR B 單獨驗證（2026-12-10，本機 macOS，以 `5891983` 為基礎）：`sr
 - **未確認：**它是怎麼進入 `cancelling` 的（哪一次取消）、為什麼收尾沒有完成（對帳邏輯沒有把它推到終態，或需要的 pane 早就不在）；其他 task 是否也有同樣情況（我只看到這一個非終態的）；它是否影響 `team status` 的顯示。
 - **驗證：**尚無（只有觀察）。
 - **下一步：**讀 `restart_reconciled` 的處理邏輯與該 task 的最後幾個非對帳事件，確認為什麼不會收尾，再決定修法；**在此之前不要手動編輯 task 檔案**。
+
+**仍持續（2026-12-11 觀察，2026-12-14 記錄）：**同一個 task（workspace `w17`）仍是 `cancelling`，事件數已到 285，最後的事件仍全是 `restart_reconciled`（2026-12-10、2026-12-11 的多次重啟各一筆，最近一次 2026-12-11T14:00Z）。部署前「確認沒有進行中的任務」時仍要人工排除它。成因仍未確認，沒有改動 task 檔案。
 
 ## ISSUE-204：公開 repo 的追蹤內容含個人機器資訊（帳號名、主機名、機器名稱、machine ID）
 
@@ -2722,7 +2748,7 @@ r7-f2：Core terminal 不繼承 caller shell。現 run 的 env 前綴傳 HERDR_B
 
 ## ISSUE-146：task 沒有完成、PR 由人工接手 merge 後，卡片永遠停在 in_progress，autopick Lead 的 workspace 不會被收尾
 
-更新日期：2026-11-16。狀態：待調查（舊卡殘留再次確認；本輪只檢查，沒有修正程式或清理執行態）。
+更新日期：2026-12-14。狀態：待調查（2026-12-11 再次發生，見文末；沒有修正程式或清理執行態）。
 
 **使用者可見症狀：**`REQ-20261111-remote-agy-role` 的 task 因 ISSUE-145 標成 `blocked`，我接手 worktree、開 PR、用 `card attach-pr` 登記；PR #206 於 2026-11-11 06:45:07Z merge，bridge 在 06:45:44Z 記錄 `merged`、06:45:47Z 記錄 `cleanup_done`（worktree 與卡片 workspace 已移除）。**但卡片檔 `status` 一直是 `in_progress`**（至少到 07:0x，重啟 bridge 之後仍是），autopick 為 codex Lead 開的 workspace `autopick-codex-REQ-20261111-remote-agy-role` 也一直開著。我手動把卡片改成 `done` 後，約一分鐘內 bridge 的收尾掃描就關掉了那個 workspace。
 
@@ -2759,6 +2785,8 @@ r7-f2：Core terminal 不繼承 caller shell。現 run 的 env 前綴傳 HERDR_B
 **2026-11-27 使用者授權收尾：**備份 11 張卡、任務 journal 與索引後，執行 `team cancel task-41c2b777-2620-4061-b1c3-1b22975b24c1`，從 journal 確認新增 `task_cancelled`。以 `CardStore.update` 比對檔案雜湊，將兩張已合併卡改為 `done`，九張舊驗收卡改為 `cancelled`。重讀全部卡片確認 `in_progress` 為零，並逐張對照備份，確認原有流程事件仍在且已加入人工收尾紀錄。
 
 **索引對帳仍受阻：**`card cleanup REQ-20261124-issue212-remote-verify-retry` 實測回報 `workspace_not_found workspace w64 not found`，與 ISSUE-182 的限制相符。重查確認 worktree 路徑不存在，索引仍未標記移除。執行中的 bridge 持有索引快取，本次未直接修改索引或重啟 bridge。待修復正式對帳流程，或安排維護時段離線對帳。
+
+**再次發生（2026-12-11，本機 macOS）：**`REQ-20261208-bridge-without-discord` 的最後一個 task（`task-5fc627cc-…`）以 `task_failed`（Lead 規劃輪數用完）結束；之後人工 commit、`card pr`、`card review` 第 4 輪，PR #467 於 09:33:18Z 由人 merge，bridge 記錄 `merged` 與 `cleanup_done`（worktree 與 workspace 已移除），**卡片 `status` 仍是 `in_progress`**，到 2026-12-14 仍未改變。對照同一時期 task 正常完成的卡（`REQ-20261211-test-concurrency`，PR #482，2026-12-13 merge）在 `merged` 後立刻變成 `done`。與上面推論的根因（只有 task 完成才同步成 `done`）相符，但仍未讀碼確認。**沒有手動改這張卡。**
 
 ## ISSUE-145：單一指派的 30 分鐘等待上限，讓已完成的 Worker 成果被 bridge 判逾時丟掉
 
