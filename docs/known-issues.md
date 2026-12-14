@@ -1,5 +1,31 @@
 # Known Issues
 
+## ISSUE-262：Herdr TUI 下一步建議面板（`prompt-suggestions`）
+
+更新日期：2026-12-14。狀態：**已修正、待驗收**（程式、單元測試、本機 Claude／Codex pane 實測與 `claude --model sonnet` 審查及後續補改均已完成；popup UI 畫面、滑鼠點擊與自動關閉待人工目視驗收）。追蹤卡：`REQ-20261214-tui-prompt-suggestions`。
+
+**使用者可見症狀／需求：**希望在 Herdr UI 以 `popup` 開出建議面板，優先顯示目前目標 agent 最後一則回覆的下一步建議（不讀取 Claude 輸入欄灰字自動完成，無新建議時再退回卡片／PR 狀態），點選後帶入目標輸入欄、自動關閉 popup 並把焦點還給原 pane。
+
+**實作範圍：**
+- `herdr-plugin.toml` 註冊 `prompt-suggestions`（預設 `placement = "popup"`）；`scripts/herdr-prompt-suggestions` 與 `src/prompt-suggestions-open.ts`（`openPromptSuggestionsPane`）預設透過 `plugin.pane.open` 開啟置中 `popup`（不傳 `target_pane_id`／`workspace_id` 以符合 Herdr 限制），亦支援 `--split`／`--placement split` 開右側窄欄。
+- `src/prompt-suggestions.ts`：新增 `extractAgentNextSteps`（移除底部輸入欄框線與狀態列、只取最後一次使用者 prompt 後的回覆、支援標題／粗體標題／條列／內嵌「下一步建議」與結尾選項清單，無新回覆不沿用舊回合）；其餘退回 `buildSuggestions`（卡片／PR／CI）、`sanitizeSuggestionText`／`isSafeSingleLineSuggestion`、`checkSnapshotFreshness`、`updateBoundTarget`、`inspectAgentInputBox` 與 `verifyInjection`。
+- `src/prompt-suggestions-tui.ts` 與 `src/prompt-suggestions-cli.ts`：顯示 `來源：agent 回覆`／`來源：卡片／PR 狀態`；`popup` 模式注入成功即自動關閉並還原焦點，失敗保留原因與 `可複製文字：`；單獨 `Esc`（40ms 序列逾時判定）或 `q` 關閉並將焦點還給原 pane；`executeSelection` 固定目標並二次重查 `pane.list`。
+- `SPEC.md`、`CONTEXT.md` 同步更新。
+
+**審查與修正（2026-12-14，本機 `claude --model sonnet --permission-mode plan` 唯讀審查）：**
+- 第 1 輪（`changes_requested`）：指出 `triggerSelection` 非同步等待期間 `bound` 可能被 `refreshPanes` 改寫（high）、未知 CSI 與分段滑鼠序列誤觸 `1`/`2`/`3`（medium）、切至無 `sessionKey` 或普通 shell 沿用舊目標（medium）、多 workspace `focused` 優先序（medium）、`ensureCardsDirectory` 失敗靜默變 fallback 與黑名單缺零寬／行分隔字元等；皆已於當輪修正。
+- 第 2 輪複審：確認第 1 輪主要項目皆已修正，另指出 `openPromptSuggestionsPane` 中 `envPane` 未受 `scopeWorkspaceId` 限制、缺跨 workspace／分段 X10／SS3 測試，以及 `reloadData` 設 `loadError` 在閉包內未自動化測試；已隨即補上 `envPane` workspace 限制與對應單元測試（`reloadData` 閉包錯誤路徑留作未自動化項目）。
+
+**測試與實測證據（2026-12-14，本機 macOS，分支 `feat/tui-prompt-suggestions`）：**
+- 全套測試（第 3 輪粗體標題修正前）：`npm test` 2,748 項，2,747 通過、0 失敗、1 略過。
+- 最終檢查（修正 `NEXT_STEP_HEADING_RE` 粗體標題殘留 `**` 並補測試後）：`npm run typecheck`、`npm run lint`（328 TypeScript files）、`npm run build` 通過；`node --test dist/test/prompt-suggestions.test.js dist/test/prompt-suggestions-tui.test.js dist/test/prompt-suggestions-open.test.js` 15 項通過、0 失敗。
+- 實機擷取與 popup 開啟：`extractAgentNextSteps` 於實機 Claude pane（`w5D:p1`）正確抽出最後回覆的下一步建議，於 Codex pane（`w5D:pC`，最新 prompt 後為 usage limit 錯誤）回傳 `[]` 不沿用舊回合；`plugin.pane.open` 以 `placement: "popup"`（省略 `target_pane_id`／`workspace_id`）實測回傳 `{"type":"ok"}`。
+- 實機注入與拒寫（Claude `w5D:p1`、Codex `w5D:pC`）：皆從 `empty` 經 `verifyInjection` + `pane.send_text` 帶入單行文字、未送 Enter、session 未變；在已有草稿時第二次呼叫 `verifyInjection` 正確拒絕（「目標輸入欄已有既有草稿，已保留可複製文字」），以 `ctrl+a ctrl+k` 清除後回復 `empty`。
+
+**未驗證／下一步：**
+- 使用者在 Herdr UI 內實測 `./scripts/herdr-prompt-suggestions` 開啟 popup、滑鼠點擊自動關閉與焦點返回；`reloadData` 閉包錯誤路徑僅讀碼確認。
+- 依使用者指示檢視變更後決定是否 commit／開 PR。
+
 ## ISSUE-261：最慢的測試靠真實等待拖長 `npm test`（merge 條件拒絕 27 秒、F7 鎖逾時 12 秒等）
 
 更新日期：2026-12-14。狀態：**已修正、待驗收**（第一批；其餘項目見「尚未處理」）。
