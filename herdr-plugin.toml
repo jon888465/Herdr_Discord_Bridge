@@ -22,3 +22,9 @@ id = "card-board"
 title = "Card board"
 placement = "split"
 command = ["node", "dist/src/card-board-cli.js"]
+
+[[panes]]
+id = "prompt-suggestions"
+title = "Prompt suggestions"
+placement = "popup"
+command = ["node", "dist/src/prompt-suggestions-cli.js"]

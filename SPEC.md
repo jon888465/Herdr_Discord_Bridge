@@ -811,6 +811,15 @@ Card 看板檢視與編輯 lead／roles（REQ-20261126-board-card-view、ISSUE-2
 
 Card 看板的 `project`（ISSUE-161，已實作，2026-11-16 實機驗收）：編輯／新增範本含 `project:` 行（`<機器>:<repo 目錄名>`，格式不合拒絕，留空＝不設）；新增預設 `local:<看板工作目錄名>`。bridge 只自動撿宣告 `project`／`projects` 且政策選用的卡，所以放行沒有 `project` 的卡仍允許（可手動 `card assign`），但看板必須提醒「bridge 不會自動撿卡」。看板只寫 `project`，不改 `projects`。
 
+下一步建議面板（REQ-20261214-tui-prompt-suggestions，ISSUE-262，`prompt-suggestions`，2026-12-14，已實作並完成本機 Claude／Codex pane 注入、拒寫與回覆擷取實測；popup UI 畫面與滑鼠點擊待人工目視驗收）：
+
+- **定位與開啟**：`herdr-plugin.toml` 註冊 `prompt-suggestions` entrypoint（標題 `Prompt suggestions`，預設 `placement = "popup"`）；`scripts/herdr-prompt-suggestions` 呼叫 `openPromptSuggestionsPane`，預設透過 `plugin.pane.open` 開啟置中浮動 `popup`（`width: "65%"`、`height: "45%"`、`focus: true`，且不傳 `target_pane_id`／`workspace_id` 以符合 Herdr 限制；透過 `--env` 傳入預先綁定的目標 pane／session），亦可傳 `--split`／`--placement split` 開啟右側窄欄（`pane.resize --direction right --amount 0.25`），不改 Herdr 原生側欄或 agent CLI。
+- **建議來源（不呼叫模型）**：
+  1. **優先擷取目標 agent 最後一則回覆的下一步建議**（`extractAgentNextSteps`）：讀取目標 pane 的 `recent_unwrapped` 畫面，先移除底部輸入欄框線與狀態列（**不讀取 Claude 輸入欄的灰字自動完成提示**），只隔離最後一次使用者 prompt 之後的回覆內容，辨識「下一步建議／Next steps」段落、內嵌「下一步建議…」句或結尾選項清單（1–3 條）；若最後一次 prompt 後只有終端錯誤或無新回覆，絕不沿用更早回合的舊建議。
+  2. **卡片／PR 狀態退回（fallback）**：目標回覆無可辨識建議或尚未綁定時，退回每 3 秒重讀 `<stateDirectory>/cards` 與 `card-prs.json` 依優先序產生 1–3 條建議，並於面板標示 `來源：agent 回覆` 或 `來源：卡片／PR 狀態`。所有建議皆經 `sanitizeSuggestionText` 移除 ANSI／換行／Tab／控制／零寬／行分隔字元並壓縮為單行（上限 160 字元）；超過 30 秒未更新或讀取失敗時不沿用舊建議。
+- **目標鎖定與雙 pane 切換**：啟動時依 `--env` 或當下聚焦 pane 綁定目標（`paneId`、`terminalId`、`agent`、`sessionKey`），並每 350ms 輪詢 `pane.list` 追蹤最後聚焦的既有 agent pane（優先同 workspace）；點擊面板使面板取得焦點時保留原綁定目標，切換到另一個具 `sessionKey` 的 agent pane 時更新綁定目標；若焦點移至普通 shell 或尚未取得 `sessionKey` 的 agent pane，則清空綁定以免誤寫入舊目標。
+- **寫入前核對閘門與 popup 自動關閉**：點選（SGR／X10 mouse，並緩衝分段或未知 ESC／CSI／SS3 控制序列以免誤觸數字鍵）或按 `1`–`3`／Enter 觸發時，`executeSelection` 固定當下綁定目標，重查 `pane.list` 與 `pane.read --source visible --format ansi --lines 20`，依序確認單行安全字元、資料未過期、已綁定且非建議面板、目標 pane 仍存在且 `terminalId`／`agent`／`sessionKey` 未變、狀態為 `idle` 或 `done`（拒絕 `working`／`blocked`／`unknown`），且透過 `inspectAgentInputBox` 確認 Claude（`❯`）或 Codex（`›`）輸入欄內無非灰階草稿或互動確認框；送出前再重查一次 `pane.list` 縮小競態視窗。通過後只呼叫 `pane.send_text`（不送 Enter、不用 `agent.prompt`、不開新 session）並以 `pane.focus` 將焦點還給目標 pane；在 `popup` 模式下注入成功即自動關閉視窗（按 `Esc`／`q`／`Ctrl-C` 亦關閉並還原焦點），拒絕時保持開啟並顯示原因與完整 `可複製文字：`。
+
 ## 機敏內容遮蔽（2026-11-02，ISSUE-056）
 
 `src/redact.ts` 的 `redactSecrets` 是 handoff 公開文字（`publicText`）與 handoff 摘要（`src/handoff-summary.ts` 的 `boundedHandoffSummary`）共用的遮蔽邏輯。涵蓋：私鑰區塊（含被截斷的）、`sk-`／`gh*_`／`github_pat_`／Slack／AWS access key、JWT、`Bearer`、名稱含 token／password／secret／api_key 等的 `name=value`，以及網址中的 `user:pass@` 與名稱像憑證的查詢參數。標記為 `[redacted private key]`、`[redacted token]`、`[redacted]`。順序是**先遮蔽再截斷**。這是黑名單式規則，**不保證完整**；此規則本身仍只用在 handoff 與卡片事件的偵測；一般輸出出口另由下節的 `redact-secrets.ts` 處理。待實際 handoff 驗收。
