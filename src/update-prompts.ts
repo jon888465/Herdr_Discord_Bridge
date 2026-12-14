@@ -49,6 +49,11 @@ export function matchUpdatePrompt(
     "Release notes: https://github.com/openai/codex/releases/latest"
   )
     lines.shift();
+  else if (
+    lines[0] === "Release notes:" &&
+    lines[1] === "https://github.com/openai/codex/releases/latest"
+  )
+    lines.splice(0, 2);
   const options = lines.splice(0, 3).map((line) => line.replace(/^›\s*/, ""));
   if (
     !/^1\. Update now(?: \(runs `brew upgrade --cask codex`\))?$/.test(

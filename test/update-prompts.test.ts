@@ -18,6 +18,30 @@ test("the real observed codex update menu matches and is not vetoed", () => {
   assert.equal(matchUpdatePrompt("codex", REAL_CODEX_UPDATE)?.skipKey, "2");
 });
 
+const WRAPPED_CODEX_UPDATE = REAL_CODEX_UPDATE.replace(
+  "Release notes: https://github.com/openai/codex/releases/latest",
+  "Release notes:\n  https://github.com/openai/codex/releases/latest",
+);
+
+test("the wrapped codex release notes menu matches", () => {
+  assert.equal(matchUpdatePrompt("codex", WRAPPED_CODEX_UPDATE)?.skipKey, "2");
+});
+
+test("wrapped codex menus require the exact release notes lines and whole menu", () => {
+  for (const screen of [
+    WRAPPED_CODEX_UPDATE.replace(
+      "https://github.com/openai/codex/releases/latest",
+      "https://github.com/openai/codex/releases",
+    ),
+    REAL_CODEX_UPDATE.replace(
+      "Release notes: https://github.com/openai/codex/releases/latest",
+      "Release notes: other text",
+    ),
+    `${WRAPPED_CODEX_UPDATE.replace("\n\n› 1.", "\nextra line\n\n› 1.")}`,
+  ])
+    assert.equal(matchUpdatePrompt("codex", screen), undefined, screen);
+});
+
 test("a codex approval prompt mixed with the update menu is never matched", () => {
   for (const approval of [
     "Yes, proceed (y)\nNo (esc)",
