@@ -181,9 +181,13 @@ test("each failing condition refuses the merge, lists every reason, and never ca
     ["already merged", { mergeState: async () => ({ state: "MERGED", headSha: HEAD, isDraft: false, mergeable: "UNKNOWN", mergeStateStatus: "UNKNOWN", base: "main" }) }, {}, {}, /已經 merge/],
   ];
   for (const [label, github, rest, patch, expected] of cases) {
-    const { deps, merges } = setup(github, rest);
+    // 「already merged」的 mergeable 是 UNKNOWN，會觸發有界等待（9 次 × 3 秒）；用假 sleep 免得真的等。
+    const sleeps: number[] = [];
+    const { deps, merges } = setup(github, { sleep: async (ms) => void sleeps.push(ms), ...rest });
     await assert.rejects(mergeCardPullRequest(deps, card(patch), {}), expected, label);
     assert.equal(merges.length, 0, label);
+    if (label === "already merged") assert.equal(sleeps.length, 9, label);
+    else assert.equal(sleeps.length, 0, label);
   }
 });
 

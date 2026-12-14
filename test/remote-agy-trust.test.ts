@@ -84,7 +84,7 @@ test("bad read never writes; a changed file is reread", async () => {
 const writeAdd = (exec: RemoteExec, root: string, dir: string, marker = MARKER, hash = sha(SETTINGS)) =>
   exec(["sh", "-c", TRUST_WRITE_SCRIPT, "sh", root, dir, dir.slice(root.length + 1), marker, "add", hash, Buffer.from("{}").toString("base64")], 15_000);
 
-async function shPod(t: TestContext, names = [NAME]) {
+async function shPod(t: TestContext, names = [NAME], opts: { instantSleep?: boolean } = {}) {
   const base = await realpath(await mkdtemp(join(tmpdir(), "agy-trust-sh-")));
   t.after(() => rm(base, { recursive: true, force: true }));
   const [home, root] = [join(base, "home"), join(base, "root")];
@@ -96,8 +96,17 @@ async function shPod(t: TestContext, names = [NAME]) {
     await writeFile(join(root, n, ".git/hdb-card-review"), MARKER);
   }
   await writeFile(file, SETTINGS, { mode: 0o640 });
+  // instantSleep：PATH 前面放一個立刻返回的 sleep，讓腳本的取鎖重試迴圈（6 次 × 1 秒）不必真的等；
+  // 迴圈次數與逾時（退出碼 19）判斷仍由真的 sh 腳本執行。
+  let path = process.env.PATH ?? "";
+  if (opts.instantSleep) {
+    const bin = join(base, "fake-bin");
+    await mkdir(bin);
+    await writeFile(join(bin, "sleep"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+    path = `${bin}:${path}`;
+  }
   const exec: RemoteExec = (argv, timeout) => new Promise((resolve, reject) => {
-    execFile(argv[0]!, argv.slice(1), { env: { ...process.env, HOME: home }, timeout }, (error, stdout) => {
+    execFile(argv[0]!, argv.slice(1), { env: { ...process.env, HOME: home, PATH: path }, timeout }, (error, stdout) => {
       const code = error ? error.code : 0;
       if (typeof code === "number") resolve({ code, stdout });
       else reject(error);
@@ -425,7 +434,7 @@ test("F7: concurrent writers keep both entries", async (t) => {
 });
 
 test("F7: a fresh lock is kept and times out without writing; a stale lock is reclaimed", async (t) => {
-  const { root, dir, file, exec, ok: usable } = await shPod(t);
+  const { root, dir, file, exec, ok: usable } = await shPod(t, [NAME], { instantSleep: true });
   if (!usable) return;
   await mkdir(lockDir(root), { recursive: true });
   equal((await writeAdd(exec, root, dir)).code, 19);
