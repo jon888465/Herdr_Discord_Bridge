@@ -5,13 +5,14 @@ import assert from "node:assert/strict";
 import type { Card } from "../src/card.js";
 import type { AgentStartPort } from "../src/agent-start.js";
 import { runCardReview, type ReviewFlowDeps, type ReviewFlowInput } from "../src/card-review-flow.js";
-import { codexSessionFinderFor, makeCardFlowRunTurn, type CodexSessionResolvers } from "../src/card-flow-turn.js";
+import { codexSessionFinderFor, makeCardFlowRunTurn, type CardFlowTurnDeps, type CodexSessionResolvers } from "../src/card-flow-turn.js";
 import { machineOfActor } from "../src/card-role-assignment.js";
 import { cardCodexResolvers } from "../src/main.js";
 import { HerdrHub } from "../src/machines.js";
-import { runTeamTurn } from "../src/team-turn.js";
+import { runTeamTurn, type TeamTurnContext } from "../src/team-turn.js";
 import type { RemoteExec } from "../src/remote-checkout.js";
 import type { AgentRecord } from "../src/types.js";
+import { HerdrError } from "../src/herdr.js";
 
 const HEAD = "0123456789abcdef0123456789abcdef01234567";
 const card: Card = {
@@ -273,4 +274,180 @@ test("remote agy through the real runTeamTurn: no codex probe, no rollout lookup
   assert.deepEqual(turn.session, id("agy-session"));
   assert.equal(prompts, 1);
   assert.equal(finderCalls, 0);
+});
+
+// ISSUE-266：flow 傳入的 beforePromptAttempt 經 makeCardFlowRunTurn 轉進 runTeamTurn。
+function contextRecorder(baseContext: (agent: AgentRecord) => TeamTurnContext) {
+  const seen: TeamTurnContext[] = [];
+  const log: string[] = [];
+  const fakeTeamTurn = (async (_a, _p, _h, _t, _l, context) => {
+    seen.push(context);
+    log.push("dispatch");
+    await context.beforePromptAttempt?.();
+    log.push("sent");
+    return { state: "done", text: "OK", terminal: {} } as never;
+  }) as CardFlowTurnDeps["runTeamTurn"];
+  const runTurn = makeCardFlowRunTurn({
+    runTeamTurn: fakeTeamTurn,
+    herdr: {} as never,
+    outputLines: 10,
+    resolvers: { machineOf: machineOfActor, hasRemote: () => false, findLocal: async () => undefined, findRemote: async () => undefined },
+    baseContext,
+  });
+  return { runTurn, seen, log };
+}
+const localAgent = { pane_id: "w5:p9" } as AgentRecord;
+
+test("makeCardFlowRunTurn forwards the flow's beforePromptAttempt when baseContext has none", async () => {
+  const { runTurn, seen, log } = contextRecorder(() => ({}));
+  await runTurn(localAgent, "p", 1000, { beforePromptAttempt: async () => void log.push("turn-check") });
+  assert.deepEqual(log, ["dispatch", "turn-check", "sent"]);
+  assert.equal(seen[0]!.observeSession, true);
+  assert.ok(seen[0]!.findCodexSession);
+});
+
+test("makeCardFlowRunTurn runs baseContext's check first and the flow's second; a throw in either stops the send", async () => {
+  const log: string[] = [];
+  const mk = (baseFails: boolean) =>
+    contextRecorder(() => ({
+      beforePromptAttempt: async () => {
+        log.push("base");
+        if (baseFails) throw new Error("base failed");
+      },
+    }));
+  const ok = mk(false);
+  await ok.runTurn(localAgent, "p", 1000, { beforePromptAttempt: async () => void log.push("turn") });
+  assert.deepEqual(log, ["base", "turn"]);
+  assert.deepEqual(ok.log, ["dispatch", "sent"]);
+
+  log.length = 0;
+  const baseBad = mk(true);
+  await assert.rejects(baseBad.runTurn(localAgent, "p", 1000, { beforePromptAttempt: async () => void log.push("turn") }), /base failed/);
+  assert.deepEqual(log, ["base"]);
+  assert.deepEqual(baseBad.log, ["dispatch"]);
+
+  log.length = 0;
+  const turnBad = mk(false);
+  await assert.rejects(
+    turnBad.runTurn(localAgent, "p", 1000, { beforePromptAttempt: async () => { log.push("turn"); throw new Error("turn failed"); } }),
+    /turn failed/,
+  );
+  assert.deepEqual(log, ["base", "turn"]);
+  assert.deepEqual(turnBad.log, ["dispatch"]);
+});
+
+test("makeCardFlowRunTurn without turnContext keeps baseContext's beforePromptAttempt and adds none when neither exists", async () => {
+  const log: string[] = [];
+  const base = contextRecorder(() => ({ beforePromptAttempt: async () => void log.push("base") }));
+  await base.runTurn(localAgent, "p", 1000);
+  assert.deepEqual(log, ["base"]);
+  const none = contextRecorder(() => ({}));
+  await none.runTurn(localAgent, "p", 1000);
+  assert.equal("beforePromptAttempt" in none.seen[0]!, false);
+});
+
+// 無角色本機 agy reviewer（啟動時沒有 session）：真實 runCardReview + makeCardFlowRunTurn + 真實 runTeamTurn。
+function agyHarness(opts: { onAssigned?: () => void; promptFailOnce?: (swap: () => void) => boolean } = {}) {
+  const base: AgentRecord = {
+    pane_id: "w5:p9",
+    terminal_id: "term_new",
+    workspace_id: "w5",
+    tab_id: "w5:t1",
+    agent: "agy",
+    agent_status: "idle",
+  };
+  let live: AgentRecord = base;
+  const swap = () => {
+    live = { ...base, agent_session: id("writer-session") };
+  };
+  const prompts: string[] = [];
+  let currentPrompt = "";
+  let failed = false;
+  const assigned: unknown[] = [];
+  const resolvers: CodexSessionResolvers = {
+    machineOf: machineOfActor,
+    hasRemote: () => false,
+    findLocal: async () => undefined,
+    findRemote: async () => undefined,
+  };
+  const panePort: AgentStartPort = {
+    request: async (method) => {
+      if (method === "pane.layout") return { layout: { panes: [{ pane_id: "w5:p1", rect: { width: 200, height: 40 } }] } };
+      if (method === "pane.split") return { pane: { pane_id: "w5:p9", workspace_id: "w5", terminal_id: "term_new" } };
+      if (method === "pane.get") return { pane: { pane_id: "w5:p9", terminal_id: "term_new" } };
+      if (method === "agent.read") return { read: { text: "──\n>\n──\n? for shortcuts\n" } };
+      return {};
+    },
+    listAgentsWithWorkspaceNames: async () => [live],
+  };
+  const herdrPort = {
+    promptAgent: async (_t: unknown, text: string) => {
+      const formal = text.includes("<<<REVIEW_DATA");
+      if (formal && opts.promptFailOnce && !failed) {
+        failed = true;
+        opts.promptFailOnce(swap);
+        throw new HerdrError("agent.prompt", "agent_not_ready", "not ready");
+      }
+      currentPrompt = text;
+      prompts.push(text);
+      // 探測回合送出後 Herdr 才登記 session（本機 agy 的行為）。
+      if (!formal) live = { ...base, agent_session: id("agy-real-session") };
+    },
+    waitAgent: async () => live,
+    readAgent: async () => {
+      const begin = currentPrompt.match(/BRIDGE_BEGIN_[a-f0-9]+/)?.[0] ?? "";
+      const end = currentPrompt.match(/BRIDGE_END_[a-f0-9]+/)?.[0] ?? "";
+      return `${begin}\n${currentPrompt.includes("<<<REVIEW_DATA") ? goodReply : "OK"}\n${end}`;
+    },
+  };
+  const deps: ReviewFlowDeps = {
+    panePort,
+    readyTimeoutMs: 60,
+    readyPollMs: 5,
+    startAgent: async () => base,
+    runTurn: makeCardFlowRunTurn({
+      runTeamTurn,
+      herdr: herdrPort,
+      outputLines: 100,
+      resolvers,
+      baseContext: () => ({ promptRetry: { intervalMs: 1, timeoutMs: 200 } }),
+    }),
+    fingerprint: async () => "clean",
+    timeoutMs: 1000,
+    onRoleAssigned: (r) => {
+      assigned.push(r);
+      opts.onAssigned?.();
+    },
+  };
+  return { deps, prompts, assigned, swap, formalCount: () => prompts.filter((p) => p.includes("<<<REVIEW_DATA")).length };
+}
+const agyInput = (): ReviewFlowInput => ({ ...input(), author: { ...author, agent: "claude" }, requestedKind: "agy" });
+
+test("local agy reviewer without roles through the real runTeamTurn: probe obtains an independent session and the review passes", async () => {
+  const h = agyHarness();
+  const result = await runCardReview(h.deps, agyInput());
+  assert.ok(result.ok, result.ok ? "" : result.error);
+  assert.equal(result.ok && result.batch.verdict, "pass");
+  assert.equal(h.prompts.length, 2);
+  assert.equal(h.formalCount(), 1);
+  assert.equal(h.assigned.length, 1);
+});
+
+test("local agy reviewer without roles: pane swapped to the author's session after assignment is stopped before the first formal prompt", async () => {
+  const h = agyHarness({ onAssigned: () => h.swap() });
+  const result = await runCardReview(h.deps, agyInput());
+  assert.ok(result.ok, result.ok ? "" : result.error);
+  assert.equal(result.ok && result.batch.verdict, "inconclusive");
+  assert.equal(h.formalCount(), 0);
+  assert.equal(h.prompts.length, 1);
+  assert.equal(h.assigned.length, 1);
+});
+
+test("local agy reviewer without roles: pane swapped during an agent_not_ready retry gets no formal prompt", async () => {
+  const h = agyHarness({ promptFailOnce: (swap) => (swap(), true) });
+  const result = await runCardReview(h.deps, agyInput());
+  assert.ok(result.ok, result.ok ? "" : result.error);
+  assert.equal(result.ok && result.batch.verdict, "inconclusive");
+  assert.equal(h.formalCount(), 0);
+  assert.equal(h.prompts.length, 1);
 });
