@@ -2,7 +2,7 @@
 
 ## ISSUE-266：卡片指定本機 agy 當 PR reviewer 時，review 一定因「reviewer 的 session 不明」被拒
 
-更新日期：2026-12-15。狀態：**受阻**（2026-12-15）。探測修正與就緒快照核對已完成、自動化通過；但無角色入口在正式環境每次派送前的核對尚未生效，缺少條件為授權修改 `src/card-flow-turn.ts`（`test/card-flow-turn.test.ts` 已屬卡片允許的相關測試）；取得授權、轉傳 `beforePromptAttempt` 後才能回到「已修正、待驗收」。本機 agy 實機 PR review 尚未驗證。
+更新日期：2026-12-15。狀態：**已修正、待驗收**（2026-12-15）。探測修正、就緒快照核對與 `src/card-flow-turn.ts` 的派送前核對轉傳都已完成，自動化檢查通過；本機 agy 實機 PR review 尚未驗證。
 
 **使用者可見症狀：**`REQ-20261215-issue254-task-store-memory`（`roles.reviewer: local:agy:gemini-4-neon-medium`，作者為本機 codex）PR 開出後，loop 在 7 秒內停下：`review 沒有進行：reviewer 的 session 不明，無法確認與作者是不同 session，不採用這次 review`，接著 `autopick_stopped`。PR 階段的 review 沒有進行。
 
@@ -22,13 +22,17 @@
 
 **就緒快照修正（2026-12-15，第四版，已完成）：**`src/card-review-flow.ts` 兩個入口都在讀取／採用後續快照（`rebind()`）之前，先對原始就緒快照呼叫 `assertStableStartSession`，保留對後續快照的檢查。新增兩入口的迴歸測試（啟動 A、就緒 B、後續清單回到 A）：拒絕、零探測、零正式提示；有角色入口零指派，無角色且啟動已有 session 的入口保留既有的一次早期指派。codex 行為與原卡三種 agy 探測結果不變。
 
-**修正（2026-12-15，第三版，已修正、待驗收，派送鏈尚有缺口）：**範圍 `src/card-review-flow.ts`、`test/card-review-flow.test.ts`、`SPEC.md`、本檔。(a) 探測條件改為「codex，或非 codex **啟動時**沒有 session」；啟動時已有 session 的 reviewer 沿用既有指派時序（無角色在就緒前指派），之後觀測到 session 消失或更換即拒絕正式 review（零正式提示），不轉入探測。(b) 探測成功的非 codex 沿用指派前核對（兩入口）。(c) `ReviewFlowDeps.runTurn` 增加選用第 4 參數 `{ beforePromptAttempt }`，探測成功的非 codex 正式回合傳入同一份已驗證 reviewer 核對，要求派送鏈在每次首次與重試送出前呼叫。三種拒絕分開：指派前拒絕（零指派、零正式提示）、已指派後阻止派送（指派恰好一筆、替換者零正式提示）、正式回合後拒用結果（提示已送出，結果不採用）。保留三種必要探測結果、兩入口回呼順序與 codex 行為；獨立性檢查未放寬。
+**修正（2026-12-15，第三版，派送鏈缺口已由第五版補齊）：**範圍 `src/card-review-flow.ts`、`test/card-review-flow.test.ts`、`SPEC.md`、本檔。(a) 探測條件改為「codex，或非 codex **啟動時**沒有 session」；啟動時已有 session 的 reviewer 沿用既有指派時序（無角色在就緒前指派），之後觀測到 session 消失或更換即拒絕正式 review（零正式提示），不轉入探測。(b) 探測成功的非 codex 沿用指派前核對（兩入口）。(c) `ReviewFlowDeps.runTurn` 增加選用第 4 參數 `{ beforePromptAttempt }`，探測成功的非 codex 正式回合傳入同一份已驗證 reviewer 核對，要求派送鏈在每次首次與重試送出前呼叫。三種拒絕分開：指派前拒絕（零指派、零正式提示）、已指派後阻止派送（指派恰好一筆、替換者零正式提示）、正式回合後拒用結果（提示已送出，結果不採用）。保留三種必要探測結果、兩入口回呼順序與 codex 行為；獨立性檢查未放寬。
 
-**已知缺口（未完成，目前阻擋；解除條件：授權修改 `src/card-flow-turn.ts`）：**`makeCardFlowRunTurn`（`src/card-flow-turn.ts`）尚未把第 4 參數轉進 `runTeamTurn` 的 context，且 `src/main.ts` 的 `beforePromptAttempt` 只在卡片有角色時安裝；兩檔不在本卡授權範圍。因此正式環境的無角色入口在每次派送嘗試前的核對尚未生效，只有測試替身（模擬 `runTeamTurn` 呼叫回呼）驗證了 flow 端行為。所需修改：`src/card-flow-turn.ts` 轉傳 `context.beforePromptAttempt`（與 `baseContext` 的回呼串接）。
+**已知缺口（已於第五版補齊，保留歷史脈絡）：**第三、四版時 `makeCardFlowRunTurn`（`src/card-flow-turn.ts`）尚未把第 4 參數轉進 `runTeamTurn` 的 context，且 `src/main.ts` 的 `beforePromptAttempt` 只在卡片有角色時安裝，無角色入口在正式環境每次派送前的核對因此沒有生效，只有測試替身驗證了 flow 端行為。
 
-**測試（2026-12-15，本機 macOS，第四版，最新）：**`npm run build`、`npm run lint`、`npm run typecheck` 通過；完整 `npm test`：2772 個測試，2771 通過、0 失敗（1 個略過）；`card-review-flow` 61 項全過。純自動化，不等於實機驗收。
+**派送前核對轉傳（2026-12-15，第五版，已修正、待驗收）：**範圍 `src/card-flow-turn.ts`、`test/card-flow-turn.test.ts`、`SPEC.md`、本檔。`makeCardFlowRunTurn` 回傳的函式新增選用第 4 參數 `turnContext`，把 `baseContext(agent).beforePromptAttempt`（先跑）與 flow 傳入的 `beforePromptAttempt`（後跑）串接後轉進 `runTeamTurn`；只有一個就傳那個，都沒有就不加屬性，任一個丟錯即不送出；`observeSession: true` 與 `findCodexSession` 不變。`src/main.ts` 的既有角色核對不改。新增測試：(a) 單元：baseContext 無回呼時轉傳 flow 的回呼；兩者並存時先 base 後 turn、任一丟錯即不送出（前者丟錯不呼叫後者）；未傳 turnContext 時保留 base 行為、兩者皆無時不加屬性。(b) 端到端（真實 `runCardReview` + `makeCardFlowRunTurn` + `runTeamTurn`，無角色本機 agy、啟動時沒有 session）：探測取得非作者 session 後 review 通過；探測並指派後、首次正式派送前換成作者 session → 替換者零次正式提示（只有 1 次探測）、結果 inconclusive、`onRoleAssigned` 恰好 1 次；首次正式 `promptAgent` 丟 `agent_not_ready` 且在重試前換成作者 session → 重試前核對丟錯、零次正式提示、inconclusive。暫時停用轉傳時，這 4 項測試會失敗（已確認測試確實守住接線）。
 
-**前一版測試（2026-12-15，本機 macOS，第三版）：**`npm run build`、`npm run lint`、`npm run typecheck` 通過；完整 `npm test`：2770 個測試，2769 通過、0 失敗（1 個略過）。新增：啟動有 session 就緒時消失／更換 → 不探測、拒絕、零提示；指派後首次派送前與重試前換人 → 替換者零正式提示、指派恰好一筆；啟動有 session 的無角色 reviewer 維持「指派 → 正式回合」且零探測。有／無角色各一份；前輪同 session、缺 session、探測失敗、探測後換人、事件序列案例保留。純自動化，不等於實機驗收。
+**測試（2026-12-15，本機 macOS，第五版，最新）：**`npm run build`、`npm run lint`（329 個 TypeScript 檔）、`npm run typecheck` 通過；完整 `npm test`：2778 個測試，2777 通過、0 失敗（1 個略過）；`card-flow-turn` 20 項全過。純自動化，不等於實機驗收。
+
+**前一版測試（2026-12-15，本機 macOS，第四版）：**`npm run build`、`npm run lint`、`npm run typecheck` 通過；完整 `npm test`：2772 個測試，2771 通過、0 失敗（1 個略過）；`card-review-flow` 61 項全過。純自動化，不等於實機驗收。
+
+**更早版本測試（2026-12-15，本機 macOS，第三版）：**`npm run build`、`npm run lint`、`npm run typecheck` 通過；完整 `npm test`：2770 個測試，2769 通過、0 失敗（1 個略過）。新增：啟動有 session 就緒時消失／更換 → 不探測、拒絕、零提示；指派後首次派送前與重試前換人 → 替換者零正式提示、指派恰好一筆；啟動有 session 的無角色 reviewer 維持「指派 → 正式回合」且零探測。有／無角色各一份；前輪同 session、缺 session、探測失敗、探測後換人、事件序列案例保留。純自動化，不等於實機驗收。
 
 **未驗證：**本機 agy 當 PR reviewer 跑一次完整 `card review`／`card loop`（Herdr 是否在探測後登記 session、agy 是否正確處理只回 OK 的探測）。
 

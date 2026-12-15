@@ -64,7 +64,23 @@ export interface CardFlowTurnDeps {
 }
 
 export function makeCardFlowRunTurn(deps: CardFlowTurnDeps) {
-  return async (agent: AgentRecord, prompt: string, timeoutMs: number) => {
+  return async (
+    agent: AgentRecord,
+    prompt: string,
+    timeoutMs: number,
+    /** flow 傳入的每次派送前核對（ISSUE-266）：排在 baseContext 的核對之後；任一個丟錯就不送出。 */
+    turnContext?: Pick<TeamTurnContext, "beforePromptAttempt">,
+  ) => {
+    const base = deps.baseContext(agent);
+    const first = base.beforePromptAttempt;
+    const second = turnContext?.beforePromptAttempt;
+    const beforePromptAttempt =
+      first && second
+        ? async () => {
+            await first();
+            await second();
+          }
+        : (first ?? second);
     const turn = await deps.runTeamTurn(
       agent,
       prompt,
@@ -72,7 +88,8 @@ export function makeCardFlowRunTurn(deps: CardFlowTurnDeps) {
       timeoutMs,
       deps.outputLines,
       {
-        ...deps.baseContext(agent),
+        ...base,
+        ...(beforePromptAttempt ? { beforePromptAttempt } : {}),
         observeSession: true,
         findCodexSession: codexSessionFinderFor(deps.resolvers, agent),
       },
