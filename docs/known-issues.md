@@ -1,8 +1,93 @@
 # Known Issues
 
+## ISSUE-271：bridge 重啟後中斷的卡片任務要 5 個人工步驟才能接續，且沒有通知
+
+更新日期：2026-12-15。狀態：**待調查**（接續實測完成，記錄現況；尚未設計自動接續）。
+
+**使用者可見症狀：**卡片任務執行中重啟 bridge，task 變成 `blocked`（`status: unknown`），卡片留在 `in_progress`，notify 對象沒有收到任何通知；要接續得自己找出 task、切 workspace、改卡片狀態、換指令。
+
+**預期行為（使用者目標）：**中斷的任務能自動接著處理（重啟、額度用完、失敗後不用人工重派），至少要通知並給出一個接續指令。目前 SPEC 明定「重啟後 non-terminal task 不自動執行」，所以這是現況的限制，不是違反 SPEC。
+
+**重現方式／環境：**2026-12-15，本機 macOS，bridge main `03b7638`。沙盒卡 `REQ-20261215-s-resume-restart`（Lead 本機 agy orchestrator，implement 本機 claude，沙盒專案 L0）。第 2 個 implement 派出後、review／verify 進行中 `run.sh -r`。
+
+**觀察（2026-12-15）：**
+
+1. 重啟後 task 寫 `restart_reconciled`，狀態 `blocked`、原因「Bridge restarted; execution stopped being observed…no automatic redispatch」；卡片流程紀錄沒有新事件、沒有通知；worktree 與未提交修改都保留。
+2. `team cancel <task>` 從 console 下會被拒「task belongs to another workspace」，要先 `wk use <卡片 workspace>`。
+3. 取消後 `card assign … --worktree --coding` 被拒：卡片仍是 `in_progress`，只有 `ready` 能指派；要手動改卡片檔的 `status`。
+4. 改回 `ready` 後 `card assign … --worktree --coding` 仍被拒：worktree 已存在（訊息建議 `card cleanup` 或在目前 workspace 直接 `card assign`）。
+5. 在卡片 workspace 下 `card assign … --coding` 成功：沿用 workspace 裡原本的 agy Lead，Lead 看過工作樹後只派缺的步驟（沒有重做已完成的檔案），task 完成。
+6. 手動指派的 task 完成後不會自動 commit，要再下 `card commit`（結果正確，見 ISSUE-257）；之後 `card cleanup`。
+
+另一條已走過的路（ISSUE-266 修正卡）：WIP commit → `card cleanup`（保留分支）→ 改卡片並設回 ready → 重啟 bridge，autopick 以卡片的 Lead 從保留的分支重建 worktree 接續。可以全自動跑完後續，但要重啟 bridge 才會重撿（autopick 不重試同一程序已試過的卡），而且中間的修改會變成一個 WIP commit。
+
+**附帶限制：**
+
+- `agent start` 開出的本機 agy 不會預先信任新 worktree，停在資料夾信任提示（卡片流程會預先信任）。
+- 角色快照在任務建立時凍結，任務中改卡片的 `lead`／`roles` 對進行中的任務無效。
+- 本機 claude Worker 的 shell 工具會擋單獨的長 `sleep`，實測時無法用它製造等待空檔。
+
+**根因：**未確認是否要改設計；目前行為符合 SPEC 第 607 行「重啟後 non-terminal task 不自動執行」。
+
+**下一步：**依上面的人工步驟寫「自動接續」需求卡（至少：重啟後依卡片 notify 通知、提供一個接續指令把取消、改狀態、沿用 worktree 指派合成一步，完成後照專案等級繼續 commit／PR）。相關草稿 `REQ-20261111-quota-handoff`。
+
+## ISSUE-270：Worker 回報沒完成、請 Lead 決定時，agy Lead 仍直接派 review 與 verify
+
+更新日期：2026-12-15。狀態：**待調查**（只觀察到一次）。
+
+**使用者可見症狀：**沙盒卡 `REQ-20261215-s-resume-restart` 第 2 步的 claude Worker 回報「沒有建立檔案：shell 擋下 `sleep 300`，請 Lead 改指示或豁免」，本機 agy Lead（`gemini-pro-orchestrator-neon`）收到後沒有改派或回報阻擋，8 秒內直接派 review 與 verify。
+
+**預期行為：**Worker 明確回報未完成時，Lead 應重新派工、調整指示或停下回報，不應進入 review／verify。
+
+**環境：**2026-12-15，本機 macOS，bridge main `03b7638`。
+
+**根因：**未確認。review／verify 進行中就因接續實測重啟 bridge、task 被取消，沒看到 review／verify 會不會擋下缺檔的版本。
+
+**下一步：**再發生時保留 Lead 的規劃輸出；確認 bridge 是否有機制讓 Worker 的「未完成」影響下一步（例如 assignment 結果欄位）。
+
+## ISSUE-269：沙盒 L0 卡沒寫 PR reviewer 時，預設 reviewer 指向斷線的 machine，整張卡在開始前被拒
+
+更新日期：2026-12-15。狀態：**待調查**。
+
+**使用者可見症狀：**`REQ-20261215-s-resume-restart`（專案 L0，只做到 commit、不會進 PR 階段）的 `roles` 沒寫 `reviewer`，autopick 撿卡時以設定的預設 reviewer（遠端 machine，當時斷線）驗證角色，記錄 `failed：卡片角色指定無效：reviewer：machine 已斷線…不會 fallback 到本機`，任務沒有開始。
+
+**預期行為：**待討論：L0 卡不會用到 PR reviewer，可以略過該角色的連線檢查，或維持「開始前就擋」但訊息說明是預設值造成、建議在卡片寫 `reviewer`。
+
+**環境：**2026-12-15，本機 macOS，bridge main `03b7638`。
+
+**處理：**卡片補上本機 `reviewer`／`fixer` 後，因 autopick 不重撿同一程序已試過的卡，重啟 bridge 後才撿起。
+
+**根因：**未讀碼確認（推測角色驗證不分專案等級，一律驗證全部角色）。
+
+## ISSUE-268：Agent 忙碌時排隊的卡片通知延遲數小時才送達，舊事件看起來像新事件
+
+更新日期：2026-12-15。狀態：**待調查**。
+
+**使用者可見症狀：**notify 為 `agent:` pane 的卡片，事件發生時 Agent 忙碌、通知排隊。`REQ-20261215-issue266-agy-reviewer-session` 09:36 的 `autopick_stopped`（角色不合法）、09:57 的 `loop_stopped`、`autopick_stopped` 等通知在約 12:30 之後才陸續送進 pane，此時卡片已有新的 review 結果，容易被誤認為新的失敗。另一部分進度通知則被記成「放棄通知：進度事件已過期」。
+
+**預期行為：**送達的延遲通知標明事件時間（或「N 小時前」），或與「進度事件已過期」一樣對里程碑以外的舊事件放棄；至少不要讓舊的失敗看起來像剛發生。
+
+**環境：**2026-12-15，本機 macOS，bridge main `57f9d03`／`03b7638`，notify 對象為本機 claude pane。
+
+**根因：**未確認哪些事件類型會被放棄、哪些會一直排隊。
+
+## ISSUE-267：`card loop` 的 PR review 判 inconclusive 時沒有留下原因
+
+更新日期：2026-12-15。狀態：**待調查**。
+
+**使用者可見症狀：**PR #497 的 `card loop` review（reviewer 本機 claude sonnet）兩輪都在 20–30 秒內判 `inconclusive`，loop 以「同一個 head 的 review 連續 2 次 inconclusive」退回人工。卡片流程紀錄、`## Review 發現`、PR 頁面與 bridge console 都沒有 inconclusive 的原因，無法判斷是 reviewer 沒就緒、回覆格式不合、工作樹被改動還是其他原因。人工 `card review` 第 3 輪在 17 秒內 `pass`。
+
+**預期行為：**`inconclusive` 的原因（`inconclusiveReason`）寫進卡片流程紀錄或 Review 發現，`card loop` 停下時的通知也附上。
+
+**環境：**2026-12-15，本機 macOS，bridge main `57f9d03`。
+
+**根因（2026-12-15 讀碼，部分）：**`src/card-review-command.ts` 的人工 `card review` 會輸出 `inconclusive 的原因：…`，但 loop 路徑只寫 `review_verdict` 事件（判定，不含原因）。SPEC 寫 `autopick_stopped` 會附最後一筆 inconclusive 原因，這次的 `failed` 紀錄只有「連續 2 次 inconclusive（沒有可修的結論）」，原因沒有出現，尚未確認是沒有傳入還是被截掉。
+
+**下一步：**讀 loop 的 review 呼叫點與 `autopick_stopped` 原因擷取，確認原因在哪一層遺失。
+
 ## ISSUE-266：卡片指定本機 agy 當 PR reviewer 時，review 一定因「reviewer 的 session 不明」被拒
 
-更新日期：2026-12-15。狀態：**已修正、待驗收**（2026-12-15）。探測修正、就緒快照核對與 `src/card-flow-turn.ts` 的派送前核對轉傳都已完成，自動化檢查通過；本機 agy 實機 PR review 尚未驗證。
+更新日期：2026-12-15。狀態：**已驗收**（2026-12-15，本機 macOS，沙盒 PR）。修正於 PR #497 merge（`03b7638`）並重啟部署；本機 agy 實機 PR review 通過，見下方「實機驗收」。
 
 **使用者可見症狀：**`REQ-20261215-issue254-task-store-memory`（`roles.reviewer: local:agy:gemini-4-neon-medium`，作者為本機 codex）PR 開出後，loop 在 7 秒內停下：`review 沒有進行：reviewer 的 session 不明，無法確認與作者是不同 session，不採用這次 review`，接著 `autopick_stopped`。PR 階段的 review 沒有進行。
 
@@ -34,7 +119,13 @@
 
 **更早版本測試（2026-12-15，本機 macOS，第三版）：**`npm run build`、`npm run lint`、`npm run typecheck` 通過；完整 `npm test`：2770 個測試，2769 通過、0 失敗（1 個略過）。新增：啟動有 session 就緒時消失／更換 → 不探測、拒絕、零提示；指派後首次派送前與重試前換人 → 替換者零正式提示、指派恰好一筆；啟動有 session 的無角色 reviewer 維持「指派 → 正式回合」且零探測。有／無角色各一份；前輪同 session、缺 session、探測失敗、探測後換人、事件序列案例保留。純自動化，不等於實機驗收。
 
-**未驗證：**本機 agy 當 PR reviewer 跑一次完整 `card review`／`card loop`（Herdr 是否在探測後登記 session、agy 是否正確處理只回 OK 的探測）。
+**實機驗收（2026-12-15，本機 macOS，bridge main `03b7638`）：**沙盒卡 `REQ-20261215-s266-agy-reviewer-resume`（`roles.reviewer: local:agy:gemini-4-neon-medium`，作者為本機 claude；沙盒專案暫時改為 L1）開出沙盒 PR #15 後執行 `card review`：bridge 先送 509 字的探測提示、agy 回覆後再送 2,444 字的正式 review 提示；流程紀錄 `role_assigned` 為 `reviewer（第 1 輪）：agy（gemini-4-neon-medium）；machine=local`，沒有「session 不明」的拒絕，第 1 輪判定 `pass`（3 條驗收條件全部 met）。PR #15 驗收後關閉不合併，worktree 已清理，沙盒專案還原 L0。
+
+**未驗證：**`card loop` 自動流程中的本機 agy reviewer（本次是人工 `card review`）；`card fix` 由本機 agy 擔任；探測後 session 被替換的拒絕路徑只有自動化測試。
+
+**接續過程（2026-12-15，供日後參考）：**這張修正卡本身中途換過 Lead 與角色：第一個 task（codex Lead）規劃回合用完而失敗；codex 額度不足，使用者要求 codex 角色改由 agy 擔任，但角色快照在任務建立時凍結、`card assign --worktree` 不接受已存在的 worktree、autopick 不重撿同一程序已試過的卡。最後做法：在 worktree 做 WIP commit（`30d2e71`）→ `card cleanup`（保留分支）→ 改卡片 `lead`／`roles` 並設回 ready → 重啟 bridge；autopick 以卡片的 agy Lead 從保留的分支建 worktree 接續，只補 `src/card-flow-turn.ts` 的接線。PR #497 因此有兩個 commit（WIP 與正式）。換角色時被拒的原因：`review` 指定 `gemini-pro-orchestrator-neon` 不合法（該 profile 只有 analysis 能力，model 不在 review 允許清單），改用 `gemini-4-neon-medium`；PR `reviewer` 在修正前不能用本機 agy，改用本機 claude。
+
+**PR #497 自己的 review：**`card loop` 的 PR review（reviewer 為本機 claude）連兩輪 `inconclusive`、各約 20–30 秒結束，loop 退回人工；原因沒有留下紀錄（見 ISSUE-267）。人工重跑 `card review` 第 3 輪 `pass`，兩項 low 發現：SPEC 多餘的 `****`（已在 `7215d1a` 修正）、啟動時已有 session 的 reviewer 在 session 變動時比過去更早拒絕（SPEC 已描述，屬 fail closed）。CI 通過，本機完整 `npm test`：2778 個測試，2777 通過、0 失敗（1 個略過）。
 
 **原下一步（已採第一個做法）：**評估讓本機 agy reviewer 比照 codex 先送探測提示、等 session 登記後再檢查；或在卡片檢查時拒絕本機 agy 當 PR reviewer。在修好之前，卡片不要指定本機 agy 當 `reviewer`。
 
@@ -329,7 +420,7 @@
 
 ## ISSUE-257：同一張卡分多個 task 接續完成時，`card commit` 只 stage 最後一輪實作回報的檔案
 
-2026-12-15。狀態：**已修正、待驗收**（根因已讀碼確認；單元測試通過；尚未以實際多 task 卡片驗收）。
+2026-12-15。狀態：**已驗收**（2026-12-15，本機 macOS，沙盒卡兩個 task 接續後 `card commit`）。
 
 **使用者可見症狀：**`REQ-20261211-issue253-agy-cold-start` 先後由 5 個 task 在同一個 worktree 接續完成（前幾個因 ISSUE-255、codex 額度、agy-pod 連線、登入過期而取消或停下，後一輪都「從現有未 commit 修改接著做」）。最後一個 task（`task-71e1ce20…`）的 review 與 verify 驗的是整個 worktree（20 個路徑，指紋 `ef213790d00a`），但 `card commit` 只 commit 了 6 個檔案（最後一輪實作回報的 `files`），其餘 14 個（含 `src/agent-ready.ts`、`src/card-worktree-flow.ts`、新檔 `test/helpers/agy-screen.ts`）留在工作樹。`card commit` 回報成功、沒有警告。
 
@@ -352,7 +443,9 @@
 - 用 bridge 自己的 commit 把基準檔案一起提交後，再跑一次 `card commit` 會被判成「混合」而拒絕，不會重複 commit，但訊息不是「已提交」。
 - PR 預檢（`src/card-delivery-precheck.ts`）用的 `worktreePaths` 同樣只含 task 開始後變化的路徑，多 task 接續的卡片可能低估 PR diff。本次沒有修改，尚未確認實際影響。
 
-**未驗證／下一步：**用一張由多個 task 接續完成的卡片實際跑 `card commit`，確認提交範圍等於驗證時的 worktree。
+**實機驗收（2026-12-15，本機 macOS，bridge main `03b7638`）：**沙盒卡 `REQ-20261215-s-resume-restart`：第一個 task 建立 `docs/sr1.txt` 後 bridge 重啟、task 被取消；第二個 task（手動 `card assign --coding`）只建立 `docs/sr2.txt`。`card commit` 的 commit `de22d65` 同時含兩個檔案，回覆另列 `docs/sr1.txt` 為前一個 task 留下的修改，commit 後工作樹乾淨。
+
+**未驗證：**基準裡有刪除、改回原樣檔案的實機情境（只有單元測試）；PR 預檢對多 task 卡片的影響（見限制）。
 
 ## ISSUE-256：手動 `card assign` 的 task 以 `blocked` 結束時，卡片沒有流程紀錄、notify 對象收不到通知
 
