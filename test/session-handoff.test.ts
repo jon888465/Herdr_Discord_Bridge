@@ -323,35 +323,64 @@ test("unknown dispatch delivery never retries and restart quarantines verified h
   }
 });
 
-test("concurrent handoff verification and cancellation cannot race in-flight dispatch", async () => {
+async function checkConcurrentHandoff(delayFirstRosterRead = false) {
   const f = await fixture();
   try {
     const one = await f.checkpoint();
     const two = await f.checkpoint();
-    let release!: () => void;
+    if (delayFirstRosterRead) {
+      // Model a slow pre-dispatch check, outside the report turn's deadline.
+      const list = f.port.listAgentsWithWorkspaceNames;
+      f.port.listAgentsWithWorkspaceNames = async () => {
+        f.port.listAgentsWithWorkspaceNames = list;
+        await new Promise((resolve) => setTimeout(resolve, 2000));
+        return list();
+      };
+    }
+    let release: (() => void) | undefined;
+    let reportEntered!: () => void;
+    const entered = new Promise<void>((resolve) => {
+      reportEntered = resolve;
+    });
     f.beforeReport(
       () =>
         new Promise<void>((r) => {
           release = r;
+          reportEntered();
         }),
     );
     const running = f.runtime.verify(one.id, f.destination, "operator", true);
-    for (let i = 0; i < 100 && !release; i++)
-      await new Promise((r) => setTimeout(r, 10));
-    assert.ok(release);
-    await assert.rejects(
-      f.runtime.verify(two.id, f.destination, "operator", true),
-      /held/,
-    );
-    await assert.rejects(f.runtime.cancel(one.id), /progress/);
-    release();
-    await running;
+    try {
+      await Promise.race([
+        entered,
+        running.then(() => {
+          throw new Error("verify finished before reaching the report wait");
+        }),
+      ]);
+      assert.ok(release);
+      await assert.rejects(
+        f.runtime.verify(two.id, f.destination, "operator", true),
+        /held/,
+      );
+      await assert.rejects(f.runtime.cancel(one.id), /progress/);
+    } finally {
+      // A failed assertion can occur before or during the report wait.
+      f.beforeReport(async () => {});
+      release?.();
+      await running;
+    }
     assert.equal(f.prompts.length, 1);
     await f.runtime.cancel(one.id);
   } finally {
     await f.close();
   }
-});
+}
+
+test("concurrent handoff verification and cancellation cannot race in-flight dispatch", () =>
+  checkConcurrentHandoff());
+
+test("concurrent handoff still guards dispatch after a slow pre-dispatch check", () =>
+  checkConcurrentHandoff(true));
 
 test("accept rechecks dirty content and does not transfer stale ownership", async () => {
   const f = await fixture();
