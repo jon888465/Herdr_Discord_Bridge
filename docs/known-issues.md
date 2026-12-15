@@ -534,9 +534,19 @@
 - 舊 journal 遷移工具：`scripts/herdr-compact-task-journals`（預設 `--dry-run`；`--apply` 先備份到 0700／0600 的獨立目錄，再逐檔原子替換並讀回驗證，任何一檔驗證失敗即停止）。與 store 共用同一份驗證、壓縮與原子寫入函式。bridge 啟動與任何自動路徑都不呼叫它（有測試檢查 `main.ts`、`team-task-store.ts`、`team-task-engine.ts` 沒有引用）。
 - 範圍外：handoff journal、記憶體快取設計（維持 #495）都沒改。副作用：壓縮後不再保留終態之前各事件的完整 task，`events()` 對壓縮 journal 會明確報錯。
 - 自動化驗證（2026-12-15，本機 macOS）：`npm run build`、`npm run lint`、`npm run typecheck` 均通過。新增 `test/team-task-journal-compact.test.ts` 16 項（一般與 coding task 到三種終態都寫 v4 且只有最後事件有完整 task、重建 store 後 `get`／`list`／`eventIndex` 相同、終態後更新維持 v4、未結束維持完整 v2／v3、14 種壞的壓縮 journal 被拒絕、遷移工具的 dry-run／apply／備份權限／失敗停止／符號連結／備份已存在／備份在目標內等）；`test/card-sync.test.ts` 新增對照完整 journal、終態後寫入與重啟的 `terminalSequence` 測試；既有 engine、coding-workflow、orchestration、questions 測試改用 `eventIndex()`。本機完整 `npm test` 共 2,795 項，2,794 通過、0 失敗、1 項 Linux 專屬測試略過，結束碼 0。
-- **未驗證：**(1) 實機量測：壓縮後磁碟用量與 bridge 啟動峰值、RSS 都沒量。(2) bridge 尚未重啟部署這次修改，執行中的 bridge 仍是舊程式。(3) **遷移沒有對實際 state 目錄執行**（也沒有 dry-run 過實際資料）；現有約 281 份舊 journal 仍是完整格式，須由使用者另外同意後先 `--dry-run` 再 `--apply`。(4) Discord／Herdr 端到端未驗證。
+- **部署與遷移（2026-12-15，本機 macOS）：**PR #499 squash merge 進 main（`1f10195`）。使用者同意後，先確認沒有進行中的串流並停下 bridge，對實際 state 目錄執行遷移工具：先 `--dry-run`，再 `--apply`，結束碼 0。265 份已結束的 journal 全部壓縮，合計 361.7 MB → 9.8 MB；備份在 state 目錄旁的 `team-tasks-backup-<時間>`（265 份、約 345 MB，目錄 0700、檔案 0600）。`team-tasks` 目錄從 486 MB 降到 151 MB，剩下的主要是 23 份未結束的 journal（22 份 blocked、1 份 cancelling，約 138 MB），工具依設計略過。接著以 `scripts/run.sh -r` 重啟，bridge 讀進壓縮後的 journal 沒有錯誤。啟動後用 inspector 強制 GC 再量，量完即關閉 inspector：
 
-**未驗證／下一步：**跑過幾個卡片或 team task 後再量一次 GC 後 heapUsed 與 RSS，確認不再隨任務累積，之後才改為已驗收。要降低啟動峰值與 RSS，現有舊 journal 需要用上述工具（經使用者同意）遷移；遷移前後各量一次啟動峰值與 RSS。Discord／Herdr 端到端行為部署後尚未特別驗證。
+  | 項目 | #495 部署後（`a6703e4`，未遷移） | 遷移後（`1f10195`） |
+  |---|---|---|
+  | GC 後 heapUsed | 41 MB | 37 MB |
+  | heapTotal | — | 39 MB |
+  | RSS | 470 MB | 334 MB |
+
+  啟動峰值（`phys_footprint_peak`）這次沒有量。
+- **遷移工具預設目錄錯誤（2026-12-15 實機發現，已修正、待驗收）：**不加 `--dir` 時，工具用 `stateDirectory()` 找目錄；沒有設定 `HERDR_PLUGIN_STATE_DIR` 時，那是獨立安裝的 `~/.config/herdr-discord-bridge/state`。但 `scripts/run.sh` 在沒有獨立安裝的 config.json、只有 Herdr plugin 的 config.json 時，會改用 Herdr plugin 的 state 目錄（`~/.local/state/herdr/plugins/herdr-discord-bridge`）啟動 bridge。手動執行工具時沒有這個環境變數，所以預設目錄跟 bridge 實際用的不一樣，工具找不到目錄而停下（沒有改任何檔案）。當次改用 `--dir` 指定。修正：新增 `cliStateDirectory()`，規則與 `scripts/run.sh` 相同（明確指定的環境變數優先；沒有指定、沒有獨立安裝的 config.json、有 Herdr plugin 的 config.json 時，用 Herdr plugin 的 state 目錄）；遷移工具改用它，並在輸出第一段印出「目標目錄」。測試：`test/team-task-journal-compact.test.ts` 新增 2 項（四種情境的預設目錄、輸出含目標目錄），該檔 18 項全過。用修正後的建置不加 `--dir` 對實際環境 `--dry-run`，目標目錄為 Herdr plugin 的 state 目錄下的 `team-tasks`，可壓縮 0 份（已全部遷移）。
+- **未驗證：**(1) 啟動峰值沒有量。(2) 23 份未結束的 journal 沒有壓縮；它們多是之前重啟後留下的 blocked task，要先確認不需要接續、`team cancel` 進入終態，下次寫入時才會壓縮（是否處理由使用者決定）。(3) 備份目錄保留中，觀察數日沒問題再由使用者決定是否刪除。(4) Discord／Herdr 端到端未驗證。
+
+**未驗證／下一步：**跑過幾個卡片或 team task 後再量一次 GC 後 heapUsed 與 RSS，確認不再隨任務累積，之後才改為已驗收。Discord／Herdr 端到端行為部署後尚未特別驗證。
 
 ## ISSUE-253：agy 輸入框未繪出即收到第一個 prompt，任務停在派送事件
 

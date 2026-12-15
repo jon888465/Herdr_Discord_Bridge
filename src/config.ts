@@ -230,6 +230,47 @@ export function stateDirectory(): string {
   );
 }
 
+/**
+ * 在 bridge 之外手動執行的工具用的 state 目錄，規則與 `scripts/run.sh` 相同：
+ * 有 `HERDR_PLUGIN_STATE_DIR` 就用它；沒有指定 config／state 目錄、
+ * 獨立安裝的 config.json 不存在、Herdr plugin 的 config.json 存在時，
+ * 改用 Herdr plugin 的 state 目錄；其餘情況同 `stateDirectory()`。
+ */
+export function cliStateDirectory(
+  env: NodeJS.ProcessEnv = process.env,
+  home: string = os.homedir(),
+  exists: (file: string) => boolean = fs.existsSync,
+): string {
+  if (env.HERDR_PLUGIN_STATE_DIR) return env.HERDR_PLUGIN_STATE_DIR;
+  const configDir =
+    env.HERDR_PLUGIN_CONFIG_DIR ||
+    path.join(home, ".config", "herdr-discord-bridge");
+  if (
+    !env.HERDR_PLUGIN_CONFIG_DIR &&
+    !exists(path.join(configDir, "config.json")) &&
+    exists(
+      path.join(
+        home,
+        ".config",
+        "herdr",
+        "plugins",
+        "config",
+        "herdr-discord-bridge",
+        "config.json",
+      ),
+    )
+  )
+    return path.join(
+      home,
+      ".local",
+      "state",
+      "herdr",
+      "plugins",
+      "herdr-discord-bridge",
+    );
+  return path.join(configDir, "state");
+}
+
 function safeStateFile(value: unknown): string {
   if (typeof value !== "string" || value.length === 0)
     return DEFAULTS.stateFile;

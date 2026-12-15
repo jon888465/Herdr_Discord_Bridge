@@ -102,10 +102,15 @@ export function compactTaskJournals(options: CompactOptions): CompactResult {
     if (options.apply) {
       backupDirectory = path.resolve(
         options.backupDirectory ??
-          defaultBackupDirectory(directory, (options.now ?? (() => new Date()))()),
+          defaultBackupDirectory(
+            directory,
+            (options.now ?? (() => new Date()))(),
+          ),
       );
       if (inside(directory, resolveExisting(backupDirectory)))
-        throw new Error("backup directory must be outside the target directory");
+        throw new Error(
+          "backup directory must be outside the target directory",
+        );
       result.backupDirectory = backupDirectory;
     }
     const names = fs
@@ -177,7 +182,8 @@ export const COMPACT_USAGE = `用法：herdr-compact-task-journals [--dry-run | 
 事件索引＋最後一份完整快照（schemaVersion 4）。預設只列出會壓縮的檔案（--dry-run）。
 --apply  先把原檔備份到 --backup-dir（預設：目標目錄旁的 <目錄名>-backup-<時間>），再逐檔原子替換；
          任何一檔驗證失敗就停下，該檔保持原樣。
---dir    journal 目錄（預設：state 目錄下的 team-tasks）
+--dir    journal 目錄（預設：bridge state 目錄下的 team-tasks；state 目錄的找法與 scripts/run.sh 相同，
+         沒有獨立安裝的 config.json 而有 Herdr plugin 的 config.json 時，用 Herdr plugin 的 state 目錄）
 bridge 啟動時不會自動遷移；這個工具只能手動執行。`;
 
 export function runCompactCli(
@@ -209,13 +215,15 @@ export function runCompactCli(
   if (apply && dryRun) return fail("--dry-run 與 --apply 不能同時使用");
   if (backupDirectory && !apply)
     return fail("--backup-dir 只能搭配 --apply 使用");
+  const target = path.resolve(directory ?? defaultDirectory());
   const result = compactTaskJournals({
-    directory: path.resolve(directory ?? defaultDirectory()),
+    directory: target,
     apply,
     backupDirectory,
   });
   const lines: string[] = [];
   lines.push(apply ? "模式：--apply" : "模式：--dry-run（不會修改任何檔案）");
+  lines.push(`目標目錄：${target}`);
   if (result.backupDirectory) lines.push(`備份目錄：${result.backupDirectory}`);
   let before = 0;
   let after = 0;
