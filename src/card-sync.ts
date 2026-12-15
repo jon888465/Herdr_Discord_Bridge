@@ -61,10 +61,9 @@ export function taskSourceFrom(store: TeamTaskStore): TaskSource {
         ),
       };
       if (terminalTask(task.state)) {
-        const index = store
-          .events(taskId)
-          .findIndex((event) => event.task.state === task.state);
-        snapshot.terminalSequence = index < 0 ? undefined : index + 1;
+        snapshot.terminalSequence = store
+          .eventIndex(taskId)
+          .find((event) => event.state === task.state)?.sequence;
       }
       return snapshot;
     },

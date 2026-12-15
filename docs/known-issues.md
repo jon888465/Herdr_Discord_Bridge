@@ -529,7 +529,14 @@
 
 常駐的 JS heap 降約 94%。RSS 仍有約 470 MB：啟動時仍要逐份 `JSON.parse` 全部 journal 做驗證，解析時的峰值約 734 MB，回收後的空間沒有立即還給系統；每次更新任務也會重讀並驗證該任務的整份 journal，大 journal 更新時仍有短暫峰值（推論，未量測）。
 
-**未驗證／下一步：**跑過幾個卡片或 team task 後再量一次 GC 後 heapUsed 與 RSS，確認不再隨任務累積，之後才改為已驗收。要降低啟動峰值與 RSS，需要縮小 journal（只記差異或任務結束後壓縮），不在本次修正範圍。Discord／Herdr 端到端行為部署後尚未特別驗證。
+**第 2 點：已結束 task 的 journal 壓縮（2026-12-15，原始碼；卡片 `REQ-20261215-issue254-journal-compact`）：**
+- 修正範圍：task 寫入終態（completed／failed／cancelled）那次，journal 改寫成 schemaVersion 4「事件索引＋最後一份完整快照」，前面事件只留 `sequence`、`at`、`type`、`state`；寫入仍是 tmp＋fsync＋atomic rename。終態後再寫入也維持 v4。未結束的 task 維持完整 v2／v3。`readJournal` 同時接受完整與壓縮格式，壓縮格式驗證序號連續、`at`、狀態轉移、planning 開頭、最後事件的完整 task（`validateTask`、終態、檔名）；新增 `TeamTaskStore.eventIndex()`，`card-sync` 改用它計算 `terminalSequence`。格式細節見 `SPEC.md` Phase 1 Durable Task Engine。
+- 舊 journal 遷移工具：`scripts/herdr-compact-task-journals`（預設 `--dry-run`；`--apply` 先備份到 0700／0600 的獨立目錄，再逐檔原子替換並讀回驗證，任何一檔驗證失敗即停止）。與 store 共用同一份驗證、壓縮與原子寫入函式。bridge 啟動與任何自動路徑都不呼叫它（有測試檢查 `main.ts`、`team-task-store.ts`、`team-task-engine.ts` 沒有引用）。
+- 範圍外：handoff journal、記憶體快取設計（維持 #495）都沒改。副作用：壓縮後不再保留終態之前各事件的完整 task，`events()` 對壓縮 journal 會明確報錯。
+- 自動化驗證（2026-12-15，本機 macOS）：`npm run build`、`npm run lint`、`npm run typecheck` 均通過。新增 `test/team-task-journal-compact.test.ts` 16 項（一般與 coding task 到三種終態都寫 v4 且只有最後事件有完整 task、重建 store 後 `get`／`list`／`eventIndex` 相同、終態後更新維持 v4、未結束維持完整 v2／v3、14 種壞的壓縮 journal 被拒絕、遷移工具的 dry-run／apply／備份權限／失敗停止／符號連結／備份已存在／備份在目標內等）；`test/card-sync.test.ts` 新增對照完整 journal、終態後寫入與重啟的 `terminalSequence` 測試；既有 engine、coding-workflow、orchestration、questions 測試改用 `eventIndex()`。本機完整 `npm test` 共 2,795 項，2,794 通過、0 失敗、1 項 Linux 專屬測試略過，結束碼 0。
+- **未驗證：**(1) 實機量測：壓縮後磁碟用量與 bridge 啟動峰值、RSS 都沒量。(2) bridge 尚未重啟部署這次修改，執行中的 bridge 仍是舊程式。(3) **遷移沒有對實際 state 目錄執行**（也沒有 dry-run 過實際資料）；現有約 281 份舊 journal 仍是完整格式，須由使用者另外同意後先 `--dry-run` 再 `--apply`。(4) Discord／Herdr 端到端未驗證。
+
+**未驗證／下一步：**跑過幾個卡片或 team task 後再量一次 GC 後 heapUsed 與 RSS，確認不再隨任務累積，之後才改為已驗收。要降低啟動峰值與 RSS，現有舊 journal 需要用上述工具（經使用者同意）遷移；遷移前後各量一次啟動峰值與 RSS。Discord／Herdr 端到端行為部署後尚未特別驗證。
 
 ## ISSUE-253：agy 輸入框未繪出即收到第一個 prompt，任務停在派送事件
 

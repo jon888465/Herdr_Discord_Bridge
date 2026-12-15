@@ -330,6 +330,64 @@ test("the real journal and the sync work together: a failed task is logged once 
   );
 });
 
+test("compacted v4 journals give the same terminalSequence as the full journal, also after later writes and a restart", () => {
+  const journal = realJournal();
+  journal.create({ taskId: "task-a", prompt: "p", lead, workers: [] });
+  for (const state of ["running", "synthesizing"] as const)
+    journal.update("task-a", "step", (t) => {
+      t.state = state;
+    });
+  // 結束前是完整 journal：把它原封不動複製成「舊的完整終態 journal」當對照。
+  const directory = journal.journalDirectory();
+  const file = path.join(directory, "task-a.json");
+  const fullBefore = JSON.parse(fs.readFileSync(file, "utf8"));
+  journal.update("task-a", "step", (t) => {
+    t.state = "completed";
+  });
+  const compact = JSON.parse(fs.readFileSync(file, "utf8"));
+  assert.equal(compact.schemaVersion, 4);
+  const finalEvent = compact.events.at(-1);
+  const fullTerminal = {
+    schemaVersion: 2,
+    events: [...fullBefore.events, finalEvent],
+  };
+  const legacyDir = fs.mkdtempSync(path.join(os.tmpdir(), "card-sync-full-"));
+  fs.writeFileSync(
+    path.join(legacyDir, "task-a.json"),
+    JSON.stringify(fullTerminal),
+  );
+  const legacy = new TeamTaskStore(legacyDir);
+  const expected = taskSourceFrom(legacy).get("task-a")?.terminalSequence;
+  assert.equal(expected, 4);
+  assert.equal(taskSourceFrom(journal).get("task-a")?.terminalSequence, expected);
+  journal.update("task-a", "later_note", (t) => {
+    t.detail = "note";
+  });
+  assert.equal(taskSourceFrom(journal).get("task-a")?.terminalSequence, expected);
+  const restarted = new TeamTaskStore(directory);
+  assert.equal(
+    taskSourceFrom(restarted).get("task-a")?.terminalSequence,
+    expected,
+  );
+  const logs = [legacy, restarted].map((source) => {
+    const { rootDir, store } = setup();
+    store.create(card(ID));
+    assert.deepEqual(
+      syncCards({
+        rootDir,
+        tasks: taskSourceFrom(source),
+        assignments: { list: () => [assigned()] },
+        now: () => "2026-11-02T09:00:00Z",
+      }).updated,
+      [ID],
+    );
+    return logOf(store).map((e) => [e[1], e[3]]);
+  });
+  assert.deepEqual(logs[1], logs[0]);
+  assert.deepEqual(logs[0], [["completed", "task-a-4"]]);
+  fs.rmSync(legacyDir, { recursive: true, force: true });
+});
+
 const assigned = (patch: Partial<CardAssignment> = {}): CardAssignment => ({
   taskId: "task-a",
   cardId: ID,

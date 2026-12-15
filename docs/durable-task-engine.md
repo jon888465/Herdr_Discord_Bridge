@@ -41,15 +41,15 @@ Phase 2 正常執行會等待 blocked 問題回答後的原 turn 報告；觀察
 ## 持久化與故障
 
 路徑：既有 state directory 下的 `team-tasks/<task-id>.json`，與 routing／Agent Pool 檔案分開。
-Phase 2 新寫入 schema version 為 2，可讀舊 v1 並於 mutation 升級。Coding 任務寫入 schema v3，讀取仍接受 v1 與 v2；v2 journal 若帶 coding mode 會失敗。每個 event 有連續 sequence、timestamp、type 與完整 after-image。Coding artifact 檔放在 journal 目錄的 `artifacts/` 下，不寫進被審查的工作樹。Read-only review／verify artifact 另記開始與結束指紋；期間漂移的證據不能當通過。
+Phase 2 新寫入 schema version 為 2，可讀舊 v1 並於 mutation 升級。Coding 任務寫入 schema v3，讀取仍接受 v1 與 v2；v2 journal 若帶 coding mode 會失敗。未結束的 task 每個 event 有連續 sequence、timestamp、type 與完整 after-image。task 寫入終態時（ISSUE-254）改寫成 schema v4：前面的 event 只留 sequence、timestamp、type 與 state 索引，最後一個 event 保留完整 task（完整規則見 `SPEC.md`）。Coding artifact 檔放在 journal 目錄的 `artifacts/` 下，不寫進被審查的工作樹。Read-only review／verify artifact 另記開始與結束指紋；期間漂移的證據不能當通過。
 整份 journal 透過同目錄唯一 temporary file、0600、file fsync、atomic rename 寫入；POSIX 再 fsync directory。
 Windows 保留 file fsync／rename，沒有 POSIX directory fsync 保證。
 單一檔案同時是 journal 與可重建狀態，避免 snapshot 與 journal 雙檔提交不一致。
 
 啟動時驗證 schema、event sequence、immutable identity、狀態轉移與 Assignment 結構；未知版本／損毀拒絕啟動，不丟棄任務。
 未完成 rename 的 `.tmp` 不當成已提交紀錄。寫入失敗停止該 engine 派送，保留 reservation，需處理磁碟後重啟核對；不以記憶體狀態冒充保存成功。
-每個 task 的每個 event 都保存 after-image，適合目前最多 64 Assignments 的規模，但儲存量隨事件／報告成長。
-Phase 1 沒有自動 retention、compaction、schema migration 或跨 Bridge writer lock；同 bot 的既有 instance lock 保留，獨立 bot 不可共用 state directory。
+未結束 task 的每個 event 都保存 after-image，適合目前最多 64 Assignments 的規模，但儲存量隨事件／報告成長；task 結束時壓縮成 v4，之後不再隨事件數平方成長。
+沒有自動 retention、啟動時自動 schema migration 或跨 Bridge writer lock；舊的已結束 journal 只能用手動工具 `scripts/herdr-compact-task-journals` 遷移（預設 dry-run，bridge 不會自動呼叫）。同 bot 的既有 instance lock 保留，獨立 bot 不可共用 state directory。
 
 ## 重啟核對
 
