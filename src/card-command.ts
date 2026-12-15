@@ -636,6 +636,12 @@ async function commitCard(
     `已 commit 到分支 ${outcome.branch}（${outcome.sha.slice(0, 12)}）：${outcome.files.join("、")}`,
     `這是 task ${outcome.taskId} 通過 review 與驗證的版本（指紋 ${outcome.fingerprint.slice(0, 12)}）；沒有 push。下一步：card pr ${id}`,
   ];
+  if (outcome.preexistingFiles?.length)
+    lines.splice(
+      1,
+      0,
+      `其中 ${outcome.preexistingFiles.length} 個是這個 task 開始前就有的未提交修改（前一個 task 留下的，也在 review 與驗證的工作樹裡）：${outcome.preexistingFiles.join("、")}`,
+    );
   const logged = store.recordEvent(id, {
     event: "committed",
     taskId: outcome.taskId,
