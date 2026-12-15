@@ -117,9 +117,156 @@ export interface TaskJournalEvent {
   // Each event is a complete after-image: replay is deterministic, including reports.
   task: DurableTeamTask;
 }
-interface Journal {
+/** 壓縮後的事件索引：不含完整 task，只保留序號、時間、類型與當時的狀態。 */
+export interface TaskJournalEventIndex {
+  sequence: number;
+  at: string;
+  type: string;
+  state: TaskState;
+}
+/** 完整格式（schemaVersion 1/2/3）：每個事件都是完整 after-image。 */
+export interface FullJournal {
   schemaVersion: 1 | 2 | 3;
   events: TaskJournalEvent[];
+}
+/** 壓縮格式（schemaVersion 4）：前 n-1 個事件是索引，最後一個事件保留完整 task。 */
+export interface CompactJournal {
+  schemaVersion: 4;
+  events: Array<TaskJournalEventIndex | TaskJournalEvent>;
+}
+export type Journal = FullJournal | CompactJournal;
+
+const isFullEvent = (
+  event: TaskJournalEventIndex | TaskJournalEvent,
+): event is TaskJournalEvent => (event as TaskJournalEvent).task !== undefined;
+const indexOf = (
+  event: TaskJournalEventIndex | TaskJournalEvent,
+): TaskJournalEventIndex => ({
+  sequence: event.sequence,
+  at: event.at,
+  type: event.type,
+  state: isFullEvent(event) ? event.task.state : event.state,
+});
+
+/** 讀取並驗證 journal 文字；完整與壓縮格式共用，遷移工具也用同一份規則。 */
+export function parseTaskJournal(raw: string, name: string): Journal {
+  const parsed: unknown = JSON.parse(raw);
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed))
+    throw new Error(`unsupported or invalid task journal: ${name}`);
+  const journal = parsed as Journal;
+  if (
+    ![1, 2, 3, 4].includes(journal.schemaVersion) ||
+    !Array.isArray(journal.events) ||
+    !journal.events.length
+  )
+    throw new Error(`unsupported or invalid task journal: ${name}`);
+  const events: unknown[] = journal.events;
+  for (const [index, event] of events.entries()) {
+    const value = event as TaskJournalEvent | null;
+    if (
+      !value ||
+      typeof value !== "object" ||
+      value.sequence !== index + 1 ||
+      typeof value.type !== "string" ||
+      !value.type ||
+      !validDate(value.at)
+    )
+      throw new Error(`invalid task journal event: ${name}`);
+  }
+  if (journal.schemaVersion === 4) return parseCompact(journal, name);
+  let previous: DurableTeamTask | undefined;
+  for (const event of journal.events as TaskJournalEvent[]) {
+    if (!event.task || typeof event.task !== "object")
+      throw new Error(`invalid task journal event: ${name}`);
+    if (journal.schemaVersion < 3 && event.task.codingMode)
+      throw new Error("coding task requires schema v3");
+    if (journal.schemaVersion >= 3 && !event.task.codingMode)
+      throw new Error("schema v3 task is not a coding task");
+    validateTask(event.task);
+    if (name !== `${event.task.taskId}.json`)
+      throw new Error("task journal identity mismatch");
+    if (previous) validateUpdate(previous, event.task);
+    else if (event.task.state !== "planning")
+      throw new Error("task journal must start in planning");
+    previous = event.task;
+  }
+  return journal;
+}
+function parseCompact(journal: CompactJournal, name: string): CompactJournal {
+  const last = journal.events.length - 1;
+  let previous: TaskState | undefined;
+  for (const [index, event] of journal.events.entries()) {
+    if (index < last) {
+      if ((event as { task?: unknown }).task !== undefined)
+        throw new Error(
+          `compact task journal prefix event must not carry a task: ${name}`,
+        );
+      const state = (event as TaskJournalEventIndex).state;
+      if (typeof state !== "string" || !Object.hasOwn(transitions, state))
+        throw new Error(`invalid task journal event state: ${name}`);
+      if (previous === undefined) {
+        if (state !== "planning")
+          throw new Error("task journal must start in planning");
+      } else assertTaskTransition(previous, state);
+      previous = state;
+      continue;
+    }
+    if (index === 0)
+      throw new Error(
+        `compact task journal needs at least two events: ${name}`,
+      );
+    const final = event as TaskJournalEvent;
+    if (!final.task || typeof final.task !== "object")
+      throw new Error(`compact task journal final event needs a task: ${name}`);
+    validateTask(final.task);
+    if (name !== `${final.task.taskId}.json`)
+      throw new Error("task journal identity mismatch");
+    const declared = (final as { state?: unknown }).state;
+    if (declared !== undefined && declared !== final.task.state)
+      throw new Error(`compact task journal final state mismatch: ${name}`);
+    assertTaskTransition(previous!, final.task.state);
+    if (!terminalTask(final.task.state))
+      throw new Error(`compact task journal must end in a terminal state: ${name}`);
+  }
+  return journal;
+}
+/** 已結束的完整 journal → 事件索引＋最後一份完整快照。 */
+export function compactTaskJournal(journal: FullJournal): CompactJournal {
+  return {
+    schemaVersion: 4,
+    events: journal.events.map((event, index) =>
+      index === journal.events.length - 1 ? event : indexOf(event),
+    ),
+  };
+}
+/** tmp（wx、0600）＋fsync＋rename＋目錄 fsync；失敗時清掉 tmp。 */
+export function writeTaskJournalAtomic(
+  directory: string,
+  name: string,
+  journal: Journal,
+): void {
+  const file = path.join(directory, name);
+  const tmp = `${file}.${randomUUID()}.tmp`;
+  try {
+    const fd = fs.openSync(tmp, "wx", 0o600);
+    try {
+      fs.writeFileSync(fd, JSON.stringify(journal) + "\n");
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
+    fs.renameSync(tmp, file);
+    if (process.platform !== "win32") {
+      const dir = fs.openSync(directory, "r");
+      try {
+        fs.fsyncSync(dir);
+      } finally {
+        fs.closeSync(dir);
+      }
+    }
+  } finally {
+    if (fs.existsSync(tmp)) fs.unlinkSync(tmp);
+  }
 }
 
 /** One atomically replaced, fsynced journal per task; no separately committed snapshot. */
@@ -132,42 +279,15 @@ export class TeamTaskStore {
       .readdirSync(directory)
       .filter((n) => n.endsWith(".json"))) {
       const journal = this.readJournal(name);
-      const latest = journal.events.at(-1)!;
+      const latest = journal.events.at(-1) as TaskJournalEvent;
       this.latestEvents.set(latest.task.taskId, latest);
     }
   }
   private readJournal(name: string): Journal {
-    const journal = JSON.parse(
+    return parseTaskJournal(
       fs.readFileSync(path.join(this.directory, name), "utf8"),
-    ) as Journal;
-    if (
-      ![1, 2, 3].includes(journal.schemaVersion) ||
-      !Array.isArray(journal.events) ||
-      !journal.events.length
-    )
-      throw new Error(`unsupported or invalid task journal: ${name}`);
-    let previous: DurableTeamTask | undefined;
-    for (const [index, event] of journal.events.entries()) {
-      if (
-        event.sequence !== index + 1 ||
-        typeof event.type !== "string" ||
-        !event.type ||
-        !validDate(event.at)
-      )
-        throw new Error(`invalid task journal event: ${name}`);
-      if (journal.schemaVersion < 3 && event.task.codingMode)
-        throw new Error("coding task requires schema v3");
-      if (journal.schemaVersion >= 3 && !event.task.codingMode)
-        throw new Error("schema v3 task is not a coding task");
-      validateTask(event.task);
-      if (name !== `${event.task.taskId}.json`)
-        throw new Error("task journal identity mismatch");
-      if (previous) validateUpdate(previous, event.task);
-      else if (event.task.state !== "planning")
-        throw new Error("task journal must start in planning");
-      previous = event.task;
-    }
-    return journal;
+      name,
+    );
   }
   list(workspaceId?: string): DurableTeamTask[] {
     return [...this.latestEvents.values()]
@@ -179,9 +299,20 @@ export class TeamTaskStore {
     if (!task) throw new Error("Team Task not found");
     return structuredClone(task);
   }
+  /** 完整格式（v1/v2/v3）的事件；壓縮 journal 沒有完整歷史，請改用 eventIndex() 或 get()。 */
   events(id: string): TaskJournalEvent[] {
     if (!this.latestEvents.has(id)) throw new Error("Team Task not found");
-    return this.readJournal(`${id}.json`).events;
+    const journal = this.readJournal(`${id}.json`);
+    if (journal.schemaVersion === 4)
+      throw new Error(
+        "task journal is compact (schema v4) and has no full event history; use eventIndex() or get()",
+      );
+    return journal.events;
+  }
+  /** 每個事件的序號、時間、類型與狀態；完整與壓縮 journal 都可用。 */
+  eventIndex(id: string): TaskJournalEventIndex[] {
+    if (!this.latestEvents.has(id)) throw new Error("Team Task not found");
+    return this.readJournal(`${id}.json`).events.map(indexOf);
   }
   create(input: TeamTaskInput): DurableTeamTask {
     if (this.latestEvents.has(input.taskId))
@@ -220,7 +351,7 @@ export class TeamTaskStore {
     const cached = this.latestEvents.get(id);
     if (!cached) throw new Error("Team Task not found");
     let events = this.historyForUpdate(id);
-    const latest = events.at(-1)!;
+    const latest = events.at(-1) as TaskJournalEvent;
     const task = structuredClone(
       cached.sequence === latest.sequence ? cached.task : latest.task,
     );
@@ -236,7 +367,9 @@ export class TeamTaskStore {
   journalDirectory(): string {
     return this.directory;
   }
-  private historyForUpdate(id: string): TaskJournalEvent[] {
+  private historyForUpdate(
+    id: string,
+  ): Array<TaskJournalEventIndex | TaskJournalEvent> {
     this.assertWritable();
     try {
       return this.readJournal(`${id}.json`).events;
@@ -254,11 +387,11 @@ export class TeamTaskStore {
   private write(
     task: DurableTeamTask,
     type: string,
-    events: TaskJournalEvent[] = [],
+    events: Array<TaskJournalEventIndex | TaskJournalEvent> = [],
   ): void {
     this.assertWritable();
     validateTask(task);
-    const old = events.at(-1);
+    const old = events.at(-1) as TaskJournalEvent | undefined;
     if (old) validateUpdate(old.task, task);
     const event: TaskJournalEvent = {
       sequence: (old?.sequence ?? 0) + 1,
@@ -266,37 +399,19 @@ export class TeamTaskStore {
       type,
       task: structuredClone(task),
     };
-    const name = `${task.taskId}.json`;
-    const file = path.join(this.directory, name);
-    const tmp = `${file}.${randomUUID()}.tmp`;
     try {
-      events.push(event);
-      const journal: Journal = {
-        schemaVersion: task.codingMode ? 3 : 2,
-        events,
-      };
-      const fd = fs.openSync(tmp, "wx", 0o600);
-      try {
-        fs.writeFileSync(fd, JSON.stringify(journal) + "\n");
-        fs.fsyncSync(fd);
-      } finally {
-        fs.closeSync(fd);
-      }
-      fs.renameSync(tmp, file);
-      if (process.platform !== "win32") {
-        const dir = fs.openSync(this.directory, "r");
-        try {
-          fs.fsyncSync(dir);
-        } finally {
-          fs.closeSync(dir);
-        }
-      }
+      // 結束時壓縮：之前的事件只留索引，最後一個事件保留完整 task。
+      const journal: Journal = terminalTask(task.state)
+        ? { schemaVersion: 4, events: [...events.map(indexOf), event] }
+        : {
+            schemaVersion: task.codingMode ? 3 : 2,
+            events: [...(events as TaskJournalEvent[]), event],
+          };
+      writeTaskJournalAtomic(this.directory, `${task.taskId}.json`, journal);
       this.latestEvents.set(task.taskId, event);
     } catch (error) {
       this.poisoned = true;
       throw error;
-    } finally {
-      if (fs.existsSync(tmp)) fs.unlinkSync(tmp);
     }
   }
 }

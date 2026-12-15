@@ -428,13 +428,16 @@ test("v1 journals remain readable, next mutation upgrades to v2 and question ide
         }),
       /history removed/,
     );
+    // 取消後 journal 會壓縮，先抓下仍是完整格式的第一個事件當作舊紀錄。
+    const firstEvent = f.store.events("task")[0];
     await f.engine.cancel("task");
     await f.done;
     // A real pre-Phase-2 record contains no questions or origin.
     const file = join(f.dir, "task.json");
-    const journal = JSON.parse(readFileSync(file, "utf8"));
-    journal.schemaVersion = 1;
-    journal.events = journal.events.slice(0, 1);
+    const journal = {
+      schemaVersion: 1,
+      events: [structuredClone(firstEvent)],
+    };
     delete journal.events[0].task.origin;
     writeFileSync(file, JSON.stringify(journal));
     const old = new TeamTaskStore(f.dir);

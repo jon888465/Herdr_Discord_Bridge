@@ -608,7 +608,13 @@ Lead 仍由已選取的 live Agent 擔任。可不委派而直接完成工作；
 - cancel 停止後續派送，重用官方 Ctrl-C，等待 active turn 停止後才 cancelled／release；**等待派送期間（Herdr 的 `agent.prompt` 要等 Agent 自己停下才返回）每秒檢查一次，已記錄的 turn 其 Agent 身份相符且在 working 時先送一次 Ctrl-C，不必等 Agent 目前的長時間指令結束（ISSUE-061，已驗收：agy；Claude Code 與 Worker 路徑未實測，Ctrl-C 不保證子行程停下）；idle 的 turn 不送、每個 turn 至多一次、派送仍須先 settle 才釋放保留；**未知 identity、uncertain delivery、recovered active turn 保留 cancelling 並要求檢查。不得關閉共享 CLI。
 - **剛啟動、還沒有 session 的 Agent（ISSUE-066，已驗收；`working` 且身份不明的拒絕分支僅有單元測試）：** 派工時 Lead／Worker 的 session 可能是空的（例如 `agy` 要處理完第一個 prompt 才被 Herdr 登記 session）。等待回應時，若派工時沒有 session，**允許 session「第一次出現」**（pane、terminal、workspace、Agent 種類都沒變），並記住它；之後換成別的值或消失仍是「Agent identity changed」。派工時就有 session 的 Agent 規則不變（必須維持同一個 session）。`team cancel` 遇到「任務記錄的 session 是空的」的 turn：pane／terminal／workspace／Agent 種類都相符且目前已 `idle`／`done` → **不送任何訊號**直接收尾並釋放保留；`working`／`blocked` 且身份不明仍照舊拒絕送訊號、保留 cancelling。
 - ISSUE-014 correlation/settlement、動態 replanning、零 Worker、lazy start、existing-session reuse 與 conversation/attach/watch 保留。
-- 不實作 auto resume、prompt replay、跨 bot writer lock、journal compaction／retention 或 durable Discord delivery。
+- 不實作 auto resume、prompt replay、跨 bot writer lock、journal retention（刪除舊 journal）或 durable Discord delivery。已結束 task 的 journal 壓縮見下一條（ISSUE-254）。
+- **已結束 task 的 journal 壓縮（2026-12-15，ISSUE-254 第 2 點）：**
+  - 格式：未結束（non-terminal）的 task 維持完整格式（schemaVersion 2／coding 為 3，每個事件都是完整 after-image），重啟後接續與 recovery 需要完整歷史。task 寫入終態（completed／failed／cancelled）那次，改寫成 schemaVersion 4「事件索引＋最後一份完整快照」：前面每個事件只留 `sequence`、`at`、`type`、`state`，最後一個事件保留完整 `task`。寫入沿用同目錄唯一 tmp、0600、file fsync、atomic rename 與 POSIX directory fsync。終態後若再寫入（例如 `completed -> completed` 的補充欄位），讀既有 v4 journal、通過 `validateUpdate` 後，把前一個最後事件降為索引、新增事件保留完整 `task`，仍是 v4。
+  - 讀取：`readJournal` 同時接受 v1／v2／v3 完整格式（規則不變，另拒絕 `null`／非物件與缺 `task` 的事件）與 v4。v4 驗證：`events` 非空；每個事件 `sequence` 連續、`type` 非空字串、`at` 合法；最後一個之前的事件不得帶 `task`，`state` 須是合法狀態，第一個必須是 planning，相鄰狀態須通過 `assertTaskTransition`；最後一個事件必須帶完整 `task` 並通過 `validateTask`，若有 `state` 須與 `task.state` 相同，檔名須等於 `<taskId>.json`，與前一個狀態的轉移合法，且 `task.state` 是終態；只有一個事件的 v4（同時是 planning 與終態）拒絕。不合法一律拒絕啟動，不丟棄任務。
+  - API：`TeamTaskStore.eventIndex(id)` 回傳每個事件的 `{ sequence, at, type, state }`，完整與壓縮 journal 都可用；`events(id)` 只適用完整格式，遇到 v4 會丟出錯誤並指向 `eventIndex()`／`get()`。`card-sync` 以 `eventIndex()` 找第一次進入目前終態的序號，壓縮前後結果相同。壓縮 journal 不再保留終態之前各事件的完整 task（例如每個事件當下的 report）；最終狀態、事件歷程（時間、類型、狀態）仍保留。
+  - 舊 journal 遷移：`scripts/herdr-compact-task-journals`（需先 `npm run build`）。預設 `--dry-run` 只列出會壓縮的檔案與前後位元組數；`--apply` 先把原檔備份到 `--backup-dir`（預設在目標目錄旁的 `<目錄名>-backup-<時間>`，目錄 0700、檔案 0600、不覆寫既有備份），再逐檔原子替換並讀回驗證。任何一檔驗證失敗就停下，該檔與後面的檔案保持原樣；遇符號連結、`--backup-dir` 在目標目錄內都直接拒絕。已壓縮與未結束的 journal 略過，`artifacts/` 不處理。**這是手動工具：bridge 啟動與任何自動路徑都不得呼叫它。**
+  - 驗收狀態：自動化測試見 `docs/known-issues.md` ISSUE-254。實機量測（壓縮後磁碟與啟動峰值）、bridge 重啟部署，以及對實際 state 目錄執行遷移，皆未驗證；遷移須由使用者另外同意後才執行。
 
 自動化只驗證 fixtures；部署／live 驗收以 ISSUE-020 為準。
 

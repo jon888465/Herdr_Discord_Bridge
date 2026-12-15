@@ -776,7 +776,7 @@ test("coding review findings are replanned without failing the review assignment
     const saved = JSON.parse(
       readFileSync(join(h.dir, "tasks", `${task.taskId}.json`), "utf8"),
     );
-    assert.equal(saved.schemaVersion, 3);
+    assert.equal(saved.schemaVersion, 4);
     assert.match(
       h.prompts.map((item) => item.text).join("\n"),
       /finding f1|Finding refs: f1|"id":"f1"/,
@@ -1348,22 +1348,28 @@ test("zero-worker coding ask does not complete, while a general ask stays compat
     const journal = JSON.parse(
       readFileSync(join(general.dir, "tasks", "task-general.json"), "utf8"),
     );
-    assert.equal(journal.schemaVersion, 2);
-    journal.schemaVersion = 1;
-    writeFileSync(
-      join(general.dir, "tasks", "task-general.json"),
-      JSON.stringify(journal),
-    );
+    // 已結束的一般任務是壓縮格式（schemaVersion 4）。
+    assert.equal(journal.schemaVersion, 4);
+    // v1/v2 完整格式相容性與 v2 拒絕 coding，改用尚未結束的完整 journal 檢查。
+    const fullName = "task-full.json";
+    const fullFile = join(general.dir, "tasks", fullName);
+    general.store.create({
+      taskId: "task-full",
+      prompt: "full journal",
+      lead: general.lead,
+      workers: [general.author],
+    });
+    const full = JSON.parse(readFileSync(fullFile, "utf8"));
+    assert.equal(full.schemaVersion, 2);
+    full.schemaVersion = 1;
+    writeFileSync(fullFile, JSON.stringify(full));
     assert.equal(
-      new TeamTaskStore(join(general.dir, "tasks")).get("task-general").state,
-      "completed",
+      new TeamTaskStore(join(general.dir, "tasks")).get("task-full").state,
+      "planning",
     );
-    journal.schemaVersion = 2;
-    journal.events[0].task.codingMode = true;
-    writeFileSync(
-      join(general.dir, "tasks", "task-general.json"),
-      JSON.stringify(journal),
-    );
+    full.schemaVersion = 2;
+    full.events[0].task.codingMode = true;
+    writeFileSync(fullFile, JSON.stringify(full));
     assert.throws(
       () => new TeamTaskStore(join(general.dir, "tasks")),
       /schema v3/,
@@ -1783,7 +1789,7 @@ test("ISSUE-106: rejected writer plan starts nothing, corrected plan completes a
       /completed assignments.*will not be redone/,
     );
     assert.equal(
-      h.store.events(task.taskId).filter((e) => e.type === "plan_rejected")
+      h.store.eventIndex(task.taskId).filter((e) => e.type === "plan_rejected")
         .length,
       1,
     );
@@ -1914,8 +1920,15 @@ for (const failure of ["parse", "count"]) {
       });
       assert.equal(task.state, "completed", task.detail);
       assert.equal(task.planRejections?.length, 1);
-      const rejected = h.store.events(task.taskId).find(e => e.type === "plan_rejected");
-      assert.equal(rejected?.task.assignments.length, 0);
+      const rejected = h.store.eventIndex(task.taskId).find(e => e.type === "plan_rejected");
+      assert.ok(rejected);
+      // 壓縮後事件不再帶完整 task；assignment 只會新增不會移除，
+      // 所以每個 assignment 都晚於被拒絕的事件，即代表被拒絕的計畫沒有建立 assignment。
+      assert.ok(
+        task.assignments.every(
+          (item) => Date.parse(item.createdAt) >= Date.parse(rejected.at),
+        ),
+      );
       assert.equal(task.assignments.length, 3);
       if (failure === "count") assert.equal(task.planRejections?.[0]?.errorMessage, "too many assignments");
     } finally {

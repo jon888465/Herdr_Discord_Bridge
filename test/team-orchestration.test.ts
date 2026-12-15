@@ -1417,7 +1417,7 @@ test("ISSUE-238 a report resend is recorded in the task journal with the assignm
     );
     assert.equal(
       store
-        .events("resend")
+        .eventIndex("resend")
         .filter((e) => e.type === "report_resend_requested").length,
       2,
     );

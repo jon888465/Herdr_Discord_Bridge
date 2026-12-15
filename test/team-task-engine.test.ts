@@ -238,14 +238,16 @@ test("durable dynamic multi-round task persists plans, reports, journal and froz
     assert.deepEqual(f.released, [input.taskId]);
     const loaded = new TeamTaskStore(join(f.dir, "tasks"));
     assert.deepEqual(loaded.get(input.taskId), result);
-    const events = loaded.events(input.taskId);
+    // 結束後 journal 是壓縮格式：事件索引保留歷程，完整 task 只在最後一份快照。
+    const events = loaded.eventIndex(input.taskId);
     assert.equal(events.filter((e) => e.type === "plan_validated").length, 3);
-    assert.ok(events.some((e) => e.task.state === "running"));
-    assert.ok(events.some((e) => e.task.state === "synthesizing"));
+    assert.ok(events.some((e) => e.state === "running"));
+    assert.ok(events.some((e) => e.state === "synthesizing"));
     assert.equal(
-      events.find((e) => e.type === "task_completed")?.task.synthesis,
-      "Verified synthesis",
+      events.find((e) => e.type === "task_completed")?.state,
+      "completed",
     );
+    assert.equal(loaded.get(input.taskId).synthesis, "Verified synthesis");
     assert.throws(
       () =>
         loaded.update(input.taskId, "bad", (t) => {
