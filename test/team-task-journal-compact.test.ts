@@ -15,6 +15,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { initialCodingState } from "../src/coding-workflow.js";
+import { cliStateDirectory } from "../src/config.js";
 import {
   compactTaskJournals,
   runCompactCli,
@@ -106,7 +107,10 @@ for (const coding of [false, true])
       const reloaded = new TeamTaskStore(dir);
       assert.deepEqual(reloaded.get("task-a"), store.get("task-a"));
       assert.deepEqual(reloaded.list(), store.list());
-      assert.deepEqual(reloaded.eventIndex("task-a"), store.eventIndex("task-a"));
+      assert.deepEqual(
+        reloaded.eventIndex("task-a"),
+        store.eventIndex("task-a"),
+      );
       assert.deepEqual(
         reloaded.eventIndex("task-a").map((event) => event.state),
         ["planning", ...steps],
@@ -172,7 +176,8 @@ test("non-terminal tasks keep full v2/v3 journals and expose events", (t) => {
     const journal = readJson(join(dir, `${id}.json`));
     assert.equal(journal.schemaVersion, version);
     assert.equal(journal.events.length, 3);
-    for (const event of journal.events) assert.equal(typeof event.task, "object");
+    for (const event of journal.events)
+      assert.equal(typeof event.task, "object");
     const events: TaskJournalEvent[] = store.events(id);
     assert.equal(events.length, 3);
     assert.deepEqual(
@@ -189,7 +194,10 @@ function compactJournalFixture(t: test.TestContext) {
   drive(store, "t1", PATHS.completed!);
   return { journal: readJson(join(dir, "t1.json")), root: dir };
 }
-type Mutable = { schemaVersion: number; events: Array<Record<string, unknown> & { task?: Record<string, unknown> }> };
+type Mutable = {
+  schemaVersion: number;
+  events: Array<Record<string, unknown> & { task?: Record<string, unknown> }>;
+};
 function rejectsCompact(
   t: test.TestContext,
   mutate: (journal: Mutable) => void,
@@ -204,11 +212,31 @@ function rejectsCompact(
 }
 
 test("readJournal rejects invalid compact journals", (t) => {
-  rejectsCompact(t, (j) => (j.events[1]!.sequence = 5), /invalid task journal event/);
-  rejectsCompact(t, (j) => (j.events[1]!.at = "nope"), /invalid task journal event/);
-  rejectsCompact(t, (j) => (j.events[1]!.type = ""), /invalid task journal event/);
-  rejectsCompact(t, (j) => (j.events[1]!.state = "bogus"), /invalid task journal event state/);
-  rejectsCompact(t, (j) => (j.events[0]!.state = "running"), /start in planning/);
+  rejectsCompact(
+    t,
+    (j) => (j.events[1]!.sequence = 5),
+    /invalid task journal event/,
+  );
+  rejectsCompact(
+    t,
+    (j) => (j.events[1]!.at = "nope"),
+    /invalid task journal event/,
+  );
+  rejectsCompact(
+    t,
+    (j) => (j.events[1]!.type = ""),
+    /invalid task journal event/,
+  );
+  rejectsCompact(
+    t,
+    (j) => (j.events[1]!.state = "bogus"),
+    /invalid task journal event state/,
+  );
+  rejectsCompact(
+    t,
+    (j) => (j.events[0]!.state = "running"),
+    /start in planning/,
+  );
   rejectsCompact(
     t,
     (j) => (j.events[1]!.state = "completed"),
@@ -244,7 +272,11 @@ test("readJournal rejects invalid compact journals", (t) => {
     (j) => (j.events[1]!.task = structuredClone(j.events[3]!.task)),
     /must not carry a task/,
   );
-  rejectsCompact(t, (j) => (j.events[3]!.state = "failed"), /final state mismatch/);
+  rejectsCompact(
+    t,
+    (j) => (j.events[3]!.state = "failed"),
+    /final state mismatch/,
+  );
   rejectsCompact(t, () => undefined, /identity mismatch/, "other.json");
   const dir = tmp(t);
   writeFileSync(join(dir, "n.json"), "null");
@@ -315,7 +347,10 @@ function migrationFixture(t: test.TestContext) {
 test("migration --dry-run (default and explicit) changes nothing and creates no backup", (t) => {
   const { base, dir } = migrationFixture(t);
   const before = snapshotDir(base);
-  for (const args of [["--dir", dir], ["--dry-run", "--dir", dir]]) {
+  for (const args of [
+    ["--dir", dir],
+    ["--dry-run", "--dir", dir],
+  ]) {
     const result = runCompactCli(args, () => "/unused");
     assert.equal(result.code, 0, result.stderr + result.stdout);
     assert.match(result.stdout, /a-v1\.json/);
@@ -481,4 +516,67 @@ test("nothing in the bridge's automatic paths references the migration tool", ()
     const text = readFileSync(join(process.cwd(), "src", file), "utf8");
     assert.doesNotMatch(text, /task-journal-compact|compactTaskJournals/);
   }
+});
+
+test("migration CLI default state directory follows the scripts/run.sh fallback", () => {
+  const home = "/home/user";
+  const standalone = join(home, ".config", "herdr-discord-bridge");
+  const plugin = join(
+    home,
+    ".config",
+    "herdr",
+    "plugins",
+    "config",
+    "herdr-discord-bridge",
+    "config.json",
+  );
+  const pluginState = join(
+    home,
+    ".local",
+    "state",
+    "herdr",
+    "plugins",
+    "herdr-discord-bridge",
+  );
+  const existing = (files: string[]) => (file: string) => files.includes(file);
+  // 只有 Herdr plugin 的 config.json：用 Herdr plugin 的 state 目錄。
+  assert.equal(cliStateDirectory({}, home, existing([plugin])), pluginState);
+  // 獨立安裝的 config.json 存在：維持獨立安裝的 state 目錄。
+  assert.equal(
+    cliStateDirectory(
+      {},
+      home,
+      existing([join(standalone, "config.json"), plugin]),
+    ),
+    join(standalone, "state"),
+  );
+  // 兩者都沒有：同 stateDirectory() 的預設值。
+  assert.equal(
+    cliStateDirectory({}, home, existing([])),
+    join(standalone, "state"),
+  );
+  // 明確指定的目錄永遠優先，不 fallback。
+  assert.equal(
+    cliStateDirectory(
+      { HERDR_PLUGIN_STATE_DIR: "/srv/state" },
+      home,
+      existing([plugin]),
+    ),
+    "/srv/state",
+  );
+  assert.equal(
+    cliStateDirectory(
+      { HERDR_PLUGIN_CONFIG_DIR: "/srv/config" },
+      home,
+      existing([plugin]),
+    ),
+    join("/srv/config", "state"),
+  );
+});
+
+test("migration CLI output names the target directory", (t) => {
+  const { dir } = migrationFixture(t);
+  const result = runCompactCli([], () => dir);
+  assert.equal(result.code, 0, result.stderr + result.stdout);
+  assert.ok(result.stdout.includes(`目標目錄：${dir}`), result.stdout);
 });
