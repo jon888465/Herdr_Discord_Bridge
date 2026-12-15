@@ -1,5 +1,27 @@
 # Known Issues
 
+## ISSUE-265：取消上一個 team task 後，下一個 task 的規劃提示沒有進到 codex Lead，task 停在派送
+
+更新日期：2026-12-15。狀態：**待調查**（觀察到 1 次；根因未確認；未重現）。
+
+**使用者可見症狀：**bridge console 下 `team ask` 後顯示 `Team Task accepted`，接著印出 `agent.prompt prompt+wait target=<Lead pane> chars=2570`，沒有錯誤。之後 codex Lead 沒有開始新回合：輸入框是空的、Herdr 狀態是 `done`，codex 的 rollout 沒有任何新紀錄。task 紀錄停在 `turn_dispatched` 約 20 分鐘，沒有派工給 Worker；若不處理，要等 `teamTurnTimeoutMs`（1 小時）逾時。
+
+**預期行為：**提示送達 Lead 並開始規劃；送不進去時明確失敗或有限度重試，不靜默等到回合逾時。
+
+**重現環境與時間線（2026-12-15，本機 macOS，bridge console，Lead 為本機 codex、既有 session，不是剛啟動的 agent）：**
+
+1. 第一個 task 因 Team 沒有可用 Worker（登記的 pane 已失效、profile 已不存在），Lead 規劃回 `{"assignments":[]}`，進入 synthesis。
+2. 05:44:21Z `team cancel` 該 task；05:44:23Z bridge 判定 Lead 仍在 `working`，記下 `cancel_signal_intent` 並對 Lead pane 送出取消訊號（`cancelAgent`，即 Ctrl-C）。
+3. codex 的 rollout 顯示這個 synthesis 回合沒有被中斷，05:44:50Z 正常 `task_complete`；05:44:51Z bridge 記 `cancel_turn_settled`、`task_cancelled`。
+4. 調整 Team 成員後，05:45:21Z 送出第二個 `team ask`，05:45:23Z `turn_dispatched` 到同一個 codex Lead。rollout 的最後一筆仍是 05:44:50Z，提示沒有被 codex 收到。
+5. 06:05:08Z 取消第二個 task，06:05:23Z 以相同內容送出第三個 task：Lead 14 秒內回規劃，兩個 Worker 各跑兩回合，06:11:21Z `task_completed`。
+
+**根因：**未確認。可疑點是步驟 2 的 Ctrl-C：它送出時 codex 在幾秒內就自然結束了回合，訊號可能留在 codex 的輸入狀態裡（例如進入「再按一次離開」之類的狀態），吞掉了下一個貼上的提示。這只是推論，沒有比對 codex 當下的畫面，也沒有重現。症狀和 [ISSUE-147](#issue-147task-內本機-agy-worker-沒有收到第一個-promptherdr-回-ok-但-pane-是空的task-一直等到逾時)（Herdr 回 ok 但 pane 沒有收到提示）相同，但這次是既有 session 的 codex Lead，不是剛啟動的 agy Worker，兩案是否同根因不明。
+
+**處理：**人工 `team cancel` 後重送。沒有改程式。
+
+**下一步：**重現步驟 2：Lead 在 `working` 的最後幾秒收到取消訊號、自己又正常結束後，立刻對同一個 Lead 派新 task，觀察提示是否進到輸入框，並在派送前後各讀一次 Lead 畫面（只讀 `visible`，避免讀 history 造成 pane 捲動）。若能重現，再評估派送後確認 Lead 已進入 `working` 或 rollout 出現新回合，否則明確失敗或重送一次。
+
 ## ISSUE-264：外部 Linux 平行測試的 concurrent handoff 與 Phase 4 quota failover 失敗
 
 更新日期：2026-12-15。外部 Linux（4 核、Node v24、平行數 3）在 `18730f0`、`68f2973` 各跑兩次完整 `npm test`；修正版 `760d5fd` 另跑一次，見下方「外部驗收」。兩項用 `--test-concurrency=1 --test-name-pattern=…` 單獨重跑均通過。預期在完整套件中也能驗證派送互斥及保留 dirty work 的接手流程。
@@ -327,7 +349,7 @@
 
 ## ISSUE-254：bridge 程序記憶體佔用偏高（約 0.9–1 GB），疑似洩漏
 
-2026-12-11。狀態：**待調查**（只量到現況，沒有成長趨勢與根因）。
+2026-12-15。狀態：**待調查**（只量到現況，沒有成長趨勢與根因）。
 
 **使用者可見症狀：**本機 macOS（實體記憶體約 5 GB）記憶體吃緊時查看，bridge 主程序（`node dist/src/index.js`）的記憶體佔用在常駐行程中排第二。整機狀況：PhysMem 已用 4,994 MB（wired 2,241 MB、compressor 1,685 MB）、只剩 106 MB 未用；swap 已用 4,420／5,120 MB；CPU sys 58.9%。記憶體吃緊可能拖慢 Agent 冷啟動，放大 ISSUE-253 的時序問題（推測，未量測）。
 
@@ -342,6 +364,8 @@
 | 2026-12-11 09:59 | 22 時 26 分 | 1,006 MB | 14 MB | 期間 bridge 在跑 ISSUE-253 卡片（開 worktree、多個 Worker、128 次提問） |
 
 `top` 的 MEM 包含壓縮與 swap 的部分，跟 RSS 不同。12 分鐘內從 931 MB 到 1,006 MB（約 +75 MB），10 分鐘內 +19 MB。有上升，但這段時間剛好有卡片在跑，**分不出是洩漏還是工作中的正常用量**；要在沒有卡片執行時再量，或比對 heap snapshot。同時整機 swap 由 5,120 MB 擴大到 6,144 MB（已用 5,029 MB），記憶體吃緊仍在加劇。
+
+**2026-12-15 再量一次（本機 macOS，實體記憶體 6 GB；bridge 於 2026-12-14 14:21 +0800 啟動，執行的 commit 未記錄）：**14:29 +0800、已執行約 24 小時 8 分。`footprint` 量到 962 MB，其中約 804 MB 已被壓縮（`top` 的 CMPRS），峰值（`phys_footprint_peak`）1,643 MB。量測當下沒有進行中的串流（`active-streams.json` 為空），但約 20 分鐘前剛跑完一個 team task。整機 PhysMem 已用 6,048 MB（compressor 2,278 MB）、只剩 83 MB 未用，swap 已用 1,326／2,048 MB；bridge 仍是記憶體佔用最高的常駐程序。看板程序（`card-board-cli.js`）為 121 MB。兩次量測都在啟動約一天後落在 1 GB 左右，峰值超過 1.6 GB，代表執行中曾經大量配置；仍分不出是持續洩漏，還是工作時的高峰沒有還給系統。
 
 **已確認根因：**未確認。可能方向（未驗證）：串流或輸出緩衝沒有釋放、卡片／task 帳本在記憶體裡越積越多、遠端 machine 連線或 tunnel 的物件沒有回收。
 
