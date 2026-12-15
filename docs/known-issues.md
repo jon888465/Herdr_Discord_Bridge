@@ -305,6 +305,8 @@
 
 **測試命令與結果（2026-12-15，本機 macOS）：**`npm run build` 通過；`node --test --test-concurrency=2 dist/test/card-commit.test.js dist/test/card-command.test.js dist/test/autopick.test.js dist/test/card-delivery-precheck.test.js`：178 項全過；`npm run lint`、`npm run typecheck` 通過。`card-commit` 新增回歸測試：基準有修改、刪除、新增及改回原樣的檔案，最後一輪只改一個檔案，commit 後工作樹乾淨、內容等於驗證時的工作樹。既有第一項測試改為預期基準時的未追蹤檔也被提交。
 
+**外部測試（2026-12-15，外部 Linux、4 核、平行數 3，經聊天室 `hdb-test`）：**第一版 `82aed0d` 為 2,750 項：2,743 通過、6 失敗、1 略過，清單外的失敗是 `rd-commit: card commit refuses a credential title before git add or commit`，與 GitHub CI 同時抓到（測試替身沒有 `git status` 輸出，標題檢查前就先丟出別的錯誤）。修正為先檢查機敏標題、再讀工作樹後，`60f96c5` 為 2,750 項：2,744 通過、5 失敗（全為 ISSUE-263 已知差異，`knownOnly=true`）、1 略過；CI（macOS、ubuntu）同樣通過，PR #493 merge 為 `6a56919`。
+
 **限制：**
 
 - 用 bridge 自己的 commit 把基準檔案一起提交後，再跑一次 `card commit` 會被判成「混合」而拒絕，不會重複 commit，但訊息不是「已提交」。
@@ -372,13 +374,17 @@
 
 **2026-12-15 再量一次（本機 macOS，實體記憶體 6 GB；bridge 於 2026-12-14 14:21 +0800 啟動，執行的 commit 未記錄）：**14:29 +0800、已執行約 24 小時 8 分。`footprint` 量到 962 MB，其中約 804 MB 已被壓縮（`top` 的 CMPRS），峰值（`phys_footprint_peak`）1,643 MB。量測當下沒有進行中的串流（`active-streams.json` 為空），但約 20 分鐘前剛跑完一個 team task。整機 PhysMem 已用 6,048 MB（compressor 2,278 MB）、只剩 83 MB 未用，swap 已用 1,326／2,048 MB；bridge 仍是記憶體佔用最高的常駐程序。看板程序（`card-board-cli.js`）為 121 MB。兩次量測都在啟動約一天後落在 1 GB 左右，峰值超過 1.6 GB，代表執行中曾經大量配置；仍分不出是持續洩漏，還是工作時的高峰沒有還給系統。
 
+**2026-12-15 用 inspector 拆解（同一個執行中的 bridge，不重啟）：**對 bridge 送 SIGUSR1 開啟 Node inspector（只監聽本機 loopback），讀 `process.memoryUsage()` 與 V8 heap 統計：RSS 1,027 MB、heapUsed 810 MB（幾乎全在 old space）、external 5 MB、arrayBuffers 0 MB。用 `HeapProfiler.collectGarbage` 強制完整 GC（bridge 停頓約 0.6 秒）後，heapUsed 仍有 **715 MB**。所以佔用的是 GC 收不回的 JS 物件，不是 Buffer，也不只是 V8 沒把空間還給系統。
+
+接著開取樣 heap profiler（`HeapProfiler.startSampling`，間隔 16 KiB）30 分鐘（06:40–07:10 UTC）。這段期間 bridge 幾乎閒置，沒有卡片或 team task 在跑。結束時 GC 後的 heapUsed 仍是 710 MB（開始時也是 710 MB），期間配置且仍存活的取樣只有約 1 MB，主要是 `card-notify` 輪詢讀卡片帳本的短期物件。結論：**閒置時沒有增長**，那 700 多 MB 是先前執行卡片、team task 或串流時累積下來的。量完已關閉 inspector。沒有拍完整 heap snapshot，原因是 715 MB 的 heap 拍 snapshot 會長時間停頓、需要額外數百 MB 記憶體，而當時整機只剩約 83 MB 可用。
+
 **已確認根因：**未確認。可能方向（未驗證）：串流或輸出緩衝沒有釋放、卡片／task 帳本在記憶體裡越積越多、遠端 machine 連線或 tunnel 的物件沒有回收。
 
 **修正範圍：**無。
 
 **測試命令與結果：**無程式改動，未跑測試。
 
-**未驗證／下一步：**10 分鐘後再量一次判斷是否持續成長；若持續成長，用 `node --inspect` 或 `--heapsnapshot-signal` 取兩份 heap snapshot 比對。重啟 bridge 可暫時釋放，但要等執行中的卡片結束。
+**未驗證／下一步：**累積發生在有工作的時候，要在工作期間量。做法二選一：(1) 下次跑卡片或 team task 時同時開取樣 heap profiler，看任務結束後仍存活的配置來自哪裡；(2) bridge 剛重啟、heap 還小時拍一份 heap snapshot，跑過幾個任務後再拍一份比對。剛重啟時拍的停頓與額外記憶體都小。重啟 bridge 可暫時釋放，但要等執行中的卡片結束。
 
 ## ISSUE-253：agy 輸入框未繪出即收到第一個 prompt，任務停在派送事件
 
