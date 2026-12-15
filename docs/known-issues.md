@@ -2,10 +2,10 @@
 
 ## ISSUE-264：外部 Linux 平行測試的 concurrent handoff 與 Phase 4 quota failover 失敗
 
-更新日期：2026-12-15。外部 Linux（4 核、Node v24、平行數 3）在 `18730f0`、`68f2973` 各跑兩次完整 `npm test`。兩項用 `--test-concurrency=1 --test-name-pattern=…` 單獨重跑均通過。預期在完整套件中也能驗證派送互斥及保留 dirty work 的接手流程。
+更新日期：2026-12-15。外部 Linux（4 核、Node v24、平行數 3）在 `18730f0`、`68f2973` 各跑兩次完整 `npm test`；修正版 `760d5fd` 另跑一次，見下方「外部驗收」。兩項用 `--test-concurrency=1 --test-name-pattern=…` 單獨重跑均通過。預期在完整套件中也能驗證派送互斥及保留 dirty work 的接手流程。
 
-- **concurrent handoff verification and cancellation cannot race in-flight dispatch — 已修正、待驗收。** 外部 4 次中 4 次失敗。本機已確認測試輪詢預算不足：第一次 `verify` 先做兩次 `verifyQuiescent`，合計約 20 個 git 子程序，直到 `waitAgent` 進入 `beforeReport` 才設定 `release`。舊測試每 10 ms 檢查一次、最多 100 次，可能在派送前就於 `assert.ok(release)` 失敗。本機診斷量得無負載需 473～547 ms，8 個 `yes` 負載需 731～1013 ms；用 PATH shim 讓每次 git 延遲 50 ms，3/3 失敗。
-- **Phase 4 quota failover runs real handoff verification and continuation with preserved dirty work — 待調查。** 外部 4 次中 1 次失敗，根因未確認。先前本機診斷共 15 次通過，涵蓋一般執行、8／24 個 `yes` 負載與每次 git 延遲 50 ms 的 shim。候選原因為 fixture 的 `runTeamTurn` 使用 500 ms 真實時間期限；外部只有測試名稱，尚缺可判定原因的錯誤訊息。保留原期限及所有斷言。
+- **concurrent handoff verification and cancellation cannot race in-flight dispatch — 已驗收（外部 1 次，2026-12-15）。** 修正前外部 4 次中 4 次失敗。本機已確認測試輪詢預算不足：第一次 `verify` 先做兩次 `verifyQuiescent`，合計約 20 個 git 子程序，直到 `waitAgent` 進入 `beforeReport` 才設定 `release`。舊測試每 10 ms 檢查一次、最多 100 次，可能在派送前就於 `assert.ok(release)` 失敗。本機診斷量得無負載需 473～547 ms，8 個 `yes` 負載需 731～1013 ms；用 PATH shim 讓每次 git 延遲 50 ms，3/3 失敗。
+- **Phase 4 quota failover runs real handoff verification and continuation with preserved dirty work — 待調查。** 修正前外部 4 次中 1 次失敗，`760d5fd` 的 1 次通過；本身就是偶發，通過 1 次不算驗收，根因未確認。先前本機診斷共 15 次通過，涵蓋一般執行、8／24 個 `yes` 負載與每次 git 延遲 50 ms 的 shim。候選原因為 fixture 的 `runTeamTurn` 使用 500 ms 真實時間期限；外部只有測試名稱，尚缺可判定原因的錯誤訊息。保留原期限及所有斷言。
 
 兩項 fixture 均以 git 命令列 `-c` 提供 commit 身分，repo 檢查也自行傳入 `-c core.fsmonitor=false`，均不依賴 repo 的 `.git/config` 自訂設定，不屬於 ISSUE-263。外部包裝層是否額外增加 git 延遲仍是推論。
 
@@ -18,7 +18,9 @@
 - `node --test --test-concurrency=1 --test-name-pattern='concurrent handoff' dist/test/session-handoff.test.js`：無額外負載與 8 個 `yes > /dev/null` 負載下各跑 3 輪，每輪 2/2 通過，合計 12/12，均 exit 0。所有負載程序均已回收。
 - `HDB_TEST_CONCURRENCY=3 npm test`：2,749 項，2,748 通過、0 失敗、1 略過，exit 0。
 
-**待驗收。** 外部 Linux（4 核、平行數 3、Node v24）尚未驗證修正版。請在該環境重跑完整套件；若 Phase 4 再次失敗，保留第一個錯誤訊息與堆疊，以辨別是否觸及回合期限。
+**外部驗收（2026-12-15，外部 Linux，4 核、平行數 3、Node v24、git 2.43.0，commit `760d5fd`，經聊天室 `hdb-test` 派工）。** 2,749 項：2,743 通過、5 失敗、1 略過，`npm test` 約 489 秒。5 項失敗全是 ISSUE-263 的已知差異，`unknownFailures` 為空、`knownOnly=true`；concurrent handoff 兩個案例（含 2 秒延遲的新案例）都通過。結果由外部 agent 的固定腳本回報，未另取完整 log 核對。
+
+**下一步。** Phase 4 仍待調查：之後外部再跑完整套件時，若它再次失敗，保留第一個錯誤訊息與堆疊，以辨別是否觸及回合期限。
 
 ## ISSUE-263：外部測試環境的 git 包裝層會移除 repo 的 `.git/config` 自訂設定，5 項測試失敗（不是程式問題）
 

@@ -58,6 +58,21 @@
 - 第二次（同 commit）：ack 1 秒內回覆 `queued`；執行中查 `hdb-test-status` 1 秒內回覆 `running`／`test`；約 342 秒後收到 `hdb-test-result`：2,748 項，2,741 通過、6 失敗、1 略過。5 項在 ISSUE-263 已知清單內，另 1 項（ISSUE-264）列在 `unknownFailures`，`knownOnly=false`，判斷正確。重複請求回 `duplicate`、repo 不在允許清單回 `rejected`，格式都正確。
 - 外部 agent 端的沙箱驗證（由外部 agent 自行回報，未獨立核對）：test 階段連外網失敗、DNS 解析失敗、loopback 可用、讀不到家目錄與憑證。`bwrap --unshare-net` 在該環境設不起 loopback，改由外層 `unshare` 建網路 namespace、啟用 `lo` 後再執行 bwrap。`npm ci` 階段仍可連外（經 proxy、不帶憑證），尚未限定只連 npm registry 與 GitHub。
 
+### 外部環境會被整台替換（2026-12-15，外部 agent 回報）
+
+外部 agent 跑在雲端 VM 上，平台更新 runtime 時可能把整台 VM 換成新的：家目錄的檔案、排程與狀態檔會保留並恢復，但執行中的程序會被結束，系統層的改動（例如用套件管理員升級的 git）會回到映像預設版本。
+
+對 `hdb-test` 的影響：
+
+- 常駐 daemon 會被結束，由每 60 秒一次的 watchdog 在新 VM 拉起；替換期間 watchdog 也不會執行，ack 與 `hdb-test-status` 可能延遲數分鐘。
+- 執行中的 job 會中斷。目前 daemon 重啟時把它標為失敗並送出 `hdb-test-result`（`exitCode=-1`，原因寫 daemon 在執行中重啟），不會自動重跑；要用新的 `nonce` 重送。
+- job、cursor 與進度的狀態存在家目錄，重啟後佇列與去重仍正確。
+- 2026-12-15 的實例：
+  - 一次驗證進度計數的請求，送出後約 6 分鐘才收到 ack，接著執行約 7 分鐘後因替換中斷，沒有測試數字。原因由外部 agent 以開機時間與 daemon log 的空檔判斷，未另行核對。
+  - ISSUE-263 調查時升級的 git 2.56.1 在替換後回到 2.43.0。
+
+因此 bridge 端不能把一次失敗的 `hdb-test-result` 當成測試失敗：原因是中斷時要重送，查進度也要容許數分鐘沒有回應。外部 agent 端已被要求：中斷的 job 自動重跑 1 次，結果標明第幾次；`npm test` 前段的 build 期間另標為 build，看到第一筆測試輸出才算進入 test 階段。尚未交付。
+
 ## 用聊天室取代 `team discuss` 的 Herdr 通道：評估（2026-12-15）
 
 **結論：不全面取代。**本機同儕繼續走 Herdr；聊天室只當成外部或遠端同儕的另一條通道（混合模式）。尚未實作。
@@ -107,8 +122,8 @@
 
 ## 建議順序
 
-1. 外部 agent 端做固定腳本與沙箱，由人在聊天室手動送一次 `hdb-test` 試跑（不改 bridge）。**2026-12-15 已完成**，見上方「端對端試跑」；外部 agent 端接著加上執行中的測試計數（`status-reply` 新增 `testsDone` 等選用欄位），尚未驗證。
-2. 修好 ISSUE-264 後開卡：bridge 直接收發 `hdb-test`，結果只通知。在那之前結果多半是 `knownOnly=false`。
+1. 外部 agent 端做固定腳本與沙箱，由人在聊天室手動送一次 `hdb-test` 試跑（不改 bridge）。**2026-12-15 已完成**，見上方「端對端試跑」；外部 agent 端接著加上執行中的測試計數（`status-reply` 新增 `testsDone` 等欄位）：2026-12-15 實測回覆帶有這些欄位，`testsTotalEstimate` 與同一 commit 上次的總數一致；計數在執行中會不會遞增、最後是否與結果一致，因該次 job 被環境替換中斷而未驗證。
+2. 開卡：bridge 直接收發 `hdb-test`，結果只通知。ISSUE-264 的 concurrent handoff 修正後，外部已拿到第一次 `knownOnly=true`（2026-12-15，`760d5fd`）；Phase 4 仍偶發，要能分辨「環境替換中斷」與「測試失敗」（見上方「外部環境會被整台替換」）。
 3. 結果穩定、已知差異清單固定後，再決定要不要像 CI 一樣擋 merge。
 4. 審查與討論等第 2 步做完再評估；討論的方向見上方「用聊天室取代 `team discuss` 的 Herdr 通道」。
 
