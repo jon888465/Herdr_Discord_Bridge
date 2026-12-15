@@ -574,9 +574,10 @@ test("one of the recorded writers' sessions equal to the reviewer's is refused",
 
 test("an unknown reviewer session is refused, not treated as different", async () => {
   for (const session of [undefined, "PRIVATE", id("")]) {
-    const { deps, log } = setup({ start: () => reviewer({ agent_session: session as never }) });
+    const { deps, log, prompts } = setup({ start: () => reviewer({ agent_session: session as never }) });
     await assert.rejects(runCardReview(deps, input()), /reviewer.*session 不明/);
-    assert.ok(!log.includes("runTurn"));
+    // 沒有 session 的 reviewer 只會收到探測提示，不會收到正式 review 提示（ISSUE-266）。
+    assert.equal(prompts.filter((p) => p.includes("<<<REVIEW_DATA")).length, 0);
     assert.ok(log.includes("pane.close"));
   }
 });
@@ -636,3 +637,182 @@ for (const withRoles of [false, true]) {
 
   test(`codex with a trusted different session passes (${label})`, () => passes(id("real-reviewer-session")));
 }
+
+const agyRoleCard: Card = { ...card, roles: { reviewer: { machine: "local", agent: "agy" } } };
+const agyLaunch = { id: "agy", kind: "agy" } as ReviewFlowInput["launch"];
+
+for (const withRoles of [false, true]) {
+  const label = withRoles ? "with roles" : "without roles";
+  const make = () => input({ author: author({ agent: "claude" }), requestedKind: "agy", ...(withRoles ? { card: agyRoleCard, launch: agyLaunch } : {}) });
+  const agySetup = (
+    turnSession: { kind: string; value: string } | null,
+    opts: {
+      turn?: () => never;
+      /** 探測後 Herdr 清單回報的 session（預設等於探測觀測值；null＝消失）。 */
+      after?: { kind: string; value: string } | null;
+      /** 啟動時 Herdr 回報的 session。 */
+      startSession?: { kind: string; value: string };
+    } = {},
+  ) => {
+    const { turn, after, startSession } = opts;
+    const herdr = reviewer({ agent: "agy", agent_session: startSession });
+    const { deps, log, prompts } = setup({ start: () => herdr, listing: [[herdr]], turnSession, screens: ["──\n>\n──\n? for shortcuts\n"], ...(turn ? { turn } : {}) });
+    // 事件序列：probe → assign → review；同一份序列兩個入口共用。
+    const events: string[] = [];
+    let probed = false;
+    const baseRun = deps.runTurn;
+    deps.runTurn = async (agent, prompt, timeout) => {
+      events.push(prompt.includes("<<<REVIEW_DATA") ? "review" : "probe");
+      try {
+        return await baseRun(agent, prompt, timeout);
+      } finally {
+        probed = true;
+      }
+    };
+    const afterSession = after === undefined ? (turnSession ?? undefined) : (after ?? undefined);
+    deps.panePort.listAgentsWithWorkspaceNames = async () => {
+      log.push("listAgents");
+      return [probed ? { ...herdr, agent_session: afterSession as never } : herdr];
+    };
+    const assigned: unknown[] = [];
+    const strict: unknown[] = [];
+    Object.assign(deps, {
+      recordRoleStrict: (r: unknown) => { events.push("assign"); strict.push(r); },
+      onRoleAssigned: (r: unknown) => { events.push("assign"); assigned.push(r); },
+    });
+    return { deps, log, prompts, events, reviews: () => prompts.filter((p) => p.includes("<<<REVIEW_DATA")).length, records: () => strict.length + assigned.length, strictCalls: () => strict.length, assignedCalls: () => assigned.length };
+  };
+
+  test(`agy without a start session: probe first, then independent session passes (${label})`, async () => {
+    const { deps, prompts, events, reviews, records, strictCalls, assignedCalls } = agySetup(id("agy-real-session"));
+    const result = await runCardReview(deps, make());
+    assert.ok(result.ok, result.ok ? "" : result.error);
+    assert.equal(reviews(), 1);
+    assert.match(prompts[0], /只回覆 OK/);
+    assert.match(prompts[1], /<<<REVIEW_DATA/);
+    assert.equal(records(), 1);
+    // 兩個入口各自只呼叫自己的指派回呼，且順序為 探測 → 指派 → 正式提示。
+    assert.equal(strictCalls(), withRoles ? 1 : 0);
+    assert.equal(assignedCalls(), withRoles ? 0 : 1);
+    assert.deepEqual(events, ["probe", "assign", "review"]);
+  });
+
+  test(`agy probed as the writer: refused, zero formal prompts and zero records (${label})`, async () => {
+    const { deps, log, reviews, records } = agySetup(id("writer-session"));
+    await assert.rejects(runCardReview(deps, make()), SAME);
+    assert.equal(reviews(), 0);
+    assert.equal(records(), 0);
+    assert.ok(log.includes("pane.close"));
+  });
+
+  test(`agy still without a session after the probe: refused (${label})`, async () => {
+    const { deps, log, reviews, records } = agySetup(null);
+    await assert.rejects(runCardReview(deps, make()), /reviewer.*session 不明/);
+    assert.equal(reviews(), 0);
+    assert.equal(records(), 0);
+    assert.ok(log.includes("pane.close"));
+  });
+
+  test(`agy probe failure or timeout: refused, nothing recorded (${label})`, async () => {
+    const { deps, log, reviews, records } = agySetup(id("agy-real-session"), { turn: () => new Error("timeout") as never });
+    await assert.rejects(runCardReview(deps, make()), /timeout/);
+    assert.equal(reviews(), 0);
+    assert.equal(records(), 0);
+    assert.ok(log.includes("pane.close"));
+  });
+
+  test(`agy probed as A but the same pane then reports the writer session: refused before assignment (${label})`, async () => {
+    const { deps, log, reviews, records, events } = agySetup(id("agy-real-session"), { after: id("writer-session") });
+    await assert.rejects(runCardReview(deps, make()), /探測後身分已改變|同一個 session|同一 session/);
+    assert.equal(reviews(), 0);
+    assert.equal(records(), 0);
+    assert.deepEqual(events, ["probe"]);
+    assert.ok(log.includes("pane.close"));
+  });
+
+  test(`agy session vanishes from the pane after the probe: refused, observed values kept (${label})`, async () => {
+    const { deps, reviews, records } = agySetup(id("agy-real-session"), { after: null });
+    await assert.rejects(runCardReview(deps, make()), /session 消失/);
+    assert.equal(reviews(), 0);
+    assert.equal(records(), 0);
+  });
+
+  test(`reviewer with a start session that is gone at ready: no probe, refused, zero formal prompts (${label})`, async () => {
+    const herdr = reviewer({ agent: "agy", agent_status: "working", agent_session: id("start-session") });
+    const gone = { ...herdr, agent_status: "idle" as const, agent_session: undefined };
+    const { deps, log, prompts } = setup({ start: () => herdr, listing: [[gone]], turnSession: id("agy-real-session"), screens: ["──\n>\n──\n? for shortcuts\n"] });
+    await assert.rejects(runCardReview(deps, make()), /session/);
+    assert.equal(prompts.length, 0);
+    assert.ok(log.includes("pane.close"));
+  });
+
+  test(`reviewer with a start session replaced at ready: refused without probe (${label})`, async () => {
+    const herdr = reviewer({ agent: "agy", agent_status: "working", agent_session: id("start-session") });
+    const swapped = { ...herdr, agent_status: "idle" as const, agent_session: id("other-session") };
+    const { deps, prompts } = setup({ start: () => herdr, listing: [[swapped]], turnSession: id("agy-real-session"), screens: ["──\n>\n──\n? for shortcuts\n"] });
+    await assert.rejects(runCardReview(deps, make()), /session/);
+    assert.equal(prompts.length, 0);
+  });
+
+  test(`start A, ready snapshot B, later listing back to A: refused, zero probe, zero formal prompts (${label})`, async () => {
+    const started = reviewer({ agent: "agy", agent_status: "working", agent_session: id("start-session") });
+    const atReady = { ...started, agent_status: "idle" as const, agent_session: id("other-session") };
+    const later = { ...started, agent_status: "idle" as const };
+    const { deps, log, prompts } = setup({ start: () => started, listing: [[atReady], [later]], turnSession: id("start-session"), screens: ["──\n>\n──\n? for shortcuts\n"] });
+    let strict = 0;
+    let assigned = 0;
+    Object.assign(deps, {
+      recordRoleStrict: async () => void (strict += 1),
+      onRoleAssigned: () => void (assigned += 1),
+    });
+    await assert.rejects(runCardReview(deps, make()), /session/);
+    assert.equal(prompts.length, 0);
+    assert.ok(log.includes("pane.close"));
+    // 有角色入口零指派；無角色入口保留啟動時已有 session 的既有早期指派（一次）。
+    assert.equal(strict, 0);
+    assert.equal(assigned, withRoles ? 0 : 1);
+  });
+
+  test(`probed reviewer swapped before first dispatch or before a retry: replacement gets zero formal prompts (${label})`, async () => {
+    for (const swapAt of [1, 2]) {
+      const { deps, reviews, events, strictCalls, assignedCalls } = agySetup(id("agy-real-session"));
+      const baseRun = deps.runTurn;
+      let swapped = false;
+      const baseList = deps.panePort.listAgentsWithWorkspaceNames;
+      deps.panePort.listAgentsWithWorkspaceNames = async () => {
+        const list = await baseList();
+        return swapped ? list.map((a) => ({ ...a, agent_session: id("writer-session") as never })) : list;
+      };
+      deps.runTurn = async (agent, prompt, timeout, context) => {
+        if (!prompt.includes("<<<REVIEW_DATA")) return baseRun(agent, prompt, timeout, context);
+        // 模擬 runTeamTurn：第 1 次嘗試被拒（未送達），第 2 次是重試；swapAt 指出哪次嘗試前換人。
+        for (let attempt = 1; attempt <= 2; attempt += 1) {
+          if (attempt === swapAt) swapped = true;
+          await context?.beforePromptAttempt?.();
+          if (attempt === 2) return baseRun(agent, prompt, timeout, context);
+        }
+        throw new Error("unreachable");
+      };
+      // 派送前核對丟錯：正式回合視為 reviewer 沒有回覆（inconclusive），結果不採用。
+      const result = await runCardReview(deps, make());
+      assert.ok(result.ok && result.inconclusiveReason, "inconclusive");
+      assert.equal(reviews(), 0);
+      // 兩種時點都在成功指派之後：指派恰好一筆，替換者收到零正式提示。
+      assert.equal(strictCalls() + assignedCalls(), 1);
+      assert.ok(!events.includes("review"));
+    }
+  });
+}
+
+test("a reviewer that started with a session keeps the early assignment timing and gets no probe (roleless)", async () => {
+  const herdr = reviewer({ agent: "claude", agent_session: id("claude-session") });
+  const { deps, prompts } = setup({ start: () => herdr, listing: [[herdr]], turnSession: id("claude-session") });
+  const events: string[] = [];
+  const baseRun = deps.runTurn;
+  deps.runTurn = async (...args) => { events.push("turn"); return baseRun(...args); };
+  Object.assign(deps, { onRoleAssigned: () => events.push("assign") });
+  const result = await runCardReview(deps, input());
+  assert.ok(result.ok, result.ok ? "" : result.error);
+  assert.deepEqual(events, ["assign", "turn"]);
+  assert.equal(prompts.filter((p) => /只回覆 OK/.test(p)).length, 0);
+});

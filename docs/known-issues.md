@@ -2,7 +2,7 @@
 
 ## ISSUE-266：卡片指定本機 agy 當 PR reviewer 時，review 一定因「reviewer 的 session 不明」被拒
 
-更新日期：2026-12-15。狀態：**待調查**（觀察到 1 次；原因依讀碼判斷，未另行重現）。
+更新日期：2026-12-15。狀態：**受阻**（2026-12-15）。探測修正與就緒快照核對已完成、自動化通過；但無角色入口在正式環境每次派送前的核對尚未生效，缺少條件為授權修改 `src/card-flow-turn.ts`（`test/card-flow-turn.test.ts` 已屬卡片允許的相關測試）；取得授權、轉傳 `beforePromptAttempt` 後才能回到「已修正、待驗收」。本機 agy 實機 PR review 尚未驗證。
 
 **使用者可見症狀：**`REQ-20261215-issue254-task-store-memory`（`roles.reviewer: local:agy:gemini-4-neon-medium`，作者為本機 codex）PR 開出後，loop 在 7 秒內停下：`review 沒有進行：reviewer 的 session 不明，無法確認與作者是不同 session，不採用這次 review`，接著 `autopick_stopped`。PR 階段的 review 沒有進行。
 
@@ -10,11 +10,29 @@
 
 **重現環境：**2026-12-15，本機 macOS，bridge main `703af9c`。
 
-**根因（讀碼判斷，未重現）：**`src/card-review-flow.ts` 對非 codex 的 reviewer，在送出 review 提示**之前**就用 Herdr 回報的 `agent_session` 做獨立性檢查（`assertIndependentSessions`）。本機 agy 要處理完第一個提示才會被 Herdr 登記 session（與 ISSUE-066 同類），所以此時一定是空的而被拒絕。codex 已有「先送探測提示、再用 rollout 找 session」的路徑；遠端 agy 經 hook 回報 session，過去的 agy reviewer 都在遠端，所以沒有遇到。
+**根因（2026-12-15 讀碼確認，未實機重現）：**`src/card-review-flow.ts` 對非 codex 的 reviewer，在送出 review 提示**之前**就用 Herdr 回報的 `agent_session` 做獨立性檢查（`assertIndependentSessions`）。本機 agy 要處理完第一個提示才會被 Herdr 登記 session（與 ISSUE-066 同類），所以此時一定是空的而被拒絕。codex 已有「先送探測提示、再用 rollout 找 session」的路徑；遠端 agy 經 hook 回報 session，過去的 agy reviewer 都在遠端，所以沒有遇到。
 
 **處理：**改卡片的 `roles.reviewer` 再跑 `card loop` 無效，因為任務建立時已凍結角色快照（`src/card-review-wiring.ts`，刻意防止任務中改寫卡片）。最後由使用者同意，改由本機 agent 人工審查 PR #495，CI 與外部測試後 merge。
 
-**下一步：**評估讓本機 agy reviewer 比照 codex 先送探測提示、等 session 登記後再檢查；或在卡片檢查時拒絕本機 agy 當 PR reviewer。在修好之前，卡片不要指定本機 agy 當 `reviewer`。
+**前輪審查發現（2026-12-15，第一版修正被退回，以下四項已於第二版處理）：**(1) 探測後同一 pane 改報作者 session 時，仍可寫入指派並送出正式提示；(2) 無角色入口以啟動快照決定提前指派、以就緒快照決定探測，啟動有 session、就緒消失時探測失敗前就留下指派；(3) 成功案例的測試只驗提示順序與回呼合計次數，抓不到指派順序顛倒或用錯回呼；(4) SPEC 與本條把「拒絕時零指派」寫成涵蓋無角色 codex，實作並未提供。
+
+**第二輪審查發現（2026-12-15，第二版被退回，以下三項於第三版處理）：**(1) 無角色入口在指派後與正式提示重試前沒有以已驗證的 reviewer 核對，pane 換成作者時仍可收到正式提示；(2) 啟動時已有穩定 session 的無角色非 codex reviewer 也被延後指派，改變既有回呼時序與就緒失敗時的角色紀錄；(3) SPEC 與本條的零指派承諾應限定在指派前拒絕。
+
+**第三輪審查發現（2026-12-15，第三版被退回）：**(1) `review-turn-adapter-drops-guard`：正式 `makeCardFlowRunTurn` 丟棄第 4 參數（見下方已知缺口）；(2) `ready-session-change-overwritten`：有角色入口先以後續快照覆蓋 `ready.agent` 才核對啟動時已知的 session，啟動 A、就緒 B、後續回到 A 時只比較 A 與 A，得到一次指派與一次正式回合；(3) `issue266-open-gap-status`：頂端狀態與內文列出的未完成缺口不一致。
+
+**就緒快照修正（2026-12-15，第四版，已完成）：**`src/card-review-flow.ts` 兩個入口都在讀取／採用後續快照（`rebind()`）之前，先對原始就緒快照呼叫 `assertStableStartSession`，保留對後續快照的檢查。新增兩入口的迴歸測試（啟動 A、就緒 B、後續清單回到 A）：拒絕、零探測、零正式提示；有角色入口零指派，無角色且啟動已有 session 的入口保留既有的一次早期指派。codex 行為與原卡三種 agy 探測結果不變。
+
+**修正（2026-12-15，第三版，已修正、待驗收，派送鏈尚有缺口）：**範圍 `src/card-review-flow.ts`、`test/card-review-flow.test.ts`、`SPEC.md`、本檔。(a) 探測條件改為「codex，或非 codex **啟動時**沒有 session」；啟動時已有 session 的 reviewer 沿用既有指派時序（無角色在就緒前指派），之後觀測到 session 消失或更換即拒絕正式 review（零正式提示），不轉入探測。(b) 探測成功的非 codex 沿用指派前核對（兩入口）。(c) `ReviewFlowDeps.runTurn` 增加選用第 4 參數 `{ beforePromptAttempt }`，探測成功的非 codex 正式回合傳入同一份已驗證 reviewer 核對，要求派送鏈在每次首次與重試送出前呼叫。三種拒絕分開：指派前拒絕（零指派、零正式提示）、已指派後阻止派送（指派恰好一筆、替換者零正式提示）、正式回合後拒用結果（提示已送出，結果不採用）。保留三種必要探測結果、兩入口回呼順序與 codex 行為；獨立性檢查未放寬。
+
+**已知缺口（未完成，目前阻擋；解除條件：授權修改 `src/card-flow-turn.ts`）：**`makeCardFlowRunTurn`（`src/card-flow-turn.ts`）尚未把第 4 參數轉進 `runTeamTurn` 的 context，且 `src/main.ts` 的 `beforePromptAttempt` 只在卡片有角色時安裝；兩檔不在本卡授權範圍。因此正式環境的無角色入口在每次派送嘗試前的核對尚未生效，只有測試替身（模擬 `runTeamTurn` 呼叫回呼）驗證了 flow 端行為。所需修改：`src/card-flow-turn.ts` 轉傳 `context.beforePromptAttempt`（與 `baseContext` 的回呼串接）。
+
+**測試（2026-12-15，本機 macOS，第四版，最新）：**`npm run build`、`npm run lint`、`npm run typecheck` 通過；完整 `npm test`：2772 個測試，2771 通過、0 失敗（1 個略過）；`card-review-flow` 61 項全過。純自動化，不等於實機驗收。
+
+**前一版測試（2026-12-15，本機 macOS，第三版）：**`npm run build`、`npm run lint`、`npm run typecheck` 通過；完整 `npm test`：2770 個測試，2769 通過、0 失敗（1 個略過）。新增：啟動有 session 就緒時消失／更換 → 不探測、拒絕、零提示；指派後首次派送前與重試前換人 → 替換者零正式提示、指派恰好一筆；啟動有 session 的無角色 reviewer 維持「指派 → 正式回合」且零探測。有／無角色各一份；前輪同 session、缺 session、探測失敗、探測後換人、事件序列案例保留。純自動化，不等於實機驗收。
+
+**未驗證：**本機 agy 當 PR reviewer 跑一次完整 `card review`／`card loop`（Herdr 是否在探測後登記 session、agy 是否正確處理只回 OK 的探測）。
+
+**原下一步（已採第一個做法）：**評估讓本機 agy reviewer 比照 codex 先送探測提示、等 session 登記後再檢查；或在卡片檢查時拒絕本機 agy 當 PR reviewer。在修好之前，卡片不要指定本機 agy 當 `reviewer`。
 
 ## ISSUE-265：取消上一個 team task 後，下一個 task 的規劃提示沒有進到 codex Lead，task 停在派送
 

@@ -65,6 +65,8 @@ export interface ReviewFlowDeps {
     agent: AgentRecord,
     prompt: string,
     timeoutMs: number,
+    /** 選用：正式回合每次首次與重試送出前呼叫；丟錯即不送出（ISSUE-266 派送前核對）。 */
+    context?: { beforePromptAttempt?: () => void | Promise<void> },
   ): Promise<{
     state: "done" | "blocked";
     text: string;
@@ -301,6 +303,31 @@ type Outcome =
       parsed: Extract<ReturnType<typeof parseReviewReply>, { ok: true }>;
     };
 
+/** 探測後 reviewer 必須仍是同一個 pane／terminal／agent，且 Herdr 目前回報的 session 等於探測驗證的 session。 */
+function assertProbedBinding(
+  started: AgentRecord,
+  live: AgentRecord,
+  probed: AgentRecord["agent_session"],
+): void {
+  const changed: string[] = [];
+  if (live.pane_id !== started.pane_id)
+    changed.push(`pane ${started.pane_id} → ${live.pane_id}`);
+  if (live.terminal_id !== started.terminal_id)
+    changed.push(`terminal ${started.terminal_id} → ${live.terminal_id}`);
+  if (live.agent !== started.agent)
+    changed.push(`agent ${started.agent} → ${live.agent}`);
+  if (!hasAgentSession(live.agent_session))
+    changed.push("session 消失");
+  else if (!sameAgentSession(probed, live.agent_session))
+    changed.push(
+      `session 與探測不同（探測 ${JSON.stringify(probed)}，目前 ${JSON.stringify(live.agent_session)}）`,
+    );
+  if (changed.length)
+    throw new Error(
+      `reviewer 探測後身分已改變，不採用這次 review：${changed.join("；")}`,
+    );
+}
+
 /** pane 已開之後的部分：啟動、送出、解析、指紋檢查。內部的預期失敗都轉成 Outcome，不丟錯誤。 */
 async function reviewInPane(
   deps: ReviewFlowDeps,
@@ -336,12 +363,19 @@ async function reviewInPane(
   } catch (error) {
     return { kind: "failed", error: message(error) };
   }
-  if (!input.card.roles)
+  // 啟動時沒有 session 的非 codex reviewer（例如本機 agy，ISSUE-266）的無角色指派延到就緒、探測與獨立性檢查之後才寫；
+  // codex 與啟動時已有 session 的 reviewer 維持既有時序（就緒前寫入）。
+  const deferRecord =
+    !isCodexAgent(agent) && !hasAgentSession(agent.agent_session);
+  let roleRecorded = false;
+  if (!input.card.roles && !deferRecord) {
+    roleRecorded = true;
     recordRoleSafely(() =>
       deps.onRoleAssigned?.(
         roleIdentity("reviewer", agent, { round: input.round }),
       ),
     );
+  }
   // 剛啟動的 codex 可能直接顯示 done 而不是 idle（codex 的 hook 只回報 session，狀態靠畫面判斷，ISSUE-173），
   // 只在「等待就緒」這一步把 done 當 idle；後面對 pane 狀態的檢查仍用原本的 port。
   const ready = await waitUntilReady(
@@ -358,24 +392,51 @@ async function reviewInPane(
     };
   // Codex 的可信 session 只能由 nonce 從 rollout 找；先完成探測與獨立性核對，
   // 再寫入任何 reviewer 指派紀錄，避免拒絕的 review 留下成功指派事件。
-  if (isCodexAgent(ready.agent)) {
+  // 非 codex 若啟動時沒有 session（本機 agy 要處理完第一個提示才會登記），也比照辦理（ISSUE-266）。
+  // 是否探測只有這一個依據：codex，或非 codex 啟動時沒有 session。
+  // 啟動時已有 session 的 reviewer 沿用既有時序；之後 session 消失或更換就拒絕正式 review，不轉入探測。
+  let trusted: AgentRecord["agent_session"] | undefined;
+  const startedWithSession = hasAgentSession(agent.agent_session);
+  const needsProbe =
+    isCodexAgent(ready.agent) || !startedWithSession;
+  if (needsProbe) {
     const probe = await deps.runTurn(
       ready.agent,
       "只回覆 OK，不要做其他事。",
       deps.timeoutMs ?? DEFAULT_TIMEOUT_MS,
     );
-    assertIndependentSessions(
-      input.author,
-      probe.state === "done" ? probe.session : undefined,
-    );
+    const probed = probe.state === "done" ? probe.session : undefined;
+    assertIndependentSessions(input.author, probed);
+    if (!isCodexAgent(ready.agent))
+      trusted = probed as AgentRecord["agent_session"];
   }
-  if (input.card.roles) {
+  // 探測成功的非 codex：指派前重新取得目前的 reviewer，核對 pane／terminal／agent 與已驗證的 session。
+  const rebind = async (): Promise<AgentRecord> => {
     const started = agent;
     const live = (await deps.panePort.listAgentsWithWorkspaceNames()).find(
       (a) => a.pane_id === started.pane_id,
     );
     if (!live) throw new Error("卡片角色就緒後 pane 已不存在");
+    if (trusted) assertProbedBinding(started, live, trusted);
+    return live;
+  };
+  const assertStableStartSession = (live: AgentRecord): void => {
+    if (isCodexAgent(live) || !startedWithSession) return;
+    if (
+      !hasAgentSession(live.agent_session) ||
+      !sameAgentSession(agent.agent_session, live.agent_session)
+    )
+      throw new Error(
+        "reviewer 的 session 在啟動後消失或更換，無法確認身分，不採用這次 review",
+      );
+  };
+  if (input.card.roles) {
+    const started = agent;
+    // 先核對就緒快照，再讀後續快照：覆蓋 ready.agent 後才查會漏掉 A→B→A。
+    assertStableStartSession(ready.agent);
+    const live = await rebind();
     ready.agent = live;
+    assertStableStartSession(live);
     if (isCodexAgent(live)) assertWritersKnown(input.author);
     else assertIndependentSessions(input.author, live.agent_session);
     assertReadyIdentity(
@@ -413,7 +474,20 @@ async function reviewInPane(
   }
   if (!input.card.roles) {
     if (isCodexAgent(ready.agent)) assertWritersKnown(input.author);
-    else assertIndependentSessions(input.author, ready.agent.agent_session);
+    else {
+      assertStableStartSession(ready.agent);
+      if (trusted) ready.agent = await rebind();
+      assertStableStartSession(ready.agent);
+      assertIndependentSessions(input.author, ready.agent.agent_session);
+    }
+    if (!roleRecorded) {
+      roleRecorded = true;
+      recordRoleSafely(() =>
+        deps.onRoleAssigned?.(
+          roleIdentity("reviewer", ready.agent, { round: input.round }),
+        ),
+      );
+    }
   }
   agent = {
     ...ready.agent,
@@ -427,6 +501,8 @@ async function reviewInPane(
       agent,
       run.prompt,
       deps.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+      // 探測後取得的 session 已驗證：每次首次與重試送出前都再核對 reviewer 沒被換人。
+      trusted ? { beforePromptAttempt: async () => void (await rebind()) } : undefined,
     );
     observed = turn.session;
     if (turn.state === "blocked")
@@ -452,6 +528,10 @@ async function reviewInPane(
   }
 
   if (isCodexAgent(agent)) assertIndependentSessions(input.author, observed);
+  else if (trusted && observed && !sameAgentSession(trusted, observed))
+    throw new Error(
+      "reviewer 的 session 在 review 期間改變，無法確認身分，不採用這次 review",
+    );
 
   // 工作樹指紋：reviewer 應該唯讀；被改動就整份不採用。
   try {
