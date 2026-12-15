@@ -1,5 +1,67 @@
 # Known Issues
 
+## ISSUE-264：handoff 相關的兩項測試在 4 核、平行數 3 的遠端環境偶發失敗
+
+更新日期：2026-12-15。狀態：**待調查**（只觀察到現象，根因未確認）。
+
+**使用者可見症狀：**在外部測試環境（見 ISSUE-263，Linux、4 核、`npm test` 自動選平行數 3）跑完整 `npm test`，下列測試時好時壞：
+
+- `concurrent handoff verification and cancellation cannot race in-flight dispatch`：兩次完整執行都失敗。
+- `Phase 4 quota failover runs real handoff verification and continuation with preserved dirty work`：第一次失敗，第二次通過。
+
+兩項以 `node --test --test-concurrency=1 --test-name-pattern=…` 單獨重跑時都通過。
+
+**預期行為：**測試結果不受機器負載與平行數影響。
+
+**重現環境：**2026-12-15，commit `18730f0`，外部測試環境（Node v24、git 2.43.0 與 2.56.1 各一次完整執行）。本機 macOS 與 CI 沒有觀察到。
+
+**已確認根因：**未確認。兩項都會實際執行 git 操作，推測是負載高時某個等待或時間預算不夠，尚未驗證。外部環境的 git 包裝層（ISSUE-263）是否有影響也未確認。
+
+**測試證據：**外部環境的完整 `npm test` 只回報失敗名稱，沒有取得錯誤訊息。
+
+**下一步：**請外部環境以平行數 3 單獨重跑這兩項多次並回報錯誤訊息；或在本機以 `HDB_TEST_CONCURRENCY` 提高平行數、加壓重現。
+
+## ISSUE-263：外部測試環境的 git 包裝層會移除 repo 的 `.git/config` 自訂設定，5 項測試失敗（不是程式問題）
+
+更新日期：2026-12-15。狀態：**受阻**（根因已確認，屬於測試環境的安全設定，不是 bridge 程式的錯誤；解除條件見下方）。
+
+**使用者可見症狀：**在一個透過聊天室派工的外部 agent 環境（規劃見 `docs/room-agent-runner-plan.md`）跑 `npm test`，下列 5 項持續失敗，本機 macOS、`agy-pod` 與 CI 都通過：
+
+1. `ISSUE-187 ignores local attributes and diff driver configuration`：`git diff --cached` 預期 164 字元（binary），實際 81,164 字元。
+2. `ISSUE-187 re-adds the worktree version with the source repo clean filter`：預期 `clean staged`，實際 `raw staged`。
+3. `ISSUE-240 the real git fetch process is killed within the budget (production wiring)`：`Missing expected rejection`。
+4. `ISSUE-240 the real git fetch process is killed within the budget (signal only)`：同上。
+5. `ISSUE-187 delivery precheck: normalized CRLF`：CRLF 正規化後的字數沒有低於 80,000。
+
+**預期行為：**同一個 commit 在不同 Linux 環境的測試結果一致；做不到時，能明確分辨是環境差異還是程式回歸。
+
+**重現環境：**2026-12-15，commit `18730f0`，外部 Linux 環境，Node v24。git 2.43.0 與升級後的 2.56.1 失敗項目與錯誤內容完全相同，所以與 git 版本無關。
+
+**已確認根因：**該環境的 `git` 指令是一層包裝程式，每次執行 git 時會把 repo 的 `.git/config` 改成只保留 git 自己寫入的 4 個 `core.*` 設定（`repositoryformatversion`、`filemode`、`bare`、`logallrefupdates`），其餘設定移到 `.git/config.untrusted.<時間>`，另從命令列注入 `core.hookspath`。最小重現由該環境執行並回報：`git config filter.t.clean …` 之後下一個 git 指令就印出移除設定的訊息，`git config --show-origin --list` 裡沒有 `filter.t.clean`；`.git/info/attributes` 則完整保留並生效（`git check-attr` 讀得到）。對照測試原始碼，5 項失敗都依賴被移除的設定：
+
+- 第 1 項：`git config diff.local.binary true` 與 `diff.suppressBlankEmpty`。
+- 第 2 項：`git config filter.delivery.clean` 與 `filter.delivery.required`。
+- 第 3、4 項：`git config remote.origin.uploadpack` 指向模擬卡住的假 upload-pack；設定被移除後 fetch 正常完成，預期的逾時沒有發生。
+- 第 5 項：`git config core.autocrlf true`。
+
+這層包裝是防止惡意 repo 透過 `.git/config` 執行程式的安全措施（例如 `core.fsmonitor`、filter），不應為了讓測試通過而拿掉。bridge 本身在本機執行交付預檢，用的是未包裝的 git，不受影響。
+
+**修正範圍：**無程式修正。
+
+**測試命令與結果（2026-12-15，外部環境回報）：**
+
+- git 2.43.0，完整 `npm test`（平行數 3）：2,748 項，2,740 通過、7 失敗、1 略過，`npm test` 311 秒。
+- 同版本，`node --test --test-concurrency=1 --test-name-pattern="ISSUE-187|ISSUE-240|handoff|quota failover" dist/test/*.test.js`：207 項，202 通過、5 失敗。
+- git 2.56.1，`--test-name-pattern="ISSUE-187|ISSUE-240"` 子集：26 項，21 通過、5 失敗，錯誤內容與 2.43.0 相同。
+- git 2.56.1，完整 `npm test`：2,748 項，2,741 通過、6 失敗、1 略過，317 秒。多出的 1～2 項失敗見 ISSUE-264。
+
+**解除方式（擇一，尚未決定）：**
+
+- 把這 5 項列為該環境的已知差異：派工結果逐項比對失敗名稱，只有清單外的失敗才算回歸（`docs/room-agent-runner-plan.md` 的建議）。
+- 在該環境的拋棄式沙箱裡改用未包裝的 git，需由該環境的操作者決定。
+
+**未驗證：**沒有在本機用同樣的包裝層重現；第 5 項只讀測試原始碼確認依賴 `core.autocrlf`，沒有逐項在該環境單獨驗證。
+
 ## ISSUE-262：Herdr TUI 下一步建議面板（`prompt-suggestions`）
 
 更新日期：2026-12-14。狀態：**已修正、待驗收**（程式、單元測試、本機 Claude／Codex pane 實測與 `claude --model sonnet` 審查及後續補改均已完成；popup UI 畫面、滑鼠點擊與自動關閉待人工目視驗收）。追蹤卡：`REQ-20261214-tui-prompt-suggestions`。
