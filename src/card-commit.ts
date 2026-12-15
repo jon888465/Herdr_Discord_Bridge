@@ -5,6 +5,8 @@
 // 條件（全部成立才 commit）：最新 coding 任務已完成且階段是 ready-to-integrate；任務的 repository 就是這張
 // 卡的 worktree；目前分支是卡片的分支；工作樹的版本指紋與驗證通過的指紋完全相同（驗證之後沒有被改動）；
 // 版本是「全部未提交」（已經有 commit 就不重複做）；暫存區原本是空的。只 stage 已驗證版本裡的檔案。
+// 「已驗證版本」是整個 worktree：同一張卡分多個 task 接續時，task 開始時已有的未提交修改（基準）也在
+// review 與 verify 看到的工作樹裡，所以一併 stage，並在結果裡另外列出（ISSUE-257）。
 
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
@@ -41,13 +43,35 @@ export interface CommitOutcome {
   sha: string;
   branch: string;
   files: string[];
+  /** 其中屬於 task 開始前就已存在的未提交修改（前一個 task 留下的），ISSUE-257。 */
+  preexistingFiles?: string[];
   fingerprint: string;
   taskId: string;
   alreadyCommitted?: true;
 }
 
-export const deliveryAddArgs = (files: readonly string[]): string[] =>
-  ["add", "--", ...files];
+/** `git status -z --no-renames` 的路徑：已修改、已刪除、已暫存與未追蹤（不含 ignored）。 */
+function dirtyPaths(deps: CommitDeps, worktreePath: string): Set<string> {
+  const out = deps.git(worktreePath, [
+    "status",
+    "--porcelain=v1",
+    "-z",
+    "--untracked-files=all",
+    "--no-renames",
+  ]);
+  return new Set(
+    out
+      .split("\0")
+      .filter((entry) => entry.length > 3)
+      .map((entry) => entry.slice(3)),
+  );
+}
+
+export const deliveryAddArgs = (files: readonly string[]): string[] => [
+  "add",
+  "--",
+  ...files,
+];
 
 export const defaultCommitDeps: CommitDeps = {
   git(cwd, args) {
@@ -175,7 +199,19 @@ export function commitVerifiedVersion(
     throw new Error(
       "worktree 同時有已 commit 與未提交的修改，無法只 commit 驗證過的部分；請自行處理",
     );
-  const files = [...version.deliveryPaths];
+  // 基準裡已經有改動、到現在仍有改動的路徑，不在 deliveryPaths（只算 task 開始後的變化）裡，
+  // 但它們是 review 與 verify 看到的工作樹的一部分；指紋相符已保證它們在驗證後沒有再被改動。
+  const delivery = new Set(version.deliveryPaths);
+  const dirty = dirtyPaths(deps, worktreePath);
+  const preexisting = [
+    ...new Set(coding.baseline.files.map((file) => file.path)),
+  ]
+    .filter((path) => !delivery.has(path) && dirty.has(path))
+    .sort();
+  // 改回與 HEAD 相同的路徑（或建立後又刪掉的未追蹤檔）沒有東西可提交，stage 了也不會出現在暫存區。
+  const files = [...version.deliveryPaths, ...preexisting].filter((path) =>
+    dirty.has(path),
+  );
   if (!files.length) throw new Error("驗證過的版本沒有任何要提交的檔案");
   if (
     files.some((file) => !file || file.startsWith("-") || file.includes("\0"))
@@ -195,7 +231,13 @@ export function commitVerifiedVersion(
   deps.git(worktreePath, deliveryAddArgs(files));
   // Match deliveryPaths: a rename stages both a deletion and an addition.
   const staged = deps
-    .git(worktreePath, ["diff", "--cached", "--no-renames", "--name-only", "-z"])
+    .git(worktreePath, [
+      "diff",
+      "--cached",
+      "--no-renames",
+      "--name-only",
+      "-z",
+    ])
     .split("\0")
     .filter(Boolean)
     .sort();
@@ -212,6 +254,7 @@ export function commitVerifiedVersion(
     sha,
     branch,
     files: expected,
+    ...(preexisting.length ? { preexistingFiles: preexisting } : {}),
     fingerprint: version.fingerprint,
     taskId: task.taskId,
   };

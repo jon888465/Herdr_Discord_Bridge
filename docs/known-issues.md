@@ -289,7 +289,7 @@
 
 ## ISSUE-257：同一張卡分多個 task 接續完成時，`card commit` 只 stage 最後一輪實作回報的檔案
 
-2026-12-11。狀態：**待調查**（現象已確認；根因未讀碼確認）。
+2026-12-15。狀態：**已修正、待驗收**（根因已讀碼確認；單元測試通過；尚未以實際多 task 卡片驗收）。
 
 **使用者可見症狀：**`REQ-20261211-issue253-agy-cold-start` 先後由 5 個 task 在同一個 worktree 接續完成（前幾個因 ISSUE-255、codex 額度、agy-pod 連線、登入過期而取消或停下，後一輪都「從現有未 commit 修改接著做」）。最後一個 task（`task-71e1ce20…`）的 review 與 verify 驗的是整個 worktree（20 個路徑，指紋 `ef213790d00a`），但 `card commit` 只 commit 了 6 個檔案（最後一輪實作回報的 `files`），其餘 14 個（含 `src/agent-ready.ts`、`src/card-worktree-flow.ts`、新檔 `test/helpers/agy-screen.ts`）留在工作樹。`card commit` 回報成功、沒有警告。
 
@@ -297,15 +297,20 @@
 
 **重現方式／環境：**2026-12-11，本機 macOS，bridge 為 main `b4721cb`。手動 `card assign … --coding`，worktree 先有前幾輪留下的修改。
 
-**已確認根因：**未確認。推測 `card commit` 以最後一個 implement artifact 的回報檔案（或 `deliveryPaths`）決定要 stage 什麼，而不是以驗證指紋涵蓋的全部變更（未讀碼確認）。
+**已確認根因（2026-12-15 讀碼）：**`card commit` stage 的是 `version.deliveryPaths`（`src/coding-version.ts` 的 `versionFromBaseline`），它只列出「和 task 開始時的基準快照相比有變化」的路徑。前幾個 task 留下的未提交修改在基準裡就已存在，最後一輪沒有再改它們，就不在清單內。但版本指紋含整個工作樹的 diff 雜湊，review 與 verify 看的也是整個 worktree，所以指紋相符、commit 卻只拿到子集合。舊 SPEC 明定「基準時已存在的未追蹤檔不帶進去」，也讓前一個 task 新增的檔案被排除。
 
 **處理：**未 push 前發現，在 worktree 另以一個 commit（`545c5d6`）補上其餘 14 個檔案，使分支內容等於驗證版本，之後 `card pr` 開出 PR #479。
 
-**修正範圍：**無。
+**修正範圍：**`src/card-commit.ts`：未提交版本要 stage 的檔案改為 `deliveryPaths` 加上「基準裡已有改動、commit 時仍有改動」的路徑，並只保留目前確實有改動的路徑（`git status --porcelain=v1 -z --untracked-files=all --no-renames`），改回與 HEAD 相同的路徑不 stage，避免暫存結果比對失敗。結果多一個 `preexistingFiles`，`card commit` 回覆另列這些檔案。指紋相符已保證它們在驗證後沒有再被改動。`SPEC.md` 的 `card commit` 條目同步改寫。
 
-**測試命令與結果：**無程式改動，未跑測試。
+**測試命令與結果（2026-12-15，本機 macOS）：**`npm run build` 通過；`node --test --test-concurrency=2 dist/test/card-commit.test.js dist/test/card-command.test.js dist/test/autopick.test.js dist/test/card-delivery-precheck.test.js`：178 項全過；`npm run lint`、`npm run typecheck` 通過。`card-commit` 新增回歸測試：基準有修改、刪除、新增及改回原樣的檔案，最後一輪只改一個檔案，commit 後工作樹乾淨、內容等於驗證時的工作樹。既有第一項測試改為預期基準時的未追蹤檔也被提交。
 
-**未驗證／下一步：**讀 `card commit` 的 stage 邏輯確認根因；補回歸測試（worktree 有前一個 task 的未 commit 修改、最後一輪只回報部分檔案）。
+**限制：**
+
+- 用 bridge 自己的 commit 把基準檔案一起提交後，再跑一次 `card commit` 會被判成「混合」而拒絕，不會重複 commit，但訊息不是「已提交」。
+- PR 預檢（`src/card-delivery-precheck.ts`）用的 `worktreePaths` 同樣只含 task 開始後變化的路徑，多 task 接續的卡片可能低估 PR diff。本次沒有修改，尚未確認實際影響。
+
+**未驗證／下一步：**用一張由多個 task 接續完成的卡片實際跑 `card commit`，確認提交範圍等於驗證時的 worktree。
 
 ## ISSUE-256：手動 `card assign` 的 task 以 `blocked` 結束時，卡片沒有流程紀錄、notify 對象收不到通知
 
