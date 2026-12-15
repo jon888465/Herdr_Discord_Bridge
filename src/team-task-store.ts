@@ -124,62 +124,68 @@ interface Journal {
 
 /** One atomically replaced, fsynced journal per task; no separately committed snapshot. */
 export class TeamTaskStore {
-  private journals = new Map<string, Journal>();
+  private readonly latestEvents = new Map<string, TaskJournalEvent>();
   private poisoned = false;
   constructor(private readonly directory: string) {
     fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
     for (const name of fs
       .readdirSync(directory)
       .filter((n) => n.endsWith(".json"))) {
-      const journal = JSON.parse(
-        fs.readFileSync(path.join(directory, name), "utf8"),
-      ) as Journal;
-      if (
-        ![1, 2, 3].includes(journal.schemaVersion) ||
-        !Array.isArray(journal.events) ||
-        !journal.events.length
-      )
-        throw new Error(`unsupported or invalid task journal: ${name}`);
-      let previous: DurableTeamTask | undefined;
-      for (const [index, event] of journal.events.entries()) {
-        if (
-          event.sequence !== index + 1 ||
-          typeof event.type !== "string" ||
-          !event.type ||
-          !validDate(event.at)
-        )
-          throw new Error(`invalid task journal event: ${name}`);
-        if (journal.schemaVersion < 3 && event.task.codingMode)
-          throw new Error("coding task requires schema v3");
-        if (journal.schemaVersion >= 3 && !event.task.codingMode)
-          throw new Error("schema v3 task is not a coding task");
-        validateTask(event.task);
-        if (name !== `${event.task.taskId}.json`)
-          throw new Error("task journal identity mismatch");
-        if (previous) validateUpdate(previous, event.task);
-        else if (event.task.state !== "planning")
-          throw new Error("task journal must start in planning");
-        previous = event.task;
-      }
-      this.journals.set(previous!.taskId, journal);
+      const journal = this.readJournal(name);
+      const latest = journal.events.at(-1)!;
+      this.latestEvents.set(latest.task.taskId, latest);
     }
   }
+  private readJournal(name: string): Journal {
+    const journal = JSON.parse(
+      fs.readFileSync(path.join(this.directory, name), "utf8"),
+    ) as Journal;
+    if (
+      ![1, 2, 3].includes(journal.schemaVersion) ||
+      !Array.isArray(journal.events) ||
+      !journal.events.length
+    )
+      throw new Error(`unsupported or invalid task journal: ${name}`);
+    let previous: DurableTeamTask | undefined;
+    for (const [index, event] of journal.events.entries()) {
+      if (
+        event.sequence !== index + 1 ||
+        typeof event.type !== "string" ||
+        !event.type ||
+        !validDate(event.at)
+      )
+        throw new Error(`invalid task journal event: ${name}`);
+      if (journal.schemaVersion < 3 && event.task.codingMode)
+        throw new Error("coding task requires schema v3");
+      if (journal.schemaVersion >= 3 && !event.task.codingMode)
+        throw new Error("schema v3 task is not a coding task");
+      validateTask(event.task);
+      if (name !== `${event.task.taskId}.json`)
+        throw new Error("task journal identity mismatch");
+      if (previous) validateUpdate(previous, event.task);
+      else if (event.task.state !== "planning")
+        throw new Error("task journal must start in planning");
+      previous = event.task;
+    }
+    return journal;
+  }
   list(workspaceId?: string): DurableTeamTask[] {
-    return [...this.journals.values()]
-      .map((j) => structuredClone(j.events.at(-1)!.task))
-      .filter((t) => !workspaceId || t.workspaceId === workspaceId);
+    return [...this.latestEvents.values()]
+      .filter(({ task }) => !workspaceId || task.workspaceId === workspaceId)
+      .map(({ task }) => structuredClone(task));
   }
   get(id: string): DurableTeamTask {
-    const task = this.journals.get(id)?.events.at(-1)?.task;
+    const task = this.latestEvents.get(id)?.task;
     if (!task) throw new Error("Team Task not found");
     return structuredClone(task);
   }
   events(id: string): TaskJournalEvent[] {
-    this.get(id);
-    return structuredClone(this.journals.get(id)!.events);
+    if (!this.latestEvents.has(id)) throw new Error("Team Task not found");
+    return this.readJournal(`${id}.json`).events;
   }
   create(input: TeamTaskInput): DurableTeamTask {
-    if (this.journals.has(input.taskId)) throw new Error("duplicate task ID");
+    if (this.latestEvents.has(input.taskId))
+      throw new Error("duplicate task ID");
     const now = new Date().toISOString();
     const task: DurableTeamTask = {
       taskId: input.taskId,
@@ -211,39 +217,64 @@ export class TeamTaskStore {
     type: string,
     change: (task: DurableTeamTask) => void,
   ): DurableTeamTask {
-    const task = this.get(id);
+    const cached = this.latestEvents.get(id);
+    if (!cached) throw new Error("Team Task not found");
+    let events = this.historyForUpdate(id);
+    const latest = events.at(-1)!;
+    const task = structuredClone(
+      cached.sequence === latest.sequence ? cached.task : latest.task,
+    );
     change(task);
     task.updatedAt = new Date().toISOString();
     if (terminalTask(task.state)) task.finishedAt ??= task.updatedAt;
-    this.write(task, type);
+    // A synchronous change callback may itself commit an event for this task.
+    if (this.latestEvents.get(id) !== cached)
+      events = this.historyForUpdate(id);
+    this.write(task, type, events);
     return this.get(id);
   }
   journalDirectory(): string {
     return this.directory;
   }
-  private write(task: DurableTeamTask, type: string): void {
+  private historyForUpdate(id: string): TaskJournalEvent[] {
+    this.assertWritable();
+    try {
+      return this.readJournal(`${id}.json`).events;
+    } catch (error) {
+      this.poisoned = true;
+      throw error;
+    }
+  }
+  private assertWritable(): void {
     if (this.poisoned)
       throw new Error(
         "task persistence failed; restart and inspect journals before dispatch",
       );
+  }
+  private write(
+    task: DurableTeamTask,
+    type: string,
+    events: TaskJournalEvent[] = [],
+  ): void {
+    this.assertWritable();
     validateTask(task);
-    const old = this.journals.get(task.taskId);
-    if (old) validateUpdate(old.events.at(-1)!.task, task);
-    const journal: Journal = {
-      schemaVersion: task.codingMode ? 3 : 2,
-      events: [
-        ...(old?.events ?? []),
-        {
-          sequence: (old?.events.length ?? 0) + 1,
-          at: task.updatedAt,
-          type,
-          task: structuredClone(task),
-        },
-      ],
+    const old = events.at(-1);
+    if (old) validateUpdate(old.task, task);
+    const event: TaskJournalEvent = {
+      sequence: (old?.sequence ?? 0) + 1,
+      at: task.updatedAt,
+      type,
+      task: structuredClone(task),
     };
-    const file = path.join(this.directory, `${task.taskId}.json`);
+    const name = `${task.taskId}.json`;
+    const file = path.join(this.directory, name);
     const tmp = `${file}.${randomUUID()}.tmp`;
     try {
+      events.push(event);
+      const journal: Journal = {
+        schemaVersion: task.codingMode ? 3 : 2,
+        events,
+      };
       const fd = fs.openSync(tmp, "wx", 0o600);
       try {
         fs.writeFileSync(fd, JSON.stringify(journal) + "\n");
@@ -260,7 +291,7 @@ export class TeamTaskStore {
           fs.closeSync(dir);
         }
       }
-      this.journals.set(task.taskId, journal);
+      this.latestEvents.set(task.taskId, event);
     } catch (error) {
       this.poisoned = true;
       throw error;
