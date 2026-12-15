@@ -354,9 +354,9 @@
 
 **未驗證／下一步：**用假 port 寫回歸測試重現（同一題、畫面計時器變動）；決定修法後另開卡。
 
-## ISSUE-254：bridge 程序記憶體佔用偏高（約 0.9–1 GB），疑似洩漏
+## ISSUE-254：TeamTaskStore 常駐保留完整事件歷史，bridge 記憶體佔用偏高
 
-2026-12-15。狀態：**待調查**（只量到現況，沒有成長趨勢與根因）。
+2026-12-15。狀態：**已修正、待驗收**。
 
 **使用者可見症狀：**本機 macOS（實體記憶體約 5 GB）記憶體吃緊時查看，bridge 主程序（`node dist/src/index.js`）的記憶體佔用在常駐行程中排第二。整機狀況：PhysMem 已用 4,994 MB（wired 2,241 MB、compressor 1,685 MB）、只剩 106 MB 未用；swap 已用 4,420／5,120 MB；CPU sys 58.9%。記憶體吃緊可能拖慢 Agent 冷啟動，放大 ISSUE-253 的時序問題（推測，未量測）。
 
@@ -376,15 +376,17 @@
 
 **2026-12-15 用 inspector 拆解（同一個執行中的 bridge，不重啟）：**對 bridge 送 SIGUSR1 開啟 Node inspector（只監聽本機 loopback），讀 `process.memoryUsage()` 與 V8 heap 統計：RSS 1,027 MB、heapUsed 810 MB（幾乎全在 old space）、external 5 MB、arrayBuffers 0 MB。用 `HeapProfiler.collectGarbage` 強制完整 GC（bridge 停頓約 0.6 秒）後，heapUsed 仍有 **715 MB**。所以佔用的是 GC 收不回的 JS 物件，不是 Buffer，也不只是 V8 沒把空間還給系統。
 
-接著開取樣 heap profiler（`HeapProfiler.startSampling`，間隔 16 KiB）30 分鐘（06:40–07:10 UTC）。這段期間 bridge 幾乎閒置，沒有卡片或 team task 在跑。結束時 GC 後的 heapUsed 仍是 710 MB（開始時也是 710 MB），期間配置且仍存活的取樣只有約 1 MB，主要是 `card-notify` 輪詢讀卡片帳本的短期物件。結論：**閒置時沒有增長**，那 700 多 MB 是先前執行卡片、team task 或串流時累積下來的。量完已關閉 inspector。沒有拍完整 heap snapshot，原因是 715 MB 的 heap 拍 snapshot 會長時間停頓、需要額外數百 MB 記憶體，而當時整機只剩約 83 MB 可用。
+接著開取樣 heap profiler（`HeapProfiler.startSampling`，間隔 16 KiB）30 分鐘（06:40–07:10 UTC）。這段期間 bridge 幾乎閒置，沒有卡片或 team task 在跑。結束時 GC 後的 heapUsed 仍是 710 MB（開始時也是 710 MB），期間配置且仍存活的取樣只有約 1 MB，主要是 `card-notify` 輪詢讀卡片帳本的短期物件。該段取樣只顯示閒置期間 heap 穩定，無法判定常駐物件的配置時間。量完已關閉 inspector。沒有拍完整 heap snapshot，原因是 715 MB 的 heap 拍 snapshot 會長時間停頓、需要額外數百 MB 記憶體，而當時整機只剩約 83 MB 可用。
 
-**已確認根因：**未確認。可能方向（未驗證）：串流或輸出緩衝沒有釋放、卡片／task 帳本在記憶體裡越積越多、遠端 machine 連線或 tunnel 的物件沒有回收。
+**已確認根因（2026-12-15）：**當日 heap snapshot 顯示 bridge 啟動約 1 分鐘後 V8 heap 已約 708 MB。讀碼確認 `TeamTaskStore` 建構時將每份 journal 的完整事件陣列留在 Map，更新後仍保留整份歷史。每個事件都有一份完整的任務狀態。當時 281 份 journal 共 12,692 筆事件，檔案合計約 456 MB，各任務最後一份狀態合計約 11 MB。
 
-**修正範圍：**無。
+**修正範圍：**啟動時仍逐檔驗證 schema、事件序號、時間、類型、任務結構、檔名、初始 planning 狀態及後續轉移。驗證完成後每個任務只保留最新事件。`list` 與 `get` 從記憶體複製任務，`events` 與更新操作才讀取該任務的歷史。寫入沿用完整 after-image 陣列、原子取代與 fsync，提交成功才更新記憶體。既有 journal 無需遷移。
 
-**測試命令與結果：**無程式改動，未跑測試。
+**測試修正紀錄（2026-12-15）：**首次完整 `npm test` 有 1 項失敗。問題佇列的重啟測試由第二個 store 寫入復原事件，原 store 在測試收尾時依舊序號更新，遭序號檢查拒絕。更新時改以磁碟上的序號及最新狀態銜接，保留復原事件。重跑 store、engine 與問題佇列測試全數通過。另一次全套測試與重新編譯重疊，`prompt-suggestions.test.js` 載入 `dist` 時找不到匯出函式，故以最終版本重新執行完整測試。
 
-**未驗證／下一步：**累積發生在有工作的時候，要在工作期間量。做法二選一：(1) 下次跑卡片或 team task 時同時開取樣 heap profiler，看任務結束後仍存活的配置來自哪裡；(2) bridge 剛重啟、heap 還小時拍一份 heap snapshot，跑過幾個任務後再拍一份比對。剛重啟時拍的停頓與額外記憶體都小。重啟 bridge 可暫時釋放，但要等執行中的卡片結束。
+**自動化驗證（2026-12-15，本機 macOS）：**`npm run build`、`npm run lint`、`npm run typecheck` 均通過。`node --test dist/test/team-task-store*.test.js dist/test/team-task-engine.test.js dist/test/team-questions.test.js` 共 65 項全過。新增測試以兩個任務多次更新，比對完整歷史、磁碟 JSON、回傳副本與實際保留的最新事件，並在重建 store 後再更新及比對。最終完整 `npm test` 共 2,751 項，2,750 通過、0 失敗、1 項 Linux 專屬測試於 macOS 略過。
+
+**未驗證／下一步：**本輪未部署或重啟 bridge。部署後以相同 journal 資料比較啟動約 1 分鐘時 GC 後的 heapUsed，再於執行任務後重測。部署後的實際記憶體降幅與 Discord／Herdr 端到端行為仍待驗收。
 
 ## ISSUE-253：agy 輸入框未繪出即收到第一個 prompt，任務停在派送事件
 
