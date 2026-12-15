@@ -201,10 +201,12 @@ export function commitVerifiedVersion(
     );
   // 基準裡已經有改動、到現在仍有改動的路徑，不在 deliveryPaths（只算 task 開始後的變化）裡，
   // 但它們是 review 與 verify 看到的工作樹的一部分；指紋相符已保證它們在驗證後沒有再被改動。
+  // 標題疑似機敏就在讀工作樹與任何 git 寫入之前拒絕。
+  const [subject, body] = commitMessage(card, task, version.fingerprint);
   const delivery = new Set(version.deliveryPaths);
   const dirty = dirtyPaths(deps, worktreePath);
   const preexisting = [
-    ...new Set(coding.baseline.files.map((file) => file.path)),
+    ...new Set((coding.baseline.files ?? []).map((file) => file.path)),
   ]
     .filter((path) => !delivery.has(path) && dirty.has(path))
     .sort();
@@ -227,7 +229,6 @@ export function commitVerifiedVersion(
       `暫存區原本就有東西（${alreadyStaged.slice(0, 3).join("、")}…），不會混進 commit；請先處理`,
     );
 
-  const [subject, body] = commitMessage(card, task, version.fingerprint);
   deps.git(worktreePath, deliveryAddArgs(files));
   // Match deliveryPaths: a rename stages both a deletion and an addition.
   const staged = deps
