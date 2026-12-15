@@ -1,5 +1,21 @@
 # Known Issues
 
+## ISSUE-266：卡片指定本機 agy 當 PR reviewer 時，review 一定因「reviewer 的 session 不明」被拒
+
+更新日期：2026-12-15。狀態：**待調查**（觀察到 1 次；原因依讀碼判斷，未另行重現）。
+
+**使用者可見症狀：**`REQ-20261215-issue254-task-store-memory`（`roles.reviewer: local:agy:gemini-4-neon-medium`，作者為本機 codex）PR 開出後，loop 在 7 秒內停下：`review 沒有進行：reviewer 的 session 不明，無法確認與作者是不同 session，不採用這次 review`，接著 `autopick_stopped`。PR 階段的 review 沒有進行。
+
+**預期行為：**本機 agy 可以擔任 PR reviewer；或在卡片驗證時就拒絕這個組合，不要等到 PR 開出才停。
+
+**重現環境：**2026-12-15，本機 macOS，bridge main `703af9c`。
+
+**根因（讀碼判斷，未重現）：**`src/card-review-flow.ts` 對非 codex 的 reviewer，在送出 review 提示**之前**就用 Herdr 回報的 `agent_session` 做獨立性檢查（`assertIndependentSessions`）。本機 agy 要處理完第一個提示才會被 Herdr 登記 session（與 ISSUE-066 同類），所以此時一定是空的而被拒絕。codex 已有「先送探測提示、再用 rollout 找 session」的路徑；遠端 agy 經 hook 回報 session，過去的 agy reviewer 都在遠端，所以沒有遇到。
+
+**處理：**改卡片的 `roles.reviewer` 再跑 `card loop` 無效，因為任務建立時已凍結角色快照（`src/card-review-wiring.ts`，刻意防止任務中改寫卡片）。最後由使用者同意，改由本機 agent 人工審查 PR #495，CI 與外部測試後 merge。
+
+**下一步：**評估讓本機 agy reviewer 比照 codex 先送探測提示、等 session 登記後再檢查；或在卡片檢查時拒絕本機 agy 當 PR reviewer。在修好之前，卡片不要指定本機 agy 當 `reviewer`。
+
 ## ISSUE-265：取消上一個 team task 後，下一個 task 的規劃提示沒有進到 codex Lead，task 停在派送
 
 更新日期：2026-12-15。狀態：**待調查**（觀察到 1 次；根因未確認；未重現）。
@@ -86,6 +102,8 @@
 - 測試改名、新增依賴 repo `.git/config` 的測試，或該環境的包裝規則改變時，要重新比對並更新清單。
 
 先前考慮過、未採用的做法：在該環境的拋棄式沙箱裡改用未包裝的 git。
+
+**清單外的另一項失敗（2026-12-15，原因未確認）：**PR #495 head `ce10d3f` 在外部環境跑完整 `npm test`（中途遇環境替換，自動重跑第 2 次完成）：2,751 項，2,744 通過、6 失敗、1 略過。除 5 項已知差異外，多了 `ISSUE-187 measures the same unstaged rename that card commit delivers`（`test/card-delivery-precheck.test.ts`）。同一項在當天 `60f96c5`（PR #493）的外部執行通過，GitHub CI（macOS、ubuntu）與本機也都通過。外部環境只保留失敗名稱，沒有錯誤訊息。外部 agent 回報新 VM 的全域 `user.name` 未設定、system config 只有 `safe.directory`、git 包裝層與之前相同。推測：測試以 repo 層的 `git config user.name/email` 設 commit 身分，被包裝層移除後 git 改從主機名推導身分，新 VM 的主機名可能無法推導而使 commit 失敗；這只是推論，未列入已知清單。已請外部環境在結果附上清單外失敗的錯誤摘要，下次再出現時據此判斷。
 
 **未驗證：**沒有在本機用同樣的包裝層重現；第 5 項只讀測試原始碼確認依賴 `core.autocrlf`，沒有逐項在該環境單獨驗證。
 
@@ -386,7 +404,17 @@
 
 **自動化驗證（2026-12-15，本機 macOS）：**`npm run build`、`npm run lint`、`npm run typecheck` 均通過。`node --test dist/test/team-task-store*.test.js dist/test/team-task-engine.test.js dist/test/team-questions.test.js` 共 65 項全過。新增測試以兩個任務多次更新，比對完整歷史、磁碟 JSON、回傳副本與實際保留的最新事件，並在重建 store 後再更新及比對。最終完整 `npm test` 共 2,751 項，2,750 通過、0 失敗、1 項 Linux 專屬測試於 macOS 略過。
 
-**未驗證／下一步：**本輪未部署或重啟 bridge。部署後以相同 journal 資料比較啟動約 1 分鐘時 GC 後的 heapUsed，再於執行任務後重測。部署後的實際記憶體降幅與 Discord／Herdr 端到端行為仍待驗收。
+**部署後量測（2026-12-15，本機 macOS）：**main `a6703e4`（含 PR #495）以 `scripts/run.sh -r` 部署，使用同一批 journal（約 281 份、456 MB）。啟動約 1 分鐘時開 inspector、強制 GC 後量測，量完即關閉 inspector：
+
+| 項目 | 修正前（`703af9c`，啟動約 1 分鐘） | 修正後（`a6703e4`，啟動約 1 分鐘） |
+|---|---|---|
+| GC 後 heapUsed | 708 MB | 41 MB |
+| RSS | 1,933 MB（拍 snapshot 當下，含 snapshot 本身的配置） | 470 MB |
+| footprint／峰值 | 962 MB／1,643 MB（舊程序執行約一天） | 472 MB／734 MB |
+
+常駐的 JS heap 降約 94%。RSS 仍有約 470 MB：啟動時仍要逐份 `JSON.parse` 全部 journal 做驗證，解析時的峰值約 734 MB，回收後的空間沒有立即還給系統；每次更新任務也會重讀並驗證該任務的整份 journal，大 journal 更新時仍有短暫峰值（推論，未量測）。
+
+**未驗證／下一步：**跑過幾個卡片或 team task 後再量一次 GC 後 heapUsed 與 RSS，確認不再隨任務累積，之後才改為已驗收。要降低啟動峰值與 RSS，需要縮小 journal（只記差異或任務結束後壓縮），不在本次修正範圍。Discord／Herdr 端到端行為部署後尚未特別驗證。
 
 ## ISSUE-253：agy 輸入框未繪出即收到第一個 prompt，任務停在派送事件
 
