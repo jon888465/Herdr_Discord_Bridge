@@ -1,5 +1,39 @@
 # Known Issues
 
+## ISSUE-274：卡片 PR 跑 `card loop --merge` 期間 main 有新 commit，loop 停在 merge，同步後又要重跑 review
+
+更新日期：2026-12-16。狀態：**待調查**（觀察到一次；守門行為正確，是流程缺口，未修正）。
+
+**使用者可見症狀：**PR #502 第 3 輪 review pass、CI 全綠，`card loop` 卻停在 merge，通知「CI 條件未滿足」；console 原因是「PR 的分支落後目標分支，要先同步（Update branch）並讓 CI 在最新的 head 上重跑」。
+
+**預期行為：**review 與 CI 都通過、只因 main 前進而落後（沒有衝突）時，有一條不必人工介入、也不降低守門的路可以走完。
+
+**重現方式／環境：**2026-12-16，本機 macOS。#502 開出後、loop 進行中，另一個只改 `docs/known-issues.md` 的 PR（#501）先 merge 進 main。repo 的 branch protection 要求分支與 main 同步（`gh pr merge` 直接合併被拒，只能 `--admin` 繞過）。
+
+**已確認根因（讀 `src/card-merge.ts` 的 `checkMergeable`）：**`mergeStateStatus === "BEHIND"` 時列為不成立條件並拒絕；同步分支後 head 改變，又因「review 通過的是舊 head」而拒絕，要再跑一輪 review。loop 本身不做同步。通知標題「CI 條件未滿足」與實際原因（分支落後）不符。
+
+**當次處理：**使用者決定人工處理：`gh pr update-branch`（同步只帶進 `docs/known-issues.md`），等新 head 的 CI 通過後人工 squash merge，不重跑 review；merge 後在 main 跑完整 `npm test` 通過（見 ISSUE-271）。
+
+**修正範圍：**未修正。可能方向（未決定）：loop 遇 `BEHIND` 且無衝突時自動同步並等 CI；同步只帶進 main 已有的 commit、PR 自己的變更未變時，沿用前一輪 review（需定義怎麼確認「自己的變更未變」）；通知分類改成「分支落後」。
+
+**未驗證／下一步：**決定修正方向後開卡。
+
+## ISSUE-273：PR reviewer 的 finding summary 超過 200 字，整輪 review 判 inconclusive，判定被丟棄
+
+更新日期：2026-12-16。狀態：**待調查**（修正方向已由使用者決定，未修正）。
+
+**使用者可見症狀：**PR #502 第 1 輪 PR review（reviewer 本機 agy）判 inconclusive，原因只有 `finding 2: invalid summary (1 to 200 characters)`；reviewer 實際有看完 diff 並給出判定，但整份回覆被丟棄，多用掉一輪 loop。
+
+**預期行為：**單一欄位格式不合格不應讓整輪審查白做；summary 應能寫清楚「哪裡錯、為什麼、怎麼修」。
+
+**已確認根因（讀 `src/card-findings.ts`）：**`MAX_SUMMARY_CHARS = 200`（Unicode 字元），任一 finding 不合格就整批拒絕，呼叫端記成 inconclusive。200 字對中文足夠（同 PR 第 2 輪的 finding 約 130 字），對英文只約 30 個單字，容易超過。PR review 階段沒有 Lead，reviewer 回覆直接由 bridge 驗證；task 內的 review 由 Lead 讀報告，不受這個限制。
+
+**使用者決定（2026-12-16）：**(1) 上限改為 400；(2) 超長時把錯誤退回**同一個 reviewer**，請它壓縮 summary 後重新輸出一次（不交給 Lead：Lead 是實作方，改寫 reviewer 的意見會破壞獨立性，且 PR 階段 Lead 可能已不在）；(3) 重新輸出仍不合格就維持 inconclusive，原因寫明 summary 超長，不做程式截斷。
+
+**修正範圍：**未修正，待開卡。相關：ISSUE-267（loop 的 inconclusive 原因沒有記錄）。
+
+**未驗證／下一步：**開卡實作上述三點；summary 其他格式規則（換行、` | `、機敏資料）不變。
+
 ## ISSUE-272：Herdr 重複使用 workspace id 後，舊卡的 autopick Lead 清理每分鐘印一次「workspace label mismatch」
 
 更新日期：2026-12-16。狀態：**待調查**（觀察到一次；功能正確，只有 log 雜訊，未修正）。
@@ -20,7 +54,7 @@
 
 ## ISSUE-271：bridge 重啟後中斷的卡片任務要 5 個人工步驟才能接續，且沒有通知
 
-更新日期：2026-12-16。狀態：**已修正、待驗收**（原始碼與自動化測試完成；**尚未重啟或部署 bridge，尚未做 Discord／Herdr／CLI 實機驗收**）。
+更新日期：2026-12-16。狀態：第 1、2 點（通知、`card resume`）**已驗收**（2026-12-16 本機 Herdr console 實機，見下方「實機驗收」；Discord 下指令未實測）；第 3 點自動接續**尚未實作**（`REQ-20261216-restart-auto-resume-auto`）。
 
 **2026-12-16 修正（REQ-20261216-restart-auto-resume，只做第 1、2 點；第 3 點自動接續已拆到 `REQ-20261216-restart-auto-resume-auto`，**尚未實作**）：**
 
@@ -29,7 +63,23 @@
 
 **測試（2026-12-16，本機 macOS，原始碼與 build 層級，不是實機）：**新增 `test/card-resume.test.ts`（第 1、2 點）；既有測試未修改，結果見下方「測試結果」。
 
-**未驗證／下一步：****未做 Discord／Herdr／CLI 實機驗收，bridge 尚未重啟或部署**；重啟前已中斷的舊 task 不會補記事件或補送通知。下一步：沙盒卡任務執行中 `run.sh -r`，驗證通知與 `card resume` 走到 commit。
+**合併與部署（2026-12-16）：**PR #502 squash merge 進 main（`0703cd1`）。PR 第 1 輪 review 因 reviewer 的 finding summary 超長判 inconclusive（ISSUE-273），第 2 輪 changes_requested（2 項，fixer 修正），第 3 輪 pass；之後 main 有新 commit，loop 停在 merge（ISSUE-274），由使用者決定同步分支、CI 重跑通過後人工 squash merge，同步後未重跑 review（同步只帶進 `docs/known-issues.md`）。merge 後本機完整 `npm test` 2,828 項：2,827 通過、0 失敗、1 略過；同日以 `scripts/run.sh -r` 部署。
+
+**實機驗收（2026-12-16，本機 macOS，bridge main `0703cd1`，Herdr console）：**沙盒卡 `REQ-20261216-s-card-resume`（沙盒專案 L0；Lead 本機 agy orchestrator，依序 3 個 implement 步驟各建一個檔案，implement 本機 claude）。第 2 個 implement 派出的同一秒（01:37:47Z）`run.sh -r` 重啟：
+
+| 項目 | 結果 |
+|---|---|
+| 中斷通知 | 通過。重啟後約 15 秒卡片流程紀錄有 `task_interrupted`（recovery=unknown），task `blocked`，卡片維持 `in_progress`；通知內容為固定文字並附 `card resume <id>`；notify 對象的 Agent 忙碌時排隊，閒置後送達 |
+| 舊 Agent 仍在工作時 `card resume` | 通過（安全停下）。bridge 沿用 cancel：舊 agy Lead 派工時沒有 session、當下 `working`，不送訊號，舊 task 停在 `cancelling`；回覆「舊 task … 沒有停下來，仍在 cancelling」，不派新任務、卡片不變 |
+| 舊 Lead 閒置後 `card resume` | 通過。一個指令完成取消舊 task、沿用原 worktree（`cr1`、`cr2` 保留）與原 Lead pane、派新 task；流程紀錄有 `resumed`／`assigned`／`started` |
+| 不重做已完成的步驟 | 通過。Lead 看工作樹後只派第 3 步，接著 review、verify |
+| 完成後自動 commit | 通過。task 完成後約 49 秒自動 `card commit`（L0 止），commit 只含三個檔案、內容正確；之後 `card cleanup` |
+
+從重啟到 commit 共下 2 次 `card resume`、約 3 分鐘；修正前要 5 個人工步驟。
+
+**與 SPEC 描述的差異（不影響安全）：**SPEC 寫 worktree workspace 有 `working` Agent 時會拒絕並列出 pane；這次在更早的 cancel 步驟就停下，訊息列的是 cancel 的原因（`<pane>: session identity unknown; no signal sent`），沒有走到列 pane 的檢查。另外，同一次 `card resume` 會先把舊 task 從 `blocked` 推到 `cancelling` 再停下，不是「零變更」；這符合 SPEC 第 (1) 步（拒絕條件通過後才 cancel），但使用者看到的是 task 狀態已改變。
+
+**未驗證／下一步：**Discord 下 `card resume` 未實測；舊 Lead 已關閉時另開 Lead pane、worktree workspace 已關閉時重開的路徑未實測；L1／L2 專案完成後走到 PR／loop 未實測。重啟前已中斷的舊 task 不會補記事件或補送通知。第 3 點自動接續見 `REQ-20261216-restart-auto-resume-auto`。
 
 ---
 
