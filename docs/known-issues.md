@@ -1,8 +1,52 @@
 # Known Issues
 
-## ISSUE-278：task 刪掉開始前就留在 worktree 的未追蹤檔後，PR 預檢 `git add` 失敗，diff 上限沒有檢查
+## ISSUE-280：verify 報告列超過 20 條指令就整份不採用，提示與錯誤訊息都沒講，Lead 反覆重派 verify
 
-更新日期：2026-12-16。狀態：**待調查**（觀察到一次；根因已讀程式確認，未修正）。
+更新日期：2026-12-16。狀態：**待調查**（同一張卡觀察到 3 次；原因已讀程式確認，未修正）。
+
+**使用者可見症狀：**`REQ-20261216-quota-gate` 接續的 task 中，verify 一直重跑：第四輪由 agy-pod 跑了兩次、第六輪由本機 claude 跑了一次，報告裡每條檢查都寫了 exit code（第六輪全部 0），bridge 卻記成沒有證據（`evidence missing: the report had no parseable commands/exit codes`），task 停在 verify 階段，Lead 又派下一次 verify。Lead 把原因猜成「JSON 包在程式碼區塊裡」，下一次 verify 仍列一樣多的指令，必然再失敗。
+
+**預期行為：**verify 的 agent 事先知道指令條數上限；超過時 bridge 明確回報「commands 超過 20 條」，讓 Lead 能修正，而不是籠統地說沒有證據。
+
+**重現方式／環境：**2026-12-16，本機 macOS，bridge main `d630cff`。verify 依卡片驗收條件逐條列檢查，共 21～22 條。
+
+**已確認原因（讀 `src/coding-workflow.ts`）：**
+- 約第 373–386 行：`codingResult.commands` 超過 20 條（或任一條超過 500 字元、exitCode 不是整數）時，`parseCodingResult` 直接略過這份 codingResult，等同報告裡沒有結果。主控 session 把第六輪的 JSON 取出來解析，格式正確，共 22 條，就是被這條規則擋掉。
+- 約第 301–303 行給 Worker 的回覆格式與 verify 說明，沒有提到 20 條上限。
+- 約第 561 行的失敗訊息只寫「沒有可解析的 commands／exit codes」，看不出是條數超過。
+
+**當次處理：**主控 session 取消第六輪，在卡片接續說明寫明 commands 最多 20 條、多個 grep 用 `&&` 合成一條，以第七輪接續（結果待補）。
+
+**修正範圍：**無。可能方向：(1) Worker 提示寫明 commands 上限與單條長度上限；(2) 解析失敗時回報具體原因（例如「commands 有 22 條，上限 20」），讓 Lead 看得到；(3) 檢討 20 條是否太少（驗收條件多的卡容易超過）。
+
+**下一步：**由使用者決定方向後開卡。
+
+## ISSUE-279：task 內 reviewer 判 pass 但附 nit，bridge 降成 inconclusive，卡片完成卻不能 commit；Lead 收尾報告仍寫 pass；只想重跑 review 時必須多派一個 implement
+
+更新日期：2026-12-16。狀態：**待調查**（觀察到一次；降級規則已讀程式確認，修正方向未決定）。
+
+**使用者可見症狀：**`REQ-20261216-quota-gate` 的 task 完成、卡片標成 done，autopick 接著 commit 時失敗：「task … 還沒通過 review 與驗證（狀態 completed，階段 review）；只有 ready-to-integrate 的任務可以 commit」，通知標題是「review 條件、版本條件、狀態條件未滿足」。同一個版本第 3 輪 review 是 pass，第 4 輪 reviewer 在報告與 JSON 都寫 `"verdict":"pass"`，但附了兩條自己標為「nit，不阻擋」的 findings。Lead 的收尾報告寫「第 3、4 輪都給 pass」，與 bridge 記錄不一致。
+
+**預期行為：**reviewer 知道「pass 時 findings 必須是空的」；或不阻擋的備註有地方放、不會讓判定作廢；Lead 收尾時看得到 bridge 實際記錄的判定，不會誤報。
+
+**重現方式／環境：**2026-12-16，本機 macOS，bridge main `d630cff`。卡片 autopick L2，task 內 review 由本機 claude 擔任。
+
+**已確認原因（讀 `src/coding-workflow.ts`）：**
+- 約第 402 行：`verdict === "pass"` 且 `findings` 非空時，判定改成 `inconclusive`（`changes_requested` 沒有 findings 也改成 `inconclusive`）。task 記錄的 `reportedVerdict` 是降級後的值。
+- 約第 301 行給 reviewer 的回覆格式只有一個範例 `{"verdict":"pass|changes_requested|inconclusive","findings":[{"id":"f1","summary":"..."}]}`，沒有說明 pass 必須搭配空的 findings，也沒有 finding 的嚴重度可以標示「不阻擋」。
+- 最新一輪 review 是 inconclusive，task 的 coding 階段停在 review，不是 ready-to-integrate；但 Lead 仍收尾完成，卡片標成 done。Lead 依 reviewer 報告文字寫成 pass（根因未確認：是否看得到 bridge 降級後的判定）。
+
+**當次處理：**使用者決定在原 worktree 開第二輪 task，程式不改，只重跑 review 與 verify，並在描述寫明 pass 時 findings 要是空的、nit 寫在報告文字。
+
+**第二個缺口：只想重跑 review 時必須多派一個 implement（2026-12-16，使用者決定併入本 issue）：**第二輪 task 照卡片只派 review 與 verify，review assignment 開始約 6 秒就失敗，原因 `coding review has no implementation artifact`；task 以「no passing review for the current version」失敗。已確認原因（讀 `src/team-task-engine.ts` 約第 405–436 行、`src/coding-workflow.ts` 約第 134 行）：review 的獨立性檢查要從**同一個 task** 的 implement artifact 取得作者的 pane 與 session，前一個 task 留下的 implement 不算。結果是拆卡、人工接手或本 issue 這類「程式已完成、只差 review」的情況，Lead 必須多派一個不改檔案的 implement assignment 才能接 review。當次第三輪 task 照這個做法重派（結果待補）。
+
+**修正範圍：**無。可能方向（未決定）：(a) reviewer 提示寫明 pass 時 findings 必須是空陣列、nit 寫在報告文字；(b) finding 加嚴重度，low／nit 不讓 pass 降級（與 PR review 的規則一致）；(c) Lead 收尾前，bridge 提供最新判定與 coding 階段，最新 review 不是 pass 時不能把 task 收成完成；(d) 同一個 worktree 的接續 task 可以沿用前一個 task 的 implement artifact 當作者紀錄（需確認版本指紋相同與作者 session 可查），或在 Lead 規劃提示寫明只重跑 review 時要先派不改檔案的 implement。
+
+**下一步：**由使用者決定方向後開卡。
+
+## ISSUE-278：同一個 worktree 接續的 task，PR 預檢量不準：刪掉先前留下的未追蹤檔時 `git add` 失敗；先前留下的修改不算進交付大小
+
+更新日期：2026-12-16。狀態：**待調查**（兩種情況各觀察到一次；根因已讀程式確認，未修正）。
 
 **使用者可見症狀：**`REQ-20261211-quota-aware-roles` 拆卡後的第二輪 task，implement 交付後通知「無法預檢 PR diff：流程照常繼續」，任務紀錄原因是 `git add 失敗（fatal: pathspec 'src/quota-gate.ts' did not match any files）`。流程照常往下，但這一輪的 diff 沒有做上限檢查（ISSUE-187 的預檢）。
 
@@ -16,7 +60,9 @@
 
 **當次處理：**主控 session 手動量了交付內容，約 35,400 字元，在上限內；流程照常繼續。
 
-**修正範圍：**無。可能方向：預檢在 `git add` 前比照 `card commit`，排除工作樹裡不存在、也不在 HEAD 的路徑，並補單元測試。
+**第二種情況：先前留下的修改不算進交付大小（2026-12-16，使用者決定併入本 issue）：**`REQ-20261216-quota-gate` 第一輪實作留在 worktree 未 commit；之後在同一個 worktree 開的接續 task 只重跑 review 與 verify、沒有改檔案，task 到 ready-to-integrate，沒有任何預檢警告或超限停止。主控 session 手動量整份交付（相對 base 的已追蹤 diff 約 64,550 字元，加兩個未追蹤新檔約 24,270 字元）約 88,800 字元，超過上限 80,000。已確認原因（讀 `src/coding-version.ts` 約第 380–390 行、`src/card-delivery-precheck.ts` 約第 206–230 行）：`worktreePaths` 只列「本輪 task 基準與目前不同」的路徑；先前留下的修改在本輪開始時已在基準裡，本輪沒改就不在清單內。清單為空時預檢不重現工作樹，直接量 HEAD 與 merge-base 的差異；HEAD 仍是 base，量到 0。實際交付（`card commit` 會連同基準裡既有、仍未提交的修改一起提交）卻包含全部修改，所以預檢低估。當次處理：使用者決定再開一輪只精簡文件，主控 session 在 commit 前手動量大小。
+
+**修正範圍：**無。可能方向：(1) 預檢在 `git add` 前比照 `card commit`，排除工作樹裡不存在、也不在 HEAD 的路徑；(2) 預檢量的範圍比照 `card commit` 實際會提交的內容（本輪變化加上基準裡既有、仍未提交的修改），而不是只量本輪變化；兩者都補單元測試。
 
 **下一步：**開修正卡。
 
