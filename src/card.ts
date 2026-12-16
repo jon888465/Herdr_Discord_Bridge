@@ -32,6 +32,7 @@ export interface Card {
   leadSpec?: LeadSpec;
   /** `readonly`：只讀任務，自動撿卡不建 worktree、不走 coding／commit／PR 流程（ISSUE-162）。 */
   mode?: "readonly";
+  quota?: "ignore";
   roles?: CardRoles;
   autopick_workspace_id?: string;
   autopick_workspace_label?: string;
@@ -64,6 +65,7 @@ const KNOWN_KEYS = new Set<string>([
   "notify",
   "lead",
   "mode",
+  "quota",
   "roles",
   "autopick_workspace_id",
   "autopick_workspace_label",
@@ -498,6 +500,11 @@ export function buildCard(
         card.lead = parsedLead.kind as AutopickLead;
         if (parsedLead.spec) card.leadSpec = parsedLead.spec;
       }
+    }
+    if (fields.has("quota")) {
+      if (asString("quota", fields.get("quota")) !== "ignore")
+        reject("invalid quota; use ignore");
+      card.quota = "ignore";
     }
     if (fields.has("mode")) {
       if (asString("mode", fields.get("mode")) !== "readonly")

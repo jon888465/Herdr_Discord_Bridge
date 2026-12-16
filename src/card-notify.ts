@@ -1,3 +1,4 @@
+import { quotaBlockNotification } from "./quota-gate.js";
 // 卡片流程事件的主動通知：Discord 來源送到原 thread，Agent 來源送進原本下任務的 pane。
 // 事件來自卡片的流程紀錄（ledger）；通知的認領、去重與結果也寫在同一份 ledger，bridge 重啟不會重送。
 // 通知失敗一律不影響 autopick、card loop、card merge。
@@ -78,6 +79,7 @@ export async function assertNotificationTargetReady(
 }
 
 const EVENTS = new Set([
+  "quota_swap",
   "autopick_picked",
   "completed",
   "pr_opened",
@@ -160,6 +162,12 @@ export function classifyRoleRejection(text: string): string {
 
 /** 通知只放分類過的一句原因，不放流程紀錄原文（可能含卡片內容或 finding 全文）。 */
 export function notificationReason(event: LogEntry): string {
+  if (event.event === "failed") {
+    const reason = quotaBlockNotification(event.text);
+    if (reason) return reason;
+  }
+  if (event.event === "quota_swap" && /^額度低於門檻，改派：(lead|implement|diagnose|review|verify|reviewer|fixer) [\w-]+\/(?:claude|codex|agy|pi)(?:（[A-Za-z0-9_.\/:+-]{1,80}）)? (?:5h|weekly) 剩 \d+(?:\.\d+)?% → [\w-]+\/(?:claude|codex|agy|pi)(?:（[A-Za-z0-9_.\/:+-]{1,80}）)?（最低剩 \d+(?:\.\d+)?%）$/.test(event.text))
+    return event.text;
   if (event.event === "precheck_warning") {
     const label = "無法預檢 PR diff";
     if (event.text.startsWith("[missing_base] "))
@@ -252,7 +260,11 @@ function message(
     return `[bridge 通知] ${id} · completed · 已完成；用 \`card show ${id}\` 查看結果`;
   if (event.event === "task_interrupted")
     return `[bridge 通知] ${id} · task_interrupted · 任務因 bridge 重啟中斷；用 \`card resume ${id}\` 接續`;
-  return `[bridge 通知] ${id} · ${name} · ${notificationReason(event)}${link ? `\n${link}` : ""}`;
+  const reason = notificationReason(event);
+  const detail = event.event === "failed" && reason.startsWith("額度不足：")
+    ? reason.replace("card assign <id>", `card assign ${id}`)
+    : reason;
+  return `[bridge 通知] ${id} · ${name} · ${detail}${link ? `\n${link}` : ""}`;
 }
 
 export function createCardNotifier(deps: NotifyDeps) {

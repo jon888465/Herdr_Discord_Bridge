@@ -119,6 +119,7 @@ export type CardEvent = { time: string; eventId: string } & (
     }
   | { event: "auto_resumed"; fromTaskId: string }
   | { event: "precheck_warning"; reason: string; code?: import("./card-delivery-precheck.js").DeliveryPrecheckWarningCode }
+  | { event: "quota_override" | "quota_swap"; role: string; machine: string; agent: string; model?: string; window: string; remainingPercent: number; replacementMachine?: string; replacementAgent?: string; replacementModel?: string; replacementRemainingPercent?: number }
   | { event: "failed"; code: string; reason?: string }
   | { event: "cancelled"; by: "user" | "bridge" }
   | { event: "cleanup_done"; result: "removed" | "kept" }
@@ -525,6 +526,30 @@ function render(fields: Fields): { text: string; suspicious: boolean } {
       if (code === "missing_base" || code === "missing_worktree")
         return { ...reason, text: `[${code}] ${reason.text}` };
       return reason;
+    }
+    case "quota_swap":
+    case "quota_override": {
+      const role = oneOf(fields, "role", ["lead", "implement", "diagnose", "review", "verify", "reviewer", "fixer"]);
+      const machine = text(fields, "machine", MACHINE, "machine id");
+      const agent = text(fields, "agent", AGENT, "agent kind");
+      const window = oneOf(fields, "window", ["5h", "weekly"]);
+      const percent = (key: string) => {
+        const value = fields[key];
+        if (typeof value !== "number" || !Number.isFinite(value) || value < 0 || value > 100)
+          bad(key, "percentage");
+        return value;
+      };
+      const remaining = percent("remainingPercent");
+      const model = (key: string) => fields[key] === undefined ? "" : `（${text(fields, key, MODEL, "model id, max 80")}）`;
+      const original = `${role} ${machine}/${agent}${model("model")} ${window} 剩 ${remaining}%`;
+      if (fields.event === "quota_override")
+        return { text: `額度低於門檻，使用者強制放行：${original}`, suspicious: false };
+      const next = text(fields, "replacementMachine", MACHINE, "machine id");
+      const kind = text(fields, "replacementAgent", AGENT, "agent kind");
+      return {
+        text: `額度低於門檻，改派：${original} → ${next}/${kind}${model("replacementModel")}（最低剩 ${percent("replacementRemainingPercent")}%）`,
+        suspicious: false,
+      };
     }
     case "failed": {
       const code = text(

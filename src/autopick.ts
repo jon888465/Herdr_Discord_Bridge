@@ -15,6 +15,7 @@ import type { AutoResumeJob } from "./card-resume.js";
 import { effectiveCardLead } from "./card-defaults.js";
 import type { CardEvent } from "./card-events.js";
 import type { LeadSpec } from "./card-lead.js";
+import { QuotaBlockedError } from "./quota-gate.js";
 import type { RoleCleanupReason } from "./card-role-session.js";
 import {
   autopickFor,
@@ -168,6 +169,7 @@ export interface AutopickReport {
   outcome: "reached" | "stopped" | "failed";
   lastStep: AutopickStep;
   reason?: string;
+  quotaBlocked?: true;
   log: string[];
 }
 
@@ -255,12 +257,14 @@ export async function runAutopick(
     ...(reason ? { reason } : {}),
     log,
   });
-  const fail = (step: AutopickStep, error: unknown) =>
-    report(
+  const fail = (step: AutopickStep, error: unknown) => ({
+    ...report(
       "failed",
       step,
       error instanceof Error ? error.message : String(error),
-    );
+    ),
+    ...(error instanceof QuotaBlockedError ? { quotaBlocked: true as const } : {}),
+  });
 
   let lead: LeadHandle;
   let leadStarted = false;
@@ -411,6 +415,7 @@ export interface AutopickerDeps {
  */
 export function createAutopicker(deps: AutopickerDeps) {
   const attempted = new Set<string>();
+  const quotaBlocked = new Set<string>();
   const rejected = new Set<string>();
   const resumeAttempted = new Set<string>();
   let running: Promise<void> | undefined;
@@ -423,6 +428,10 @@ export function createAutopicker(deps: AutopickerDeps) {
       const loaded = deps.policy();
       if (loaded.status !== "loaded") return undefined;
       const cards = deps.readyCards();
+      for (const card of cards) {
+        if (card.quota === "ignore" && quotaBlocked.delete(card.id))
+          attempted.delete(card.id);
+      }
       const cardDefaults = deps.defaults?.defaultLead
         ? { leadKind: deps.defaults.defaultLead.agent, lead: deps.defaults.defaultLead }
         : undefined;
@@ -480,7 +489,9 @@ export function createAutopicker(deps: AutopickerDeps) {
           } catch {
             /* notification failure cannot stop work */
           }
-          await deps.onReport(await runAutopick(job, deps.steps));
+          const report = await runAutopick(job, deps.steps);
+          if (report.quotaBlocked) quotaBlocked.add(job.card.id);
+          await deps.onReport(report);
         } catch (error) {
           deps.onError?.(error);
         } finally {

@@ -49,7 +49,7 @@ export interface AutopickWiringDeps {
   clearRemoteLead?: (cardId: string) => void;
   /** ISSUE-235：遠端 Lead 收尾後仍有項目沒清成（workspace／trust／directory）時，把固定標籤記到卡片；不提供就只留 console。 */
   recordRemoteCleanupPending?: (cardId: string, machine: string, pending: string[]) => void;
-  validateJob?: (job: AutopickJob) => void;
+  validateJob?: (job: AutopickJob) => void | Promise<void>;
   /** 依有效 Lead 解析啟動參數（model／level）；未提供或空陣列時不加參數。 */
   leadArgs?: (job: AutopickJob) => string[] | undefined;
   /** 有提供時，worktree 卡的來源 workspace 不啟動 agent，改把來源登記起來（readonly 卡仍照舊啟動 Lead）。 */
@@ -97,7 +97,7 @@ export function createAutopickSteps(deps: AutopickWiringDeps): AutopickSteps {
 
   return {
     async startLead(job: AutopickJob) {
-      deps.validateJob?.(job);
+      await deps.validateJob?.(job);
       if (job.leadSpec?.machine && job.leadSpec.machine !== "local") {
         if (job.card.mode !== "readonly") throw new Error("遠端 Lead 目前僅支援 mode: readonly");
         if (!deps.startRemoteLead) throw new Error("遠端 Lead 尚未實作，未 fallback 到本機");

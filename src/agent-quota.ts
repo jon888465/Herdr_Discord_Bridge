@@ -6,7 +6,7 @@ import type { MachineConfig } from "./machines.js";
 import type { RemoteExec } from "./remote-checkout.js";
 import { remoteQuotaCommand } from "./agent-quota-remote.js";
 
-interface QuotaWindow {
+export interface QuotaWindow {
   name: string;
   windowMinutes: number;
   usedPercent: number | null;
@@ -30,7 +30,7 @@ interface Entry extends Observation {
   profiles: string[];
 }
 
-interface QuotaReport {
+export interface QuotaReport {
   generatedAt: string;
   entries: Entry[];
 }
