@@ -227,6 +227,28 @@ export class CardWorktreeStore {
     this.save();
   }
 
+  /** REQ-20261216：接續時 Herdr workspace 已關閉、重開後更新作用中紀錄的 workspace id；別張卡仍在用的 workspace 一律拒絕。 */
+  updateWorkspaceId(cardId: string, workspaceId: string): CardWorktree {
+    if (!WORKSPACE_ID.test(workspaceId))
+      throw new Error("invalid workspaceId");
+    const entry = this.worktrees.find(
+      (item) => item.cardId === cardId && !item.removedAt,
+    );
+    if (!entry) throw new Error(`card ${cardId} has no active worktree`);
+    for (const item of this.worktrees) {
+      if (item === entry || item.removedAt || item.workspaceId !== workspaceId)
+        continue;
+      if (fs.existsSync(item.path))
+        throw new Error(`workspace ${workspaceId} is already recorded`);
+    }
+    const next = this.worktrees.map((item) =>
+      item === entry ? { ...item, workspaceId } : item,
+    );
+    this.save(next);
+    entry.workspaceId = workspaceId;
+    return structuredClone(entry);
+  }
+
   /** 只更新 active() 當時取得的那筆，即使新紀錄的欄位值完全相同。 */
   markRemoved(snapshot: CardWorktree, at: string): void {
     if (!validTime(at)) throw new Error("invalid time");

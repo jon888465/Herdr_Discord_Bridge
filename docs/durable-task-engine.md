@@ -61,6 +61,8 @@ Windows 保留 file fsync／rename，沒有 POSIX directory fsync 保證。
 不以 idle/done 推論完成，不恢復舊 Promise、不重播 prompt、不重新產生 synthesis。
 保留原 terminal reservations，防止新任務搶用未處理的 session。
 
+`reconcile()` 回傳這次標成中斷的 task 清單（既有核對行為與 journal 格式不變）。**例外只限被卡片 `tasks` 引用的 task（REQ-20261216，ISSUE-271）：**bridge 啟動時在引用它的卡片流程紀錄寫一筆 `task_interrupted`（事件 id 固定，重複 reconcile 不重複）並依 `notify` 通知；`card resume <id>` 取消舊 task 後在原 worktree 新開 task，不是恢復舊 task。**自動接續尚未實作，見 `REQ-20261216-restart-auto-resume-auto`。**沒被卡片引用的 task 維持現況。細節見 SPEC「重啟中斷的卡片任務」；尚未實機驗收。
+
 Phase 1 的 recovery 是持久保存、核對與人工處理，不是自動 resume。
 先 `team status <id>`，再用 read/attach 檢查。舊 turn 在重啟後仍 working/blocked 時，Engine 不自動 Ctrl-C，因為不能證明目前工作仍屬於它；操作者需在 Herdr 確認並停止原工作，再 `team cancel <id>` 核對與釋放。
 

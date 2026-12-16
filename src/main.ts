@@ -114,6 +114,13 @@ import { promisify } from "node:util";
 import { missingCardMessage, syncCards, taskSourceFrom } from "./card-sync.js";
 import { loadPolicy } from "./policy.js";
 import {
+  recordInterruptedCardTasks,
+  resumeCardFlow,
+  taskViewFrom,
+  type ResumeDeps,
+  type ResumeOutcome,
+} from "./card-resume.js";
+import {
   allowedMergeMethods,
   cardPullRequestBase,
   fetchRemoteBaseBranch,
@@ -213,12 +220,14 @@ import {
 } from "./console.js";
 import { defaultProfileFor } from "./agent-pool.js";
 import { leadLaunchArgs, LEAD_KINDS, preflightLead, type LeadKind } from "./card-lead.js";
-import { effectiveCardRoles, sameCardRoles } from "./card-defaults.js";
+import { effectiveCardLead, effectiveCardRoles, sameCardRoles } from "./card-defaults.js";
 import { AUTOPICK_USER, createAutopickSteps, sourceLeadRecord, type WorktreeSource } from "./autopick-wiring.js";
 import {
   leadRejectionEvent,
   createAutopicker,
+  continueAfterCodingTask,
   type AutopickReport,
+  type AutopickSteps,
 } from "./autopick.js";
 import { ConsoleAgent } from "./console-agent.js";
 import {
@@ -548,7 +557,19 @@ async function startBridge(
     undefined,
     createTurnHookFinal(config.hookTransport, hookEvents),
   );
-  await tasks.reconcile();
+  // REQ-20261216：先還原 worktree workspace 授權，reconcile 才會把仍在線的 Lead 判成 recoverable。
+  restoreWorktreeAuthorization(config.allowedWorkspaceIds);
+  const reconciledTasks = await tasks.reconcile();
+  try {
+    const interrupted = recordInterruptedCardTasks(reconciledTasks, {
+      rootDir: join(stateDirectory(), "cards"),
+      now: nowSeconds,
+    });
+    for (const problem of interrupted.problems)
+      console.error(`重啟中斷的卡片任務紀錄失敗：${problem}`);
+  } catch (error) {
+    console.error(`重啟中斷的卡片任務紀錄失敗：${safeError(error)}`);
+  }
   const handoffs = new SessionHandoffRuntime(
     new HandoffStore(join(stateDirectory(), "session-handoffs")),
     herdr,
@@ -769,7 +790,6 @@ async function startBridge(
   );
   watcher.start();
   const stopCleanup = startAttachmentCleanup(herdr);
-  restoreWorktreeAuthorization(config.allowedWorkspaceIds);
   reportProjectPolicy();
   reportMachinesWithoutHook(config.machines);
   const stopCardSync = startCardSync(tasks, discord);
@@ -1468,6 +1488,27 @@ export async function handleCommand(
             ctx.profiles,
           );
           if (effective) preflightRoles(effective, ctx);
+        },
+        resumeCard: async ({ cardId }) => {
+          const outcome = await resumeCardFlow(
+            resumeDepsFor(runtime, async (prompt, options) => {
+              started = await startTeamTask(
+                prompt,
+                true,
+                context,
+                runtime,
+                options.cardId,
+                { workspaceId: options.workspaceId, lead: options.lead },
+              );
+              return { taskId: started.taskId, lead: ledgerLead(started.lead) };
+            }),
+            {
+              cardId,
+              callerWorkspaceId: runtime.routing.resolve(context.routing)?.workspaceId,
+            },
+          );
+          launchResumeContinuation(runtime, outcome);
+          return outcome;
         },
         startTask: async (prompt, options) => {
           const pickedRoles = options.cardId
@@ -2534,6 +2575,8 @@ async function startTeamTask(
   context: CommandContext,
   runtime: Runtime,
   cardId?: string,
+  /** `card resume`：在卡片 worktree 的 workspace 派工（不看也不改呼叫者的路由）。 */
+  target?: { workspaceId: string; lead: AgentRecord },
 ): Promise<{
   taskId: string;
   lead: AgentRecord;
@@ -2562,18 +2605,30 @@ async function startTeamTask(
     ? preflightRoles(effectiveRoles, cardRoleContext(runtime))
     : undefined;
   if (roleSnapshot && !coding) throw new Error("卡片角色指定需要 --coding");
-  const workspaceId = await teamWorkspaceId(context, runtime);
+  const workspaceId = target
+    ? target.workspaceId
+    : await teamWorkspaceId(context, runtime);
+  if (target) {
+    if (
+      runtime.config.allowedWorkspaceIds.length &&
+      !runtime.config.allowedWorkspaceIds.includes(target.workspaceId)
+    )
+      throw new Error("workspace is not authorized");
+    runtime.routing.bindWorkspace(target.workspaceId, agentTarget(target.lead));
+  }
   if (coding && !prompt) throw new Error("usage: team ask --coding <prompt>");
   validatePrompt(prompt);
   const targets = runtime.routing.workspaceTargets(workspaceId);
   const agents = await runtime.herdr.listAgentsWithWorkspaceNames();
-  const activeRoute = runtime.routing.resolve(context.routing);
+  const activeRoute = target ? undefined : runtime.routing.resolve(context.routing);
   const leadTarget =
     activeRoute?.workspaceId === workspaceId && activeRoute.paneId
       ? activeRoute
       : runtime.routing.workspaceActiveTarget(workspaceId);
   if (!leadTarget?.paneId)
     throw new Error("select the workspace Team's active Agent before team ask");
+  if (target && leadTarget.paneId !== target.lead.pane_id)
+    throw new Error("card resume：workspace 的 active Agent 與要接續的 Lead 不符");
   const remoteLead = cardId ? autopickRemoteLeads.get(cardId) : undefined;
   const lead = remoteLead?.agent ?? agents.find((agent) => agent.pane_id === leadTarget.paneId);
   if (!lead)
@@ -3506,6 +3561,8 @@ function lazyCardWorktrees() {
     ) => open().record(input, at),
     markRemoved: (...args: Parameters<CardWorktreeStore["markRemoved"]>) =>
       open().markRemoved(...args),
+    updateWorkspaceId: (cardId: string, workspaceId: string) =>
+      open().updateWorkspaceId(cardId, workspaceId),
     markRepoWorkspace: (repoPath: string, workspaceId: string) =>
       open().markRepoWorkspace(repoPath, workspaceId),
     releaseRepoWorkspace: (repoPath: string) =>
@@ -3646,59 +3703,131 @@ const autopickSelections = new Map<
   { agent: string; leadSelection: "card" | "policy"; roles?: CardRoles }
 >();
 
-function startAutopick(runtime: Runtime): () => void {
-  const rootDir = join(stateDirectory(), "cards");
-  let output: string[] = [];
-  const context = createConsoleContext(
-    (text) => output.push(text),
-    AUTOPICK_USER,
-  );
-  const command = async (text: string): Promise<string> => {
-    const [name, ...args] = text.split(" ");
-    output = [];
-    await handleCommand(name, args, context, runtime);
-    return output.join("\n");
+/** startAutopick 建立的步驟與回報；`card resume` 的後續（commit／PR／loop）走同一組。 */
+let autopickSteps: AutopickSteps | undefined;
+let autopickReport: ((result: AutopickReport) => void) | undefined;
+const continuingCards = new Set<string>();
+
+/** REQ-20261216：`card resume` 的依賴；Lead 只開本機，沿用卡片 worktree。 */
+function resumeDepsFor(
+  runtime: Runtime,
+  startTask: ResumeDeps["startTask"],
+): ResumeDeps {
+  if (!runtime.tasks) throw new Error("Team Task Engine unavailable");
+  const tasks = runtime.tasks;
+  return {
+    rootDir: join(stateDirectory(), "cards"),
+    today: () => new Date().toISOString().slice(0, 10),
+    now: nowSeconds,
+    worktrees: lazyCardWorktrees(),
+    task: taskViewFrom(tasks),
+    cancelTask: (taskId) => tasks.cancel(taskId),
+    port: runtime.herdr,
+    assignments: lazyCardAssignments(),
+    authorize: (workspaceId, sourceWorkspaceId) =>
+      authorizeBridgeWorkspace(
+        runtime.config.allowedWorkspaceIds,
+        sourceWorkspaceId,
+        workspaceId,
+      ),
+    allowedWorkspaceIds: runtime.config.allowedWorkspaceIds,
+    resolveLead: (card) => {
+      const ctx = cardRoleContext(runtime);
+      const policyLead =
+        loadPolicy(join(configDirectory(), "policy.yml")).policy.autopickLead?.[0] ?? "claude";
+      const effective = effectiveCardLead(
+        card,
+        policyLead,
+        runtime.config.cardDefaults,
+        ctx.profiles,
+      );
+      if (effective.spec?.machine && effective.spec.machine !== "local")
+        throw new Error("遠端 Lead 不支援接續（worktree 在本機）");
+      const closed = leadGateFor(runtime.config.agentProfiles ?? [])(effective.kind);
+      if (closed) throw new Error(`Lead「${effective.kind}」尚未開放：${closed}`);
+      if (effective.spec) preflightLead(effective.spec, ctx, { mode: card.mode });
+      return {
+        kind: effective.kind,
+        args: leadLaunchArgs(effective.spec, ctx, { mode: card.mode }),
+      };
+    },
+    awaitReady: async (agent) => {
+      const ready = await waitUntilReady(
+        { panePort: doneAsReady(runtime.herdr), role: "Lead" },
+        { paneId: agent.pane_id, terminalId: agent.terminal_id },
+        agent,
+      );
+      return ready.ok ? ready.agent : undefined;
+    },
+    validateRoleCard: (card) => {
+      const ctx = cardRoleContext(runtime);
+      const effective = effectiveCardRoles(
+        card.roles,
+        card.mode === "readonly" ? undefined : runtime.config.cardDefaults,
+        ctx.profiles,
+      );
+      if (effective) preflightRoles(effective, ctx);
+    },
+    policy: () => loadPolicy(join(configDirectory(), "policy.yml")),
+    startTask,
   };
+}
+
+/** 接續的 task 啟動後，背景依專案等級走 commit／PR／loop；失敗記 autopick_stopped／autopick_failed。 */
+function launchResumeContinuation(runtime: Runtime, outcome: ResumeOutcome): void {
+  const rootDir = join(stateDirectory(), "cards");
+  if (!autopickSteps || continuingCards.has(outcome.cardId)) return;
+  continuingCards.add(outcome.cardId);
+  void (async () => {
+    try {
+      const read = new CardStore(rootDir, { maxFileBytes: LEDGER_MAX_FILE_BYTES }).read(
+        outcome.cardId,
+      );
+      if (!read.ok) throw new Error(`讀卡失敗：${read.error}`);
+      const steps = buildAutopickSteps(runtime, createIsolatedCommand(runtime));
+      autopickReport?.(
+        await continueAfterCodingTask(
+          {
+            card: read.card,
+            project: outcome.project ?? "local:unknown",
+            level: outcome.level,
+          },
+          steps,
+          undefined,
+          ["resume"],
+        ),
+      );
+    } catch (error) {
+      const reason = safeError(error);
+      console.error(`card resume 後續失敗：${reason}`);
+      const logged = new CardStore(rootDir, { maxFileBytes: LEDGER_MAX_FILE_BYTES }).recordEvent(
+        outcome.cardId,
+        {
+          event: "failed",
+          code: "autopick_failed",
+          reason: `resume：${reason}`.slice(0, 200),
+          time: new Date().toISOString().replace(/\.\d{3}Z$/, "Z"),
+          eventId: `autopick-resume-${Date.now()}`,
+        },
+      );
+      if (!logged.ok) console.error(`card resume：卡片紀錄失敗（${outcome.cardId}）：${logged.error}`);
+    } finally {
+      continuingCards.delete(outcome.cardId);
+    }
+  })();
+}
+
+/** 每次呼叫帶入獨立的 command（各自的 output 與 context），避免多個流程共用可變狀態。 */
+function buildAutopickSteps(
+  runtime: Runtime,
+  command: (text: string) => Promise<string>,
+): AutopickSteps {
+  const rootDir = join(stateDirectory(), "cards");
   const readCard = (id: string) => {
     const read = new CardStore(rootDir).read(id);
     return read.ok ? read.card : undefined;
   };
-  const report = (result: AutopickReport): void => {
-    const summary = `自動撿卡 ${result.cardId}（${result.project}，${result.level}）：${
-      result.outcome === "reached"
-        ? `完成到 ${result.lastStep}`
-        : `${result.outcome === "stopped" ? "停下來等人" : "失敗"}，停在 ${result.lastStep}：${result.reason ?? ""}`
-    }`;
-    console.log(summary);
-    autopickSelections.delete(result.cardId);
-    autopickSources.delete(result.cardId);
-    autopickRemoteLeads.delete(result.cardId);
-    if (result.outcome === "reached") return;
-    const logged = new CardStore(rootDir).recordEvent(result.cardId, {
-      event: "failed",
-      code:
-        result.outcome === "stopped" ? "autopick_stopped" : "autopick_failed",
-      reason:
-        result.lastStep === "loop"
-          ? `loop：${Array.from(result.reason ?? "")
-              .slice(0, 194)
-              .join("")}`
-          : `${result.lastStep}：${result.reason ?? ""}`.slice(0, 200),
-      time: new Date().toISOString().replace(/\.\d{3}Z$/, "Z"),
-      eventId: `autopick-${result.lastStep}-${Date.now()}`,
-    });
-    if (!logged.ok)
-      console.error(
-        `自動撿卡：卡片紀錄失敗（${result.cardId}）：${logged.error}`,
-      );
-  };
-  const picker = createAutopicker({
-    policy: () => loadPolicy(join(configDirectory(), "policy.yml")),
-    readyCards: () => {
-      const listed = new CardStore(rootDir).list();
-      return listed.cards.map((item) => item.card);
-    },
-    steps: createAutopickSteps({
+  return createAutopickSteps({
       validateJob: (job) => {
         const current = readCard(job.card.id);
         const ctx = cardRoleContext(runtime);
@@ -3782,7 +3911,74 @@ function startAutopick(runtime: Runtime): () => void {
       allowedWorkspaceIds: runtime.config.allowedWorkspaceIds,
       sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
       now: () => Date.now(),
-    }),
+  });
+}
+
+function createIsolatedCommand(runtime: Runtime): (text: string) => Promise<string> {
+  let output: string[] = [];
+  const context = createConsoleContext((text) => output.push(text), AUTOPICK_USER);
+  return async (text) => {
+    const [name, ...args] = text.split(" ");
+    output = [];
+    await handleCommand(name, args, context, runtime);
+    return output.join("\n");
+  };
+}
+
+function startAutopick(runtime: Runtime): () => void {
+  const rootDir = join(stateDirectory(), "cards");
+  let output: string[] = [];
+  const context = createConsoleContext(
+    (text) => output.push(text),
+    AUTOPICK_USER,
+  );
+  const command = async (text: string): Promise<string> => {
+    const [name, ...args] = text.split(" ");
+    output = [];
+    await handleCommand(name, args, context, runtime);
+    return output.join("\n");
+  };
+  const readCard = (id: string) => {
+    const read = new CardStore(rootDir).read(id);
+    return read.ok ? read.card : undefined;
+  };
+  const report = (result: AutopickReport): void => {
+    const summary = `自動撿卡 ${result.cardId}（${result.project}，${result.level}）：${
+      result.outcome === "reached"
+        ? `完成到 ${result.lastStep}`
+        : `${result.outcome === "stopped" ? "停下來等人" : "失敗"}，停在 ${result.lastStep}：${result.reason ?? ""}`
+    }`;
+    console.log(summary);
+    autopickSelections.delete(result.cardId);
+    autopickSources.delete(result.cardId);
+    autopickRemoteLeads.delete(result.cardId);
+    if (result.outcome === "reached") return;
+    const logged = new CardStore(rootDir).recordEvent(result.cardId, {
+      event: "failed",
+      code:
+        result.outcome === "stopped" ? "autopick_stopped" : "autopick_failed",
+      reason:
+        result.lastStep === "loop"
+          ? `loop：${Array.from(result.reason ?? "")
+              .slice(0, 194)
+              .join("")}`
+          : `${result.lastStep}：${result.reason ?? ""}`.slice(0, 200),
+      time: new Date().toISOString().replace(/\.\d{3}Z$/, "Z"),
+      eventId: `autopick-${result.lastStep}-${Date.now()}`,
+    });
+    if (!logged.ok)
+      console.error(
+        `自動撿卡：卡片紀錄失敗（${result.cardId}）：${logged.error}`,
+      );
+  };
+  autopickReport = report;
+  const picker = createAutopicker({
+    policy: () => loadPolicy(join(configDirectory(), "policy.yml")),
+    readyCards: () => {
+      const listed = new CardStore(rootDir).list();
+      return listed.cards.map((item) => item.card);
+    },
+    steps: (autopickSteps = buildAutopickSteps(runtime, command)),
     defaults: {
       ...(runtime.config.cardDefaults?.lead
         ? { defaultLead: runtime.config.cardDefaults.lead }

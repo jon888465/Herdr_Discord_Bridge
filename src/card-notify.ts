@@ -88,6 +88,7 @@ const EVENTS = new Set([
   "autopick_stopped",
   "merge_blocked",
   "loop_stopped",
+  "task_interrupted",
 ]);
 
 /** 只告知進度、過期就沒有行動價值的事件；failed、autopick_stopped、merge_blocked、loop_stopped、merged 需要人看，不在此列（ISSUE-148）。 */
@@ -183,6 +184,7 @@ export function notificationReason(event: LogEntry): string {
         event.text,
       )?.[0] ?? "CI 已結束"
     );
+  if (event.event === "task_interrupted") return "任務因 bridge 重啟中斷";
   if (event.event === "autopick_picked") return "bridge 已撿起卡片";
   if (event.event === "pr_opened") return "PR 已開出";
   if (event.event === "merged") return "PR 已合併";
@@ -238,6 +240,8 @@ function message(
       : event.event;
   if (event.event === "completed")
     return `[bridge 通知] ${id} · completed · 已完成；用 \`card show ${id}\` 查看結果`;
+  if (event.event === "task_interrupted")
+    return `[bridge 通知] ${id} · task_interrupted · 任務因 bridge 重啟中斷；用 \`card resume ${id}\` 接續`;
   return `[bridge 通知] ${id} · ${name} · ${notificationReason(event)}${link ? `\n${link}` : ""}`;
 }
 

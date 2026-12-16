@@ -111,6 +111,12 @@ export type CardEvent = { time: string; eventId: string } & (
   | { event: "merged"; sha: string; method: (typeof MERGE_METHODS)[number] }
   | { event: "blocked"; reason: (typeof BLOCK_REASONS)[number] }
   | { event: "resumed" }
+  | {
+      /** REQ-20261216：bridge 重啟時，被這張卡引用的未結束 task 被標成 blocked（固定欄位，不含畫面或卡片原文）。 */
+      event: "task_interrupted";
+      taskId: string;
+      recovery: "recoverable" | "unknown";
+    }
   | { event: "precheck_warning"; reason: string; code?: import("./card-delivery-precheck.js").DeliveryPrecheckWarningCode }
   | { event: "failed"; code: string; reason?: string }
   | { event: "cancelled"; by: "user" | "bridge" }
@@ -496,6 +502,17 @@ function render(fields: Fields): { text: string; suspicious: boolean } {
       };
     case "resumed":
       return { text: "已恢復", suspicious: false };
+    case "task_interrupted": {
+      const taskId = text(fields, "taskId", TASK_ID, "task id");
+      const recovery = oneOf(fields, "recovery", [
+        "recoverable",
+        "unknown",
+      ] as const);
+      return {
+        text: `task ${taskId} 因 bridge 重啟中斷（recovery=${recovery}）`,
+        suspicious: false,
+      };
+    }
     case "precheck_warning": {
       const reason = failureReason(fields);
       const code = fields.code;

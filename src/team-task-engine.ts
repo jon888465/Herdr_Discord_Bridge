@@ -846,7 +846,7 @@ export class TeamTaskEngine {
     });
   }
   /** Restart never resumes an old promise or treats matching idle/done as a report. */
-  async reconcile(): Promise<void> {
+  async reconcile(): Promise<DurableTeamTask[]> {
     let live: AgentRecord[] = [];
     let unavailable = false;
     try {
@@ -854,6 +854,7 @@ export class TeamTaskEngine {
     } catch {
       unavailable = true;
     }
+    const reconciled: DurableTeamTask[] = [];
     for (const old of this.store.list().filter((t) => !terminalTask(t.state))) {
       const permitted =
         !this.allowedWorkspaces.length ||
@@ -897,7 +898,9 @@ export class TeamTaskEngine {
       // Quarantine the original terminals until an explicit whole-task cancellation.
       for (const identity of identities)
         this.reserve(old.taskId, identity, true);
+      reconciled.push(this.store.get(old.taskId));
     }
+    return reconciled;
   }
   cancel(id: string): Promise<DurableTeamTask> {
     const existing = this.cancellations.get(id);

@@ -39,7 +39,14 @@ function cleaned(text: string, limit: number): string {
   return bounded.replaceAll(FENCE_WORD, FENCE_WORD.replace("_", "-"));
 }
 
-export function buildAssignmentPrompt(card: Card): AssignmentPrompt {
+/** `card resume`／自動接續時附在 prompt 最後的說明（REQ-20261216）。 */
+export const RESUME_CONTINUATION_NOTE =
+  "這次任務是從先前中斷的工作接續執行，沿用同一個 worktree（未提交的修改皆已保留）。請先檢查目前工作樹已有的修改（例如 git status / git diff），已正確完成的部分不要重做，只補齊缺少的步驟並完成 review 與驗證。";
+
+export function buildAssignmentPrompt(
+  card: Card,
+  options?: { resume?: boolean },
+): AssignmentPrompt {
   const description = section(card.body, "描述");
   if (!description)
     return {
@@ -62,6 +69,7 @@ export function buildAssignmentPrompt(card: Card): AssignmentPrompt {
     `<<<END_${FENCE_WORD}>>>`,
     "",
     "請依描述完成工作，並用驗收條件檢查結果。",
+    ...(options?.resume ? [RESUME_CONTINUATION_NOTE] : []),
   ].join("\n");
   return { ok: true, prompt };
 }
