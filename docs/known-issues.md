@@ -1,5 +1,23 @@
 # Known Issues
 
+## ISSUE-281：GitHub CI 的 ubuntu 偶發測試失敗，與 PR 改動無關，重跑後通過
+
+更新日期：2026-12-16。狀態：**待調查**（同日觀察到 2 次、不同測試；根因未確認）。
+
+**使用者可見症狀：**PR 的 CI 只有 `Full tests (ubuntu-latest, Node 22)` 失敗，macOS 通過；失敗的測試與該 PR 的改動無關，重新觸發 CI 後通過。卡片 `card loop --merge` 因此停在 CI，需要人工同步分支或重新觸發。
+
+**觀察紀錄（2026-12-16）：**
+1. PR #512（只改 `docs/known-issues.md`）：`test/team-task-engine.test.ts` 約第 1079 行起的 ISSUE-187 預檢情境測試 `normalized CRLF`（預期 `completed`，實際 `failed`）與 `oversize fix`（預期 2，實際 1）失敗。同一份程式在 main 的 push CI 兩平台都通過。推一個空 commit 重新觸發後兩平台通過。
+2. PR #516（`REQ-20261216-quota-gate`，沒有改到 coding workflow 或 task 引擎）：`test/coding-workflow.test.ts` 約第 989 行 `a changed version, a missing verify, and a Lead edit cannot complete` 失敗（預期 `failed`，實際 `blocked`）。本機 macOS 完整 `npm test` 與 macOS CI 都通過。以 `gh pr update-branch` 同步後重跑（結果待補）。
+
+**環境：**GitHub Actions `ubuntu-latest`、Node 22；本機 macOS（Node 26）未重現。
+
+**根因：**未確認。兩次失敗的斷言都是 task 最後狀態或次數與預期不同，推測與測試裡的時序（非同步等待、輪詢或計時器）在較慢或排程不同的環境下競爭有關；未讀程式確認，也未在 ubuntu 重現。
+
+**影響：**L2 卡片的 loop 遇到時停在 CI、不會自動 merge；目前的 token 沒有 Actions 寫入權限，不能直接重跑失敗的 job，只能推空 commit 或同步分支重新觸發。
+
+**修正範圍：**無。**下一步：**在 ubuntu（CI 或容器）重複執行這幾個測試找出不穩定的等待點；修正前，遇到 ubuntu 單獨失敗時先確認失敗的測試是否與 PR 改動相關，再重新觸發。
+
 ## ISSUE-280：verify 報告列超過 20 條指令就整份不採用，提示與錯誤訊息都沒講，Lead 反覆重派 verify
 
 更新日期：2026-12-16。狀態：**待調查**（同一張卡觀察到 3 次；原因已讀程式確認，未修正）。
