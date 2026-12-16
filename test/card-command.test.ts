@@ -1,5 +1,6 @@
 import { createCardNotifier } from "../src/card-notify.js";
 import { appendLogEntries } from "../src/card-ledger.js";
+import { BranchBehindError } from "../src/card-merge.js";
 import { serializeCard } from "../src/card-serialize.js";
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -2106,6 +2107,56 @@ test("card loop --merge accepts the other flags in either order", async () => {
   const second = loopMergeSetup(["pass"]);
   await second.run("loop", "REQ-20261102-work", "--merge", "--agent", "codex");
   assert.deepEqual(second.calls, ["review", "waitCi", "merge"]);
+});
+
+test("ISSUE-274: card loop enables branch sync and records both heads before reviewing again", async () => {
+  const id = "REQ-20261102-work";
+  const newHead = "b".repeat(40);
+  let synced = false;
+  const { store, run, calls } = loopSetup([], {
+    overrides: (calls) => ({
+      reviewPullRequest: async (_card, { expectedHead, round }) => {
+        calls.push("review");
+        assert.equal(expectedHead, synced ? newHead : undefined);
+        if (synced) {
+          const log = store.readLog(id);
+          assert.ok(log.ok);
+          assert.deepEqual(
+            log.entries.filter((entry) => entry.event === "branch_synced").map((entry) => entry.text),
+            [`${REVIEW_HEAD} → ${newHead}`],
+          );
+        }
+        const headSha = expectedHead ?? REVIEW_HEAD;
+        const base = reviewOk({}, round);
+        return {
+          ...base,
+          pr: { ...base.pr, headSha },
+          result: {
+            ...base.result,
+            batch: { ...base.result.batch, headSha, verdict: "pass", findings: [] },
+            criteria: [],
+          },
+        };
+      },
+      waitForCi: async () => {
+        calls.push("waitCi");
+        return { state: "success", text: "CI passed" };
+      },
+      mergePullRequest: async (_card, options) => {
+        calls.push("merge");
+        assert.equal(options.syncIfBehind, true);
+        if (!synced)
+          throw new BranchBehindError("分支落後", REVIEW_HEAD, async () => {
+            calls.push("sync");
+            synced = true;
+            return newHead;
+          });
+        return { pr: { ...reviewOk().pr, headSha: newHead }, method: "squash" };
+      },
+    }),
+  });
+  assert.match(await run("loop", id, "--merge"), /已 merge/);
+  assert.deepEqual(calls, ["review", "waitCi", "merge", "sync", "review", "waitCi", "merge"]);
 });
 
 test("card loop --merge with a red CI does not merge and tells the user why", async () => {

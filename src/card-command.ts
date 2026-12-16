@@ -31,7 +31,8 @@ import type { CleanupResult, PreparedWorktree } from "./card-worktree-flow.js";
 import type { PrOutcome } from "./card-pr-flow.js";
 import type { AttachOutcome } from "./card-attach-pr.js";
 import { parseFindings, summarizeFindings } from "./card-findings.js";
-import type { MergeRun } from "./card-merge-wiring.js";
+import { BranchBehindError } from "./card-merge.js";
+import type { MergeOptions, MergeRun } from "./card-merge-wiring.js";
 import { checkFixable, type OpenFinding } from "./card-fix.js";
 import type { CiWait } from "./card-ci-wait.js";
 import { runLoop, type LoopVerdict } from "./card-loop.js";
@@ -116,7 +117,7 @@ export interface CardCommandDeps {
     options: {
       agent?: string;
       round: number;
-      /** `card loop` 推送後的 head；review 的材料必須來自它（ISSUE-239）。 */
+      /** `card loop` 推送或同步後的 head；review 的材料必須來自它。 */
       expectedHead?: string;
       onRoleAssigned?: (identity: RoleIdentity) => void;
       recordRoleStrict?: (identity: RoleIdentity) => void | Promise<void>;
@@ -142,7 +143,7 @@ export interface CardCommandDeps {
    */
   mergePullRequest: (
     card: Card,
-    options: { method?: string },
+    options: MergeOptions,
   ) => Promise<MergeRun>;
   /**
    * `card loop --merge`：等這張卡 PR 的 CI 跑完（有逾時；`stopRequested` 為真時回 `cancelled`）。
@@ -1207,8 +1208,23 @@ async function loopCardCommand(
               merge: async () => {
                 const current = store.read(id);
                 if (!current.ok) throw new Error(current.error);
-                mergedText = await mergeStep(current.card, undefined, deps);
+                mergedText = await mergeStep(
+                  current.card,
+                  { syncIfBehind: true },
+                  deps,
+                );
                 return { text: mergedText };
+              },
+              recordSync: (oldHead: string, newHead: string) => {
+                const result = store.appendLog(id, [
+                  {
+                    time: deps.now(),
+                    event: "branch_synced",
+                    eventId: `branch_synced-${randomUUID()}`,
+                    text: `${oldHead} → ${newHead}`,
+                  },
+                ]);
+                if (!result.ok) throw new Error(result.error);
               },
             }
           : {}),
@@ -1269,7 +1285,11 @@ async function mergeCardCommand(
   }
   reviewing.add(id);
   try {
-    return await mergeStep(read.card, method, deps);
+    return await mergeStep(
+      read.card,
+      method === undefined ? {} : { method },
+      deps,
+    );
   } finally {
     reviewing.delete(id);
   }
@@ -1278,15 +1298,14 @@ async function mergeCardCommand(
 /** 一次 merge（不含「同一張卡一次只一個」的保護，由呼叫端負責）：`card merge` 與 `card loop --merge` 共用。 */
 async function mergeStep(
   card: Card,
-  method: string | undefined,
+  options: MergeOptions,
   deps: CardCommandDeps,
 ): Promise<string> {
   let run: MergeRun;
   try {
-    run = await deps.mergePullRequest(card, {
-      ...(method !== undefined ? { method } : {}),
-    });
+    run = await deps.mergePullRequest(card, options);
   } catch (error) {
+    if (options.syncIfBehind && error instanceof BranchBehindError) throw error;
     flowNotice(
       card.id,
       "merge_blocked",

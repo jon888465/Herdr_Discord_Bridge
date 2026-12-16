@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import type { Card } from "../src/card.js";
 import { recordFindingBatch, setFindingStatus } from "../src/card-findings.js";
+import { BranchBehindError } from "../src/card-merge.js";
 import type { CardPullRequest } from "../src/card-prs.js";
 import type { CardWorktree } from "../src/card-worktrees.js";
 import {
@@ -288,4 +289,55 @@ test("ISSUE-100: if GitHub never finishes computing, the merge is refused after 
   await assert.rejects(mergeCardPullRequest(deps, card(), {}), /還在計算/);
   assert.ok(reads > 1 && reads <= 12, `reads=${reads}`);
   assert.equal(merges.length, 0);
+});
+
+test("ISSUE-274: only loop can request an update after a BEHIND-only refusal", async () => {
+  const newHead = "b".repeat(40);
+  const writes: string[][] = [];
+  const { deps, merges } = setup({
+    mergeState: async () => ({
+      state: "OPEN",
+      headSha: writes.length ? newHead : HEAD,
+      isDraft: false,
+      mergeable: "MERGEABLE",
+      mergeStateStatus: writes.length ? "CLEAN" : "BEHIND",
+      base: "main",
+    }),
+  }, {
+    exec: async (file, args) => {
+      assert.equal(file, "gh");
+      writes.push(args);
+      return { stdout: "" };
+    },
+  });
+
+  await assert.rejects(mergeCardPullRequest(deps, card(), {}), (error: Error) => {
+    assert.match(error.message, /分支落後/);
+    return !(error instanceof BranchBehindError);
+  });
+  for (const github of [
+    { ...deps.github, files: async () => ({ files: ["AGENTS.md"], complete: true }) },
+    { ...deps.github, allowedMethods: async () => ["merge" as const] },
+  ]) {
+    await assert.rejects(
+      mergeCardPullRequest({ ...deps, github }, card(), { syncIfBehind: true }),
+      (error: Error) => !(error instanceof BranchBehindError) && /分支落後/.test(error.message),
+    );
+  }
+  let refusal: BranchBehindError | undefined;
+  await assert.rejects(
+    mergeCardPullRequest(deps, card(), { syncIfBehind: true }),
+    (error: unknown) => {
+      assert.ok(error instanceof BranchBehindError);
+      refusal = error;
+      return true;
+    },
+  );
+  assert.deepEqual(writes, []);
+  assert.ok(refusal);
+  assert.equal(refusal.oldHead, HEAD);
+  assert.equal(await refusal.sync(), newHead);
+  assert.equal(writes.length, 1);
+  assert.match(writes[0][3], /\/pulls\/42\/update-branch$/);
+  assert.deepEqual(merges, []);
 });

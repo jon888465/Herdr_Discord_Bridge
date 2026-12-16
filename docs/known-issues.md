@@ -14,7 +14,7 @@
 
 ## ISSUE-274：卡片 PR 跑 `card loop --merge` 期間 main 有新 commit，loop 停在 merge，同步後又要重跑 review
 
-更新日期：2026-12-16。狀態：**待調查**（觀察到一次；守門行為正確，是流程缺口，未修正）。
+更新日期：2026-12-16。狀態：**已修正、待驗收**（原始碼、build 與本機測試）。
 
 **使用者可見症狀：**PR #502 第 3 輪 review pass、CI 全綠，`card loop` 卻停在 merge，通知「CI 條件未滿足」；console 原因是「PR 的分支落後目標分支，要先同步（Update branch）並讓 CI 在最新的 head 上重跑」。
 
@@ -22,17 +22,17 @@
 
 **重現方式／環境：**2026-12-16，本機 macOS。#502 開出後、loop 進行中，另一個只改 `docs/known-issues.md` 的 PR（#501）先 merge 進 main。repo 的 branch protection 要求分支與 main 同步（`gh pr merge` 直接合併被拒，只能 `--admin` 繞過）。
 
-**已確認根因（讀 `src/card-merge.ts` 的 `checkMergeable`）：**`mergeStateStatus === "BEHIND"` 時列為不成立條件並拒絕；同步分支後 head 改變，又因「review 通過的是舊 head」而拒絕，要再跑一輪 review。loop 本身不做同步。通知標題「CI 條件未滿足」與實際原因（分支落後）不符。
+**已確認根因（讀 `src/card-merge.ts` 的 `checkMergeable`）：**`mergeStateStatus === "BEHIND"` 時列為不成立條件並拒絕；同步分支後 head 改變，又因「review 通過的是舊 head」而拒絕，要再跑一輪 review。修正前 loop 本身不做同步。通知標題「CI 條件未滿足」與實際原因（分支落後）不符。
 
 **當次處理：**使用者決定人工處理：`gh pr update-branch`（同步只帶進 `docs/known-issues.md`），等新 head 的 CI 通過後人工 squash merge，不重跑 review；merge 後在 main 跑完整 `npm test` 通過（見 ISSUE-271）。
 
 **通知標題的原因（2026-12-16 讀程式確認）：**`src/card-notify.ts` 約第 208 行用 `/CI|checks/` 比對停止原因來分類標題；「分支落後」的原因句子含「讓 CI 在最新的 head 上重跑」，所以被歸成「CI 條件」。
 
-**下一步：**已開 draft 卡 `REQ-20261216-issue274-loop-behind-main`：只因落後 main 被拒時自動同步分支、在新 head 重跑 review 與 CI 再 merge（守門不放寬、同一次 loop 最多同步 2 次），並修正通知標題。尚未改成 ready。
+**修正範圍：**正式 `card loop --merge` 入口接到共用合併守門。唯一拒絕原因為 `BEHIND` 時，使用 GitHub Update branch 將目標分支合入 PR 分支，並以 `branch_synced` 記錄舊、新 head。新 head 重新 review 後才等 CI、再走原合併守門。每次同步只送一次寫入請求；失敗即停，同一次 loop 最多同步兩次，超過以「main 持續前進」停下。review 額度用完會在同步前停下。通知分類會保留分支落後及獨立的 CI 拒絕原因。
 
-**修正範圍：**未修正。可能方向（未決定）：loop 遇 `BEHIND` 且無衝突時自動同步並等 CI；同步只帶進 main 已有的 commit、PR 自己的變更未變時，沿用前一輪 review（需定義怎麼確認「自己的變更未變」）；通知分類改成「分支落後」。
+**本機驗證（2026-12-16，macOS）：**正式接線後跑 `npm test` 共 2867 項，2866 通過、0 失敗、1 跳過（Linux 專用測試）。整理接線後重跑 `npm run build`、`npm run typecheck`、`npm run lint` 與 `git diff --check`，均通過；`node --test dist/test/card-command.test.js dist/test/card-loop.test.js dist/test/card-merge-wiring.test.js dist/test/card-merge.test.js dist/test/card-notify.test.js` 211 項全數通過。假服務測試涵蓋唯一落後條件、其他拒絕條件、上限、同步失敗、通知分類，以及正式指令入口的同步紀錄與新 head review／CI／merge 順序。
 
-**未驗證／下一步：**決定修正方向後開卡。
+**未驗證／下一步：**尚未部署或重啟 bridge，也未對真實 PR 執行 Update branch。下一步是在授權部署並重啟後，用受保護的 PR 驗收舊、新 head 紀錄、新 head 的 review 與 CI、通知及合併守門。Discord／Herdr／CLI 實機驗收待完成。
 
 ## ISSUE-273：PR reviewer 的 finding summary 超過 200 字，整輪 review 判 inconclusive，判定被丟棄
 
