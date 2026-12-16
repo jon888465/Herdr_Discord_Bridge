@@ -1,5 +1,17 @@
 # Known Issues
 
+## ISSUE-275：bridge 自動接續時取消舊 task，流程紀錄把取消來源記成 `user`
+
+更新日期：2026-12-16。狀態：**待調查**（觀察到一次；不影響接續結果，根因未確認）。
+
+**使用者可見症狀：**沙盒卡 `REQ-20261216-s253-agy-cold-start` 在 bridge 重啟後由 autopick 自動接續（流程紀錄有 `auto_resumed`），同一秒舊 task 的取消事件寫成「已取消（user）」。沒有人下指令，看紀錄會以為是使用者手動 `card resume` 或手動取消。
+
+**預期行為：**自動接續造成的取消，紀錄要能和使用者手動操作區分（例如記成 autopick 或 auto_resume）。
+
+**重現方式／環境：**2026-12-16，本機 macOS，bridge main `290c25f`。見 ISSUE-271「第 3 點實機驗收」。先前手動 `card resume` 的驗收（`REQ-20261216-s-card-resume`）也記成 `user`，所以這不是自動接續才有的寫法，可能是 `card resume` 沿用的取消路徑固定填 `user`；**未讀程式確認**。
+
+**修正範圍：**無。**下一步：**讀 `card resume`／自動接續呼叫取消的地方，確認取消來源怎麼決定，再決定修法。
+
 ## ISSUE-274：卡片 PR 跑 `card loop --merge` 期間 main 有新 commit，loop 停在 merge，同步後又要重跑 review
 
 更新日期：2026-12-16。狀態：**待調查**（觀察到一次；守門行為正確，是流程缺口，未修正）。
@@ -13,6 +25,10 @@
 **已確認根因（讀 `src/card-merge.ts` 的 `checkMergeable`）：**`mergeStateStatus === "BEHIND"` 時列為不成立條件並拒絕；同步分支後 head 改變，又因「review 通過的是舊 head」而拒絕，要再跑一輪 review。loop 本身不做同步。通知標題「CI 條件未滿足」與實際原因（分支落後）不符。
 
 **當次處理：**使用者決定人工處理：`gh pr update-branch`（同步只帶進 `docs/known-issues.md`），等新 head 的 CI 通過後人工 squash merge，不重跑 review；merge 後在 main 跑完整 `npm test` 通過（見 ISSUE-271）。
+
+**通知標題的原因（2026-12-16 讀程式確認）：**`src/card-notify.ts` 約第 208 行用 `/CI|checks/` 比對停止原因來分類標題；「分支落後」的原因句子含「讓 CI 在最新的 head 上重跑」，所以被歸成「CI 條件」。
+
+**下一步：**已開 draft 卡 `REQ-20261216-issue274-loop-behind-main`：只因落後 main 被拒時自動同步分支、在新 head 重跑 review 與 CI 再 merge（守門不放寬、同一次 loop 最多同步 2 次），並修正通知標題。尚未改成 ready。
 
 **修正範圍：**未修正。可能方向（未決定）：loop 遇 `BEHIND` 且無衝突時自動同步並等 CI；同步只帶進 main 已有的 commit、PR 自己的變更未變時，沿用前一輪 review（需定義怎麼確認「自己的變更未變」）；通知分類改成「分支落後」。
 
@@ -54,14 +70,14 @@
 
 ## ISSUE-271：bridge 重啟後中斷的卡片任務要 5 個人工步驟才能接續，且沒有通知
 
-更新日期：2026-12-16。狀態：第 1、2 點（通知、`card resume`）**已驗收**（2026-12-16 本機 Herdr console 實機，見下方「實機驗收」；Discord 下指令未實測）；第 3 點自動接續**已修正、待驗收**（`REQ-20261216-restart-auto-resume-auto`，2026-12-16 原始碼、build 與單元測試層級；**尚未實機驗收、bridge 尚未重啟或部署**）。
+更新日期：2026-12-16。狀態：第 1、2 點（通知、`card resume`）**已驗收**（2026-12-16 本機 Herdr console 實機，見下方「實機驗收」；Discord 下指令未實測）；第 3 點自動接續**已驗收**（L0 沙盒專案、舊 Lead 可沿用的路徑；2026-12-16 本機實機，見下方「第 3 點實機驗收」；L1／L2 後續與另開 Lead pane 未實測）。
 
 **2026-12-16 修正（REQ-20261216-restart-auto-resume，只做第 1、2 點；第 3 點自動接續已拆到 `REQ-20261216-restart-auto-resume-auto`，見下方「第 3 點」）：**
 
 1. **通知：**`reconcile()` 改為回傳這次標成中斷的 task（既有行為不變）；啟動時先還原 worktree workspace 授權再 reconcile，對被卡片 `tasks` 引用的 task 寫 `task_interrupted`（事件 id 固定，重複不重記）。
 2. **`card resume <id>`：**拒絕條件（全在副作用之前，零變更）：非 `in_progress`、readonly、沒有 task、最後 task 找不到或非 coding、狀態不是 `blocked`＋`recovery`／`cancelling`＋`recovery`／`cancelled`、沒有 worktree 或目錄不存在、白名單未授權、prompt 或角色驗證失敗。舊 task 沒停到 `cancelled` 就停住；worktree workspace 有 `working`／`blocked` Agent 就拒絕（舊 Lead／Worker 還在忙不處理）；原 Lead idle／done 才沿用，否則在原 worktree 開新 pane。完整流程見 SPEC「重啟中斷的卡片任務」。
 
-**第 3 點：自動接續（2026-12-16，已修正、待驗收；原始碼、build 與單元測試，不是實機）：**autopick 撿起後被重啟中斷的卡，bridge 重啟後在 autopick 的同一個單卡佇列自動執行一次 `card resume`（沿用 `resumeCardFlow`、`continueAfterCodingTask`，不重寫 PR #502）。**預設開啟**；`policy.yml` 加 `auto_resume: false` 關閉（bridge 不寫該檔，`card policy` 會顯示狀態）。每張卡上限 1 次，依流程紀錄 `auto_resumed` 計算、重啟後仍有效；先記錄再接續，記錄失敗不接續。非 autopick 專案、手動指派的卡、readonly、沒有 `recovery` 的 blocked task 只通知。與手動 `card resume` 共用進行中鎖。新增測試於 `test/policy.test.ts`、`test/card-resume.test.ts`（既有測試未修改）。**未驗證：**實機重啟後自動接續、L1／L2 後續、Discord 通知內容；下一步：沙盒 autopick 卡執行中重啟 bridge 驗收。
+**第 3 點：自動接續（2026-12-16 實作；實機驗收見下方「第 3 點實機驗收」）：**autopick 撿起後被重啟中斷的卡，bridge 重啟後在 autopick 的同一個單卡佇列自動執行一次 `card resume`（沿用 `resumeCardFlow`、`continueAfterCodingTask`，不重寫 PR #502）。**預設開啟**；`policy.yml` 加 `auto_resume: false` 關閉（bridge 不寫該檔，`card policy` 會顯示狀態）。每張卡上限 1 次，依流程紀錄 `auto_resumed` 計算、重啟後仍有效；先記錄再接續，記錄失敗不接續。非 autopick 專案、手動指派的卡、readonly、沒有 `recovery` 的 blocked task 只通知。與手動 `card resume` 共用進行中鎖。新增測試於 `test/policy.test.ts`、`test/card-resume.test.ts`（既有測試未修改）。實作當時的未驗證項目（實機重啟後自動接續）已於同日沙盒卡驗收；L1／L2 後續、Discord 通知內容仍未驗證。
 
 **測試（2026-12-16，本機 macOS，原始碼與 build 層級，不是實機）：**新增 `test/card-resume.test.ts`（第 1、2 點）；既有測試未修改，結果見下方「測試結果」。
 
@@ -81,7 +97,22 @@
 
 **與 SPEC 描述的差異（不影響安全）：**SPEC 寫 worktree workspace 有 `working` Agent 時會拒絕並列出 pane；這次在更早的 cancel 步驟就停下，訊息列的是 cancel 的原因（`<pane>: session identity unknown; no signal sent`），沒有走到列 pane 的檢查。另外，同一次 `card resume` 會先把舊 task 從 `blocked` 推到 `cancelling` 再停下，不是「零變更」；這符合 SPEC 第 (1) 步（拒絕條件通過後才 cancel），但使用者看到的是 task 狀態已改變。
 
-**未驗證／下一步：**Discord 下 `card resume` 未實測；舊 Lead 已關閉時另開 Lead pane、worktree workspace 已關閉時重開的路徑未實測；L1／L2 專案完成後走到 PR／loop 未實測。重啟前已中斷的舊 task 不會補記事件或補送通知。第 3 點自動接續已實作、尚未實機驗收（見上方「第 3 點」）。
+**第 3 點合併與部署（2026-12-16）：**PR #504（`REQ-20261216-restart-auto-resume-auto`）第 1 輪 review pass、CI（macOS、ubuntu）全綠，但動到敏感路徑 `src/policy.ts`，`card loop` 依守門停在 merge（`autopick_stopped`，屬預期）。使用者要求後人工確認 CI 仍綠、無衝突，於 02:46:50Z 指定 head `df25852` squash merge（`290c25f`），不刪分支。重啟前確認 active-streams 為空、所有 team task 已結束，`git pull --ff-only` 後於 02:48Z 以 `scripts/run.sh -r` 部署；02:50Z（台灣時間 10:50）`codex-pod`、`agy-pod` 回到 connected。
+
+**第 3 點實機驗收（2026-12-16，本機 macOS，bridge main `290c25f`，Herdr console）：**沙盒卡 `REQ-20261216-s253-agy-cold-start`（沙盒專案 L0；Lead 本機 agy orchestrator，3 個 implement 步驟由本機 agy 各建一個檔案，review 本機 codex、verify agy-pod；同時驗收 ISSUE-253）。第 2 步派出（02:58:07Z）後於 02:58:24Z `run.sh -r` 重啟；重啟當下第 2 步已完成（02:58:30Z `assignment_completed`），舊 Lead 正在規劃下一步（02:58:30Z `turn_dispatched`）：
+
+| 項目 | 結果 |
+|---|---|
+| 中斷通知 | 通過。02:58:38Z `task_interrupted`（recovery=unknown），task `blocked`；通知送到 notify 對象 |
+| 不需人工自動接續 | 通過。02:59:55Z `auto_resumed`，距重啟約 77 秒；沒有人下 `card resume` |
+| 舊 Lead 仍在工作時 | 通過。舊 agy Lead 重啟當下 `working`，bridge 等它結束當回合（console 有該 pane 的 Stop hook）才接續，同一秒取消舊 task（`cancelling`→`cancelled`） |
+| 沿用 worktree 與 Lead | 通過。沿用原 worktree 與原 Lead pane（新 task 的規劃 prompt 送到同一個 pane） |
+| 不重做已完成的步驟 | 通過。新 task 在 03:00:22Z 直接派第 3 步；第 3 步的 Worker 是重啟後新開的 agy pane（`new-session`） |
+| 完成後自動 commit | 通過。03:02:21Z task 完成，03:02:41Z 自動 `card commit`（L0 止），commit `73edc31` 只含三個檔案，內容正確 |
+
+**觀察：**舊 task 的取消事件來源記成 `user`，與手動操作無法區分，另記為 ISSUE-275。
+
+**未驗證／下一步：**Discord 下 `card resume` 未實測；舊 Lead 已關閉時另開 Lead pane、worktree workspace 已關閉時重開的路徑未實測；L1／L2 專案完成後走到 PR／loop（自動接續或手動）未實測；`auto_resume: false` 關閉的路徑、每張卡只接續 1 次的上限未實機驗證。重啟前已中斷的舊 task 不會補記事件或補送通知。沙盒 worktree 尚未 `card cleanup`。
 
 ---
 
@@ -633,7 +664,19 @@
 
 ## ISSUE-253：agy 輸入框未繪出即收到第一個 prompt，任務停在派送事件
 
-更新日期：2026-12-11。狀態：已修正、待驗收。
+更新日期：2026-12-16。狀態：首次派送（正常路徑）**已驗收**（2026-12-16 本機 agy 冷啟動當 Lead 與 Worker，見下方「實機驗收」）；stalled 後及早判失敗的路徑**未實機驗收**（這次沒有發生失敗）。
+
+**實機驗收（2026-12-16，本機 macOS，bridge main `290c25f`，Herdr console）：**沙盒卡 `REQ-20261216-s253-agy-cold-start`（沙盒專案 L0）。開跑前確認本機沒有任何 agy pane 或 agy 程序（把一個閒置的 agy pane 關掉），active-streams 為空、沒有其他卡在跑。
+
+| 項目 | 結果 |
+|---|---|
+| agy Lead 冷啟動的第一個 prompt | 通過。02:56:15Z autopick 撿卡、開新 workspace 啟動 agy；02:56:21Z 送出規劃 prompt，02:57:07Z 回合結束且計畫通過驗證（`plan_validated`）。沒有停在 `turn_dispatched` |
+| agy Worker 冷啟動（第 1 步） | 通過。02:57:12Z 指派本機 agy（gemini-4-neon-medium）新 pane，02:57:13Z 送出，02:57:37Z 回合結束並記錄產出 |
+| 之後的 agy Worker（第 2、3 步） | 通過。第 2 步 02:58:08Z 送出、02:58:27Z 結束；第 3 步在 bridge 重啟後由新開的 agy pane 執行，03:00:22Z 送出、03:00:51Z 結束 |
+| 卡住或提早判失敗 | 沒有發生。每個回合 20～46 秒內結束，沒有 `agent_prompt_stalled`、沒有回合失敗 |
+| 結果 | task 完成、自動 commit `73edc31`，三個檔案內容正確（同時驗收 ISSUE-271 第 3 點） |
+
+**證據的限制：**判斷依據是 task 紀錄與 bridge console（每個 prompt 都得到合格回覆），**沒有截取送出當下的畫面**，因此「prompt 送進已畫出的輸入框」是從回合正常完成推得。畫面就緒檢查沒有 console 輸出，無法從紀錄看出每次等了多久。原事故的「Herdr 已回報 idle、介面未繪出」窗口這次仍未出現，所以這次只證明修正後冷啟動正常，不能證明窗口出現時一定擋得住。重啟前（02:56～02:58Z）的 bridge console 隨舊 pane 關閉而遺失，前兩步的佐證只有 task 紀錄。
 
 **合併與部署狀態（2026-12-11）：**PR #479 於 07:31 UTC squash merge 進 main（`7662e56`）。`card loop` 的 PR review 跑滿 3 輪仍是 inconclusive（驗收條件中「PR 內文寫明去識別化」「npm run check 通過」reviewer 無法從 diff 判斷），使用者決定改由人工 merge；merge 前 GitHub CI（macOS、ubuntu）在 head `fd9da2b` 全過。卡片上沒有「review 通過」的紀錄。同日約 07:45 UTC 以 main `d54f19c`（含本修正）執行 `scripts/run.sh -r` 重啟本機 bridge，新行為已在執行中的 bridge 生效；**實機驗收尚未進行**，待另開沙盒卡（重啟前的事件不會補送）。
 
@@ -659,7 +702,7 @@
 
 **ISSUE-013 回顯測試的連帶觀察（2026-12-11）：**第三輪 Linux 全量驗證曾記錄 0 次 prompt，預期為 1 次。本輪修正共用時鐘後，兩次 macOS 全量測試均通過該案例。此案例直接走 `runTeamTask` 的回合派送，未呼叫 `waitUntilReady`，因此共用時鐘與該次失敗的因果關係仍未確認。第四輪未在 Linux 重驗。
 
-**未驗證項目與下一步：**先前診斷在本機冷啟動實測觀察到 shell、登入畫面與可輸入介面，沒有重現 `idle` 但介面未繪出的窗口，因此畫面條件是防禦性檢查。另開沙盒卡，以本機 agy 冷啟動分別當 Lead／Worker，驗收首次派送和失敗回報。本輪未部署或重啟執行中的 bridge，舊 prompt 不會補送。
+**未驗證項目與下一步：**先前診斷在本機冷啟動實測觀察到 shell、登入畫面與可輸入介面，沒有重現 `idle` 但介面未繪出的窗口，因此畫面條件是防禦性檢查。2026-12-16 沙盒卡已驗收冷啟動的首次派送（見上方「實機驗收」）；stalled 後及早判失敗、未就緒時保留 worktree 並停止派送兩條路徑尚未實機觸發，要等再次出現或另設法重現。遠端 agy（agy-pod）冷啟動不在這次範圍。
 
 ## ISSUE-252：workspace id 被重複使用時，autopick Lead 清理每分鐘記一次 label mismatch
 
