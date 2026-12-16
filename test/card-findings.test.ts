@@ -124,7 +124,7 @@ test("invalid input rejects the whole batch and the body is untouched", () => {
     ["path with a colon", batch({ findings: [finding({ path: "src/a:b.ts" })] })],
     ["secret-looking path", batch({ findings: [finding({ path: cat("src/ghp_", "a".repeat(36), ".ts") })] })],
     ["empty summary", batch({ findings: [finding({ summary: "" })] })],
-    ["summary over 200 characters", batch({ findings: [finding({ summary: "字".repeat(201) })] })],
+    ["summary over 400 characters", batch({ findings: [finding({ summary: "字".repeat(401) })] })],
     ["summary with a newline", batch({ findings: [finding({ summary: "a\nb" })] })],
     ["summary with a separator", batch({ findings: [finding({ summary: "a | b" })] })],
     ["line 0", batch({ findings: [finding({ lineStart: 0, lineEnd: 3 })] })],
@@ -141,8 +141,8 @@ test("invalid input rejects the whole batch and the body is untouched", () => {
   }
 });
 
-test("a summary of exactly 200 characters is accepted", () => {
-  const result = record(BODY, batch({ findings: [finding({ summary: "字".repeat(200) })] }));
+test("a summary of exactly 400 characters is accepted", () => {
+  const result = record(BODY, batch({ findings: [finding({ summary: "字".repeat(400) })] }));
   assert.equal(result.changed, true);
 });
 

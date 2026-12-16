@@ -816,3 +816,153 @@ test("a reviewer that started with a session keeps the early assignment timing a
   assert.deepEqual(events, ["assign", "turn"]);
   assert.equal(prompts.filter((p) => /只回覆 OK/.test(p)).length, 0);
 });
+
+// ISSUE-273：唯一原因是字數超長時，同一個 reviewer 重寫一次。
+const longReply = (extra: Record<string, unknown> = {}) =>
+  JSON.stringify({
+    verdict: "changes_requested",
+    criteria: [{ index: 1, status: "unmet" }, { index: 2, status: "met" }],
+    findings: [{ severity: "high", path: "src/a.ts", summary: "字".repeat(401) }],
+    ...extra,
+  });
+const shortReply = JSON.stringify({
+  verdict: "changes_requested",
+  criteria: [{ index: 1, status: "unmet" }, { index: 2, status: "met" }],
+  findings: [{ severity: "high", path: "src/a.ts", summary: "已壓縮" }],
+});
+const queued = (...replies: string[]) => {
+  const queue = [...replies];
+  return { turn: () => ({ state: "done" as const, text: queue.length > 1 ? (queue.shift() as string) : queue[0] }) };
+};
+const reviewTurns = (prompts: string[]) => prompts.filter((p) => !/只回覆 OK/.test(p));
+const reasonOf = (r: Awaited<ReturnType<typeof runCardReview>>) => (r.ok ? (r.inconclusiveReason ?? "") : "");
+const FILES_INPUT = () => input({ material: { files: ["src/a.ts"], diff: "+x\n" } as ReviewFlowInput["material"] });
+
+test("a reply whose only problem is an over-limit summary is sent back once to the same reviewer, and the rewrite is adopted (ISSUE-273)", async () => {
+  const { deps, log, prompts } = setup({ ...queued(longReply(), shortReply), fingerprints: ["clean", "clean", "clean"] });
+  const result = await runCardReview(deps, FILES_INPUT());
+  assert.ok(result.ok, result.ok ? "" : result.error);
+  assert.equal(result.batch.verdict, "changes_requested");
+  assert.equal(result.batch.findings[0].summary, "已壓縮");
+  assert.equal(reviewTurns(prompts).length, 2);
+  assert.match(prompts[1], /finding 1 的 summary：目前 401 字/);
+  assert.match(prompts[1], /400/);
+  assert.equal(log.filter((e) => e.startsWith("startAgent")).length, 1);
+});
+
+test("a rewrite that is still over the limit gives inconclusive after exactly one resend", async () => {
+  const { deps, prompts } = setup({ ...queued(longReply(), longReply()), fingerprints: ["clean", "clean", "clean"] });
+  const result = await runCardReview(deps, FILES_INPUT());
+  assert.ok(result.ok);
+  assert.equal(result.batch.verdict, "inconclusive");
+  assert.match(reasonOf(result), /重寫後仍不合格/);
+  assert.equal(reviewTurns(prompts).length, 2);
+});
+
+test("a rewrite that fails or is blocked is inconclusive and is not resent again", async () => {
+  for (const second of [new Error("timeout"), { state: "blocked" as const, text: "" }]) {
+    let n = 0;
+    const { deps, prompts } = setup({ turn: () => (++n === 1 ? { state: "done", text: longReply() } : second), fingerprints: ["clean", "clean", "clean"] });
+    const result = await runCardReview(deps, FILES_INPUT());
+    assert.ok(result.ok);
+    assert.equal(result.batch.verdict, "inconclusive");
+    assert.match(reasonOf(result), /重寫後仍不合格/);
+    assert.equal(reviewTurns(prompts).length, 2);
+  }
+});
+
+test("a length-only note error is also rewritten once", async () => {
+  const noteReply = JSON.stringify({ verdict: "pass", criteria: [{ index: 1, status: "met", note: "n".repeat(401) }, { index: 2, status: "met" }], findings: [] });
+  const { deps, prompts } = setup({ ...queued(noteReply, goodReply), fingerprints: ["clean", "clean", "clean"] });
+  const result = await runCardReview(deps, FILES_INPUT());
+  assert.ok(result.ok);
+  assert.equal(result.batch.verdict, "pass");
+  assert.match(prompts[1], /criteria 1 的 note：目前 401 字/);
+});
+
+test("other format errors are never resent: not JSON, bad path, newline, or over-limit mixed with another error", async () => {
+  const cases = [
+    "看起來不錯",
+    longReply({ findings: [{ severity: "high", path: "nope.ts", summary: "短" }] }),
+    longReply({ findings: [{ severity: "high", path: "src/a.ts", summary: "a\nb" }] }),
+    longReply({ findings: [{ severity: "high", path: "src/a.ts", summary: `${"字".repeat(401)} | x` }] }),
+    longReply({ findings: [{ severity: "high", path: "nope.ts", summary: "字".repeat(401) }] }),
+  ];
+  for (const text of cases) {
+    const { deps, prompts } = setup({ ...queued(text) });
+    const result = await runCardReview(deps, FILES_INPUT());
+    assert.ok(result.ok);
+    assert.equal(result.batch.verdict, "inconclusive");
+    assert.equal(reviewTurns(prompts).length, 1);
+  }
+});
+
+test("a normal one-turn review makes no extra listing or fingerprint calls", async () => {
+  const { deps, log } = setup();
+  await runCardReview(deps, input());
+  assert.equal(log.filter((e) => e.startsWith("fingerprint")).length, 2);
+});
+
+test("a reviewer whose session changes before or during the rewrite is not adopted (non-codex)", async () => {
+  const herdr = reviewer({ agent: "claude", agent_session: id("claude-session") });
+  let n = 0;
+  const { deps } = setup({ start: () => herdr, listing: [[herdr]], fingerprints: ["clean", "clean", "clean"], turn: () => ({ state: "done", text: ++n === 1 ? longReply() : shortReply }) });
+  const base = deps.runTurn;
+  let turns = 0;
+  deps.runTurn = async (...args) => {
+    const r = await base(...args);
+    return { ...r, session: id(++turns === 1 ? "claude-session" : "someone-else") };
+  };
+  await assert.rejects(runCardReview(deps, FILES_INPUT()), /session 在 review 期間改變/);
+});
+
+test("a codex reviewer whose session changes between the two turns is not adopted", async () => {
+  const herdr = reviewer({ agent: "codex", agent_session: id("codex-session") });
+  const { deps } = setup({ start: () => herdr, listing: [[herdr]], fingerprints: ["clean", "clean", "clean"], turnSession: id("codex-session") });
+  const sessions = ["codex-session", "codex-session", "codex-other"];
+  const texts = ["ok", longReply(), shortReply];
+  let i = 0;
+  deps.runTurn = async () => {
+    const at = i++;
+    return { state: "done" as const, text: texts[at], session: id(sessions[at]) };
+  };
+  await assert.rejects(
+    runCardReview(deps, input({ author: author({ agent: "claude" }), requestedKind: "codex", material: { files: ["src/a.ts"], diff: "+x\n" } as ReviewFlowInput["material"] })),
+    /session 在 review 期間改變/,
+  );
+});
+
+test("a trusted (probed) reviewer that is rebound to another session before the rewrite is not adopted", async () => {
+  const herdr = reviewer({ agent: "agy", agent_session: undefined });
+  const { deps, prompts } = setup({ start: () => herdr, turnSession: id("agy-real"), screens: ["──\n>\n──\n? for shortcuts\n"], fingerprints: ["clean", "clean", "clean"] });
+  const texts = ["OK", longReply(), shortReply];
+  let i = 0;
+  deps.runTurn = async (_agent, prompt) => {
+    prompts.push(prompt);
+    return { state: "done" as const, text: texts[i++], session: id("agy-real") };
+  };
+  deps.panePort.listAgentsWithWorkspaceNames = async () => [{ ...herdr, agent_session: id(i >= 2 ? "agy-swapped" : "agy-real") as never }];
+  await assert.rejects(
+    runCardReview(deps, input({ author: author({ agent: "claude" }), requestedKind: "agy", material: { files: ["src/a.ts"], diff: "+x\n" } as ReviewFlowInput["material"] })),
+    /探測後身分已改變|session/,
+  );
+  assert.equal(prompts.filter((p) => /<<<REVIEW_DATA/.test(p) || /欄位超過|目前 401/.test(p)).length, 1);
+});
+
+test("a changed working tree before or after the rewrite means the review is not adopted", async () => {
+  // 重寫前（第 2 次指紋）已變動：不重送。
+  const mid = setup({ ...queued(longReply(), shortReply), fingerprints: ["clean", "dirty"] });
+  const midResult = await runCardReview(mid.deps, FILES_INPUT());
+  assert.ok(midResult.ok);
+  assert.equal(midResult.batch.verdict, "inconclusive");
+  assert.match(reasonOf(midResult), /工作樹/);
+  assert.equal(reviewTurns(mid.prompts).length, 1);
+  // 重寫期間變動：重寫過但不採用。
+  const after = setup({ ...queued(longReply(), shortReply), fingerprints: ["clean", "clean", "dirty"] });
+  const afterResult = await runCardReview(after.deps, FILES_INPUT());
+  assert.ok(afterResult.ok);
+  assert.equal(afterResult.batch.verdict, "inconclusive");
+  assert.deepEqual(afterResult.batch.findings, []);
+  assert.match(reasonOf(afterResult), /工作樹/);
+  assert.equal(reviewTurns(after.prompts).length, 2);
+});

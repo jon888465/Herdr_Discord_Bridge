@@ -30,10 +30,12 @@ import type { AgentStartPort } from "./agent-start.js";
 import type { Card } from "./card.js";
 import type { FindingBatch } from "./card-findings.js";
 import {
+  buildOverLimitRewritePrompt,
   buildReviewPrompt,
   inconclusiveBatch,
   parseReviewReply,
   type CriterionResult,
+  type OverLimitField,
 } from "./card-review.js";
 import {
   chooseReviewerKind,
@@ -494,15 +496,65 @@ async function reviewInPane(
     ...(input.launch?.model ? { model: input.launch.model } : {}),
   };
 
+  const verifyTurnSession = (
+    seen: { kind: string; value: string } | undefined,
+    previous?: { kind: string; value: string },
+  ): void => {
+    const changed = () =>
+      new Error(
+        "reviewer 的 session 在 review 期間改變，無法確認身分，不採用這次 review",
+      );
+    if (isCodexAgent(agent)) {
+      assertIndependentSessions(input.author, seen);
+      if (previous && !sameAgentSession(previous as never, seen as never))
+        throw changed();
+      return;
+    }
+    // 沿用既有行為：只有探測過的 session（trusted）才作為基準；啟動時的 session 不拿來和觀察值比，
+    // 因為 runTurn 觀察到的 session 在某些接線下與啟動記錄不同。重寫那一輪另與第一輪的觀察值比對。
+    if (seen && trusted && !sameAgentSession(trusted, seen as never))
+      throw changed();
+    if (seen && previous && !sameAgentSession(previous as never, seen as never))
+      throw changed();
+  };
+  const checkFingerprint = async (): Promise<Outcome | undefined> => {
+    // 工作樹指紋：reviewer 應該唯讀；被改動就整份不採用。
+    try {
+      const after = await deps.fingerprint(input.worktreePath);
+      if (after !== run.before)
+        return {
+          kind: "inconclusive",
+          reason:
+            "reviewer 改動了工作樹（review 前後的指紋不同），整份 review 不採用",
+        };
+    } catch (error) {
+      return {
+        kind: "inconclusive",
+        reason: `review 之後無法確認工作樹沒被改動：${message(error)}`,
+      };
+    }
+    return undefined;
+  };
+  // 探測後取得的 session 已驗證：每次首次與重試送出前都再核對 reviewer 沒被換人。
+  const turnOptions = trusted
+    ? { beforePromptAttempt: async () => void (await rebind()) }
+    : undefined;
+  const replyContext = {
+    ...run.context,
+    files: input.material.files,
+    criteria: run.criteria,
+  };
+
   let outcome: Outcome;
   let observed: { kind: string; value: string } | undefined;
+  let overLimit: OverLimitField[] | undefined;
+  let firstDone = false;
   try {
     const turn = await deps.runTurn(
       agent,
       run.prompt,
       deps.timeoutMs ?? DEFAULT_TIMEOUT_MS,
-      // 探測後取得的 session 已驗證：每次首次與重試送出前都再核對 reviewer 沒被換人。
-      trusted ? { beforePromptAttempt: async () => void (await rebind()) } : undefined,
+      turnOptions,
     );
     observed = turn.session;
     if (turn.state === "blocked")
@@ -511,11 +563,10 @@ async function reviewInPane(
         reason: "reviewer 卡住了（blocked，可能在等人確認）",
       };
     else {
-      const parsed = parseReviewReply(turn.text, {
-        ...run.context,
-        files: input.material.files,
-        criteria: run.criteria,
-      });
+      firstDone = true;
+      const parsed = parseReviewReply(turn.text, replyContext);
+      if (!parsed.ok && parsed.overLimit && parsed.overLimit.length > 0)
+        overLimit = parsed.overLimit;
       outcome = parsed.ok
         ? { kind: "parsed", parsed }
         : { kind: "inconclusive", reason: parsed.reason };
@@ -527,26 +578,51 @@ async function reviewInPane(
     };
   }
 
-  if (isCodexAgent(agent)) assertIndependentSessions(input.author, observed);
-  else if (trusted && observed && !sameAgentSession(trusted, observed))
-    throw new Error(
-      "reviewer 的 session 在 review 期間改變，無法確認身分，不採用這次 review",
-    );
+  verifyTurnSession(observed);
 
-  // 工作樹指紋：reviewer 應該唯讀；被改動就整份不採用。
-  try {
-    const after = await deps.fingerprint(input.worktreePath);
-    if (after !== run.before)
-      return {
+  // ISSUE-273：唯一的失敗原因是字數超長時，請同一個 reviewer 在同一個 session 壓縮重寫一次。
+  if (firstDone && overLimit) {
+    if (trusted) await rebind();
+    const midDirty = await checkFingerprint();
+    if (midDirty) return midDirty;
+    let retryObserved: { kind: string; value: string } | undefined;
+    let completed = false;
+    try {
+      const retry = await deps.runTurn(
+        agent,
+        buildOverLimitRewritePrompt(overLimit),
+        deps.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+        turnOptions,
+      );
+      completed = true;
+      retryObserved = retry.session;
+      if (retry.state === "blocked")
+        outcome = {
+          kind: "inconclusive",
+          reason: `summary 超長，reviewer 重寫後仍不合格：reviewer 卡住了（blocked）`,
+        };
+      else {
+        const reparsed = parseReviewReply(retry.text, replyContext);
+        outcome = reparsed.ok
+          ? { kind: "parsed", parsed: reparsed }
+          : {
+              kind: "inconclusive",
+              reason: `summary 超長，reviewer 重寫後仍不合格：${reparsed.reason}`,
+            };
+      }
+    } catch (error) {
+      outcome = {
         kind: "inconclusive",
-        reason:
-          "reviewer 改動了工作樹（review 前後的指紋不同），整份 review 不採用",
+        reason: `summary 超長，reviewer 重寫後仍不合格：${message(error)}`,
       };
-  } catch (error) {
-    return {
-      kind: "inconclusive",
-      reason: `review 之後無法確認工作樹沒被改動：${message(error)}`,
-    };
+    }
+    if (completed) {
+      verifyTurnSession(retryObserved, observed);
+      if (trusted) await rebind();
+    }
   }
+
+  const afterDirty = await checkFingerprint();
+  if (afterDirty) return afterDirty;
   return outcome;
 }

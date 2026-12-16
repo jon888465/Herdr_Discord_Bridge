@@ -65,7 +65,7 @@ export interface CriterionResult {
   index: number;
   criterion: string;
   status: "met" | "unmet" | "unknown";
-  /** 單行、最多 200 字；疑似機敏時是固定訊息。 */
+  /** 單行、最多 400 字；疑似機敏時是固定訊息。 */
   note?: string;
 }
 
@@ -79,7 +79,13 @@ export type ParsedReview =
       /** 因疑似機敏而被省略的摘要或備註筆數。 */
       omitted: number;
     }
-  | { ok: false; reason: string };
+  | { ok: false; reason: string; overLimit?: OverLimitField[] };
+
+/** 唯一的失敗原因是字數超過上限時，列出超長的欄位與目前字數（不含原文）。 */
+export interface OverLimitField {
+  field: string;
+  length: number;
+}
 
 function bounded(text: string, limit: number): string {
   const chars = Array.from(text);
@@ -198,17 +204,14 @@ function stripFence(text: string): string {
   return match ? match[1] : trimmed;
 }
 
-function noteOf(value: unknown): string | undefined | null {
+function noteOf(
+  value: unknown,
+): string | undefined | null | { overLimit: number } {
   if (value === undefined) return undefined;
   if (typeof value !== "string") return null;
   const length = Array.from(value).length;
-  if (
-    length < 1 ||
-    length > MAX_SUMMARY_CHARS ||
-    CONTROL.test(value) ||
-    value.includes(" | ")
-  )
-    return null;
+  if (length < 1 || CONTROL.test(value) || value.includes(" | ")) return null;
+  if (length > MAX_SUMMARY_CHARS) return { overLimit: length };
   return screenSensitive(value, "card-review", "omitted")
     ? SUMMARY_OMITTED
     : value;
@@ -263,6 +266,7 @@ export function parseReviewReply(
       `criteria 有 ${data.criteria.length} 筆，但驗收條件有 ${context.criteria.length} 條`,
     );
   let omitted = 0;
+  const overLimit: OverLimitField[] = [];
   const results: CriterionResult[] = new Array(context.criteria.length);
   for (const item of data.criteria) {
     if (!isObject(item)) return fail("criteria 的項目不是物件");
@@ -286,6 +290,15 @@ export function parseReviewReply(
       return fail(
         `criteria ${index} 的 note 不合格（單行、1 到 ${MAX_SUMMARY_CHARS} 字、不含 " | "）`,
       );
+    if (typeof note === "object" && note !== null) {
+      overLimit.push({ field: `criteria ${index} 的 note`, length: note.overLimit });
+      results[index - 1] = {
+        index,
+        criterion: context.criteria[index - 1],
+        status: item.status,
+      };
+      continue;
+    }
     if (note === SUMMARY_OMITTED) omitted++;
     results[index - 1] = {
       index,
@@ -298,19 +311,33 @@ export function parseReviewReply(
   if (!Array.isArray(data.findings)) return fail("findings 不是陣列");
   const files = new Set(context.files);
   const findings: FindingInput[] = [];
+  const probeFindings: FindingInput[] = [];
   for (const [i, item] of data.findings.entries()) {
     if (!isObject(item)) return fail(`finding ${i + 1} 不是物件`);
     if (typeof item.path === "string" && !files.has(item.path))
       return fail(`finding ${i + 1} 的路徑不在這個 PR 動到的檔案裡：${item.path}`);
-    findings.push({
+    let probeSummary = item.summary as string;
+    if (typeof item.summary === "string") {
+      if (CONTROL.test(item.summary) || item.summary.includes(" | "))
+        return fail(
+          `finding ${i + 1} 的 summary 不合格（單行、不含 " | "）`,
+        );
+      const length = Array.from(item.summary).length;
+      if (length > MAX_SUMMARY_CHARS) {
+        overLimit.push({ field: `finding ${i + 1} 的 summary`, length });
+        probeSummary = "x";
+      }
+    }
+    const base = {
       severity: item.severity as FindingInput["severity"],
       path: item.path as string,
       ...(item.lineStart !== undefined
         ? { lineStart: item.lineStart as number }
         : {}),
       ...(item.lineEnd !== undefined ? { lineEnd: item.lineEnd as number } : {}),
-      summary: item.summary as string,
-    });
+    };
+    findings.push({ ...base, summary: item.summary as string });
+    probeFindings.push({ ...base, summary: probeSummary });
   }
 
   // 沿用 card-findings 的驗證（嚴重度、路徑、行號、摘要、筆數）；整批不合格就整份拒絕。
@@ -321,8 +348,16 @@ export function parseReviewReply(
     verdict: claimed,
     findings,
   };
-  const probe = recordFindingBatch("", batch);
+  const probe = recordFindingBatch("", { ...batch, findings: probeFindings });
   if (!probe.ok) return fail(probe.error);
+  if (overLimit.length > 0)
+    return {
+      ok: false,
+      reason: `欄位超過上限 ${MAX_SUMMARY_CHARS} 字：${overLimit
+        .map((item) => `${item.field}（${item.length} 字）`)
+        .join("、")}`,
+      overLimit,
+    };
   omitted += probe.omitted;
 
   const unmet = results.filter((r) => r.status === "unmet").length;
@@ -354,6 +389,18 @@ export function parseReviewReply(
     ...(downgraded ? { downgraded } : {}),
     omitted,
   };
+}
+
+/** 第一次回覆只有字數超長時，請同一個 reviewer 壓縮重寫的提示；不回放原文。 */
+export function buildOverLimitRewritePrompt(
+  overLimit: readonly OverLimitField[],
+): string {
+  return [
+    `你上一份回覆的 JSON 有欄位超過上限 ${MAX_SUMMARY_CHARS} 字（以 Unicode 字元計），其他部分格式都正確：`,
+    ...overLimit.map((item) => `- ${item.field}：目前 ${item.length} 字`),
+    `請只把上列欄位壓縮到 ${MAX_SUMMARY_CHARS} 字以內，意思不變；verdict、criteria 的 status、findings 的筆數與其他欄位都不要改。你仍然只能讀取，不得修改任何檔案或使用 GitHub。`,
+    "請重新輸出完整的單一 JSON 物件（放在回覆標記之間），不要有其他文字。",
+  ].join("\n");
 }
 
 /** 解析失敗、reviewer 無回應等情況用：一批空的 `inconclusive`。 */
