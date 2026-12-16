@@ -135,3 +135,7 @@ menu 應更新 Discord route，若要選 workspace Team active Agent，則需
 
 [https://x.com/vikingmute/status/2083183711210836395]
 https://vocus.cc/article/6a7d3eccfd897800017ffd9d
+
+## 本機 git 流程：測試通過就本機 merge，遠端由使用者定期用 PR 同步
+
+狀態：規劃中，尚未實作。設計見 [本機 git 流程設計](local-merge-flow.md)。`protect-main` 已決定採做法 E（規則不修改、bridge 不推遠端）；其餘未決問題待使用者決定。
