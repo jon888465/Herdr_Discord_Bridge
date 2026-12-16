@@ -1,5 +1,23 @@
 # Known Issues
 
+## ISSUE-277：autopick 從本機 checkout 的 HEAD 開 worktree，本機 main 落後 GitHub 時，PR 一開出就落後 main
+
+更新日期：2026-12-16。狀態：**待調查**（觀察到一次；是既定設計的副作用，修正方向未決定）。
+
+**使用者可見症狀：**沙盒卡 `REQ-20261216-s-queue-next` 的 PR 開出後，第 1 輪 review 在舊 head 判 pass，接著 loop 立刻自動同步分支（`branch_synced`），在新 head 再跑一輪 review 才 merge。這段期間沙盒 main 沒有新的 merge，多跑的一輪 review 是因為 PR 一開出就落後 main。
+
+**預期行為：**卡片的 worktree 從遠端最新的預設分支開始；或至少在 main 已知落後時提醒，不要讓每張卡的 PR 都多跑一輪同步與 review。
+
+**重現方式／環境：**2026-12-16，本機 macOS，bridge main `a40fda1`，沙盒 repo（L2、ruleset 要求分支與 main 同步）。沙盒本機 checkout 的 main 停在 `d2bddb5`；之後在 GitHub 上 merge 了兩個 PR（#16、#17），本機沒有 pull。autopick 撿起該卡時，worktree 基準是本機的 `d2bddb5`，不是 GitHub 上最新的 main。
+
+**已確認原因（讀 `src/worktree.ts` 第 170–171 行與 `SPEC.md` 隔離 worktree 一節）：**建立 worktree 時基準是 repo 目前的 HEAD，而且**不先 `git fetch`**，這是 SPEC 寫明的設計。本機 main 沒有和 GitHub 同步時，新分支就從舊的 commit 開始。ISSUE-274 的自動同步讓這次仍能自動 merge，代價是多一輪 review 與 CI；如果舊 main 與新 main 有衝突，PR 會停在衝突，要人工處理。
+
+**影響範圍：**所有 worktree 卡片（autopick 與手動 `card assign --worktree`）。bridge 本 repo 的本機 main 平常部署前會 pull，較少落後；沙盒 repo 等只在 GitHub 上 merge 的 repo 較容易發生。
+
+**修正範圍：**無。可能方向（未決定）：(a) 建 worktree 前先 `git fetch`，基準改成 `origin/<預設分支>`；(b) 維持現狀，在 SPEC 與通知寫明需要先同步本機 main，靠 ISSUE-274 自動同步補上；(c) 發現本機 main 落後 `origin` 時只警告。(a) 會改變「不先 fetch」的既定設計，要由使用者決定。
+
+**下一步：**由使用者決定方向；決定前，跑沙盒卡之前先 pull 沙盒本機的 main。
+
 ## ISSUE-276：bridge 重啟後 console 選取的 Agent 已不在，console 手動 `card assign` 失敗
 
 更新日期：2026-12-16。狀態：**待調查**（觀察到一次；根因未完全確認）。
