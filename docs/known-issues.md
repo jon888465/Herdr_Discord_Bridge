@@ -1,5 +1,23 @@
 # Known Issues
 
+## ISSUE-272：Herdr 重複使用 workspace id 後，舊卡的 autopick Lead 清理每分鐘印一次「workspace label mismatch」
+
+更新日期：2026-12-16。狀態：**待調查**（觀察到一次；功能正確，只有 log 雜訊，未修正）。
+
+**使用者可見症狀：**bridge console 每分鐘印一行 `autopick Lead cleanup REQ-20261111-agent-first-run-prompts: workspace label mismatch`，2026-12-16 查看時最近 400 行中有 69 行，蓋掉其他訊息。
+
+**預期行為：**卡片記錄的 Lead workspace 已經關閉、id 被新的 workspace 重複使用時，清理不得關閉新 workspace（目前做到了），也不應每分鐘重複警告。
+
+**重現方式／環境：**2026-12-16，本機 macOS，bridge main `1f10195`。舊卡 `REQ-20261111-agent-first-run-prompts`（done）的 `autopick_workspace_id` 是 `w6C`，當時的 Lead workspace 早已關閉。新卡 `REQ-20261216-restart-auto-resume` 被 autopick 撿起後，Herdr 把新建的卡片 workspace 也編為 `w6C`（label 是新卡的 worktree 名稱）。
+
+**已確認根因（讀 `src/card-cleanup.ts` 的 `closeAutopickLead`）：**每分鐘的 autopick 掃描會對 done／cancelled 卡呼叫清理。workspace 不存在時安靜結束（ISSUE-158）；id 還在但 label 不同時記 `workspace label mismatch` 並返回，卡片的 `autopick_workspace_id`／`autopick_workspace_label` 不會清掉，所以只要新 workspace 還在，每輪掃描都再印一次。Herdr 會重複使用 workspace id 這件事，之前沒有記錄。
+
+**安全面：**label 比對擋下了錯誤的關閉，新卡的 workspace 沒有被關。這是 ISSUE-158 的 label 不符路徑第一次在實機出現（之前只有單元測試）。其他以 workspace id 為依據的路徑（例如 worktree 清理、`team cancel` 判斷 workspace 是否已關閉的 ISSUE-157 例外）遇到 id 重複使用時是否也有比對 label 或 worktree 路徑，**尚未檢查**。
+
+**修正範圍：**未修正。可能方向（未決定）：label 不符時視為原 workspace 已不存在，清掉卡片上的 autopick workspace 紀錄或只警告一次；並盤點其他只依 workspace id 判斷的路徑。
+
+**未驗證／下一步：**盤點只依 workspace id 判斷的路徑，再決定修正方式；修正後重啟 bridge，確認 console 不再重複這行，且新 workspace 不受影響。
+
 ## ISSUE-271：bridge 重啟後中斷的卡片任務要 5 個人工步驟才能接續，且沒有通知
 
 更新日期：2026-12-16。狀態：**已修正、待驗收**（原始碼與自動化測試完成；**尚未重啟或部署 bridge，尚未做 Discord／Herdr／CLI 實機驗收**）。
@@ -2796,7 +2814,7 @@ PR B 單獨驗證（2026-12-10，本機 macOS，以 `5891983` 為基礎）：`sr
 
 ## ISSUE-158：console 每分鐘為每張已完成的卡重複印「autopick Lead cleanup … workspace missing or label mismatch」
 
-更新日期：2026-11-13。狀態：已驗收（2026-11-13 實機，見「實機驗收」；label 不符的警告路徑仍只有單元測試）。
+更新日期：2026-12-16。狀態：已驗收（2026-11-13 實機，見「實機驗收」；label 不符的警告路徑 2026-12-16 在實機出現，後續見 ISSUE-272）。
 
 **使用者可見症狀：**bridge console 反覆印出 `autopick Lead cleanup REQ-…: workspace missing or label mismatch`，一次十幾行（所有 done／cancelled 且有 `autopick_workspace_id` 記錄的卡），蓋掉有用的訊息；2026-11-13 觀察到。
 
@@ -2810,7 +2828,7 @@ PR B 單獨驗證（2026-12-10，本機 macOS，以 `5891983` 為基礎）：`sr
 
 **實機驗收（2026-11-13，本機 macOS，PR #246 CI 通過，bridge 重啟後為 main `6e39d13`）：**重啟後等約兩分鐘（超過一輪每分鐘掃描），console 近 300 行內 `autopick Lead cleanup` 為 0 行；重啟前同一 console 一次印出十幾行。
 
-**未驗證／下一步：**label 不符的警告是否仍會出現（只有單元測試）。順帶觀察：這個掃描每分鐘對所有舊卡讀卡片與列 workspace，量大時可考慮只掃有記錄且未清理的卡，這次沒改。
+**未驗證／下一步：**label 不符的警告是否仍會出現（只有單元測試）。2026-12-16 已在實機出現：Herdr 重複使用 workspace id，造成每分鐘重複警告，見 ISSUE-272。順帶觀察：這個掃描每分鐘對所有舊卡讀卡片與列 workspace，量大時可考慮只掃有記錄且未清理的卡，這次沒改。
 
 ## ISSUE-157：task 所屬的 workspace 已關閉後，`team cancel` 永遠回「task belongs to another workspace」，task 無法標成終態
 
