@@ -1,5 +1,26 @@
 # Known Issues
 
+## ISSUE-280：verify 報告列超過 20 條指令就整份不採用，提示與錯誤訊息都沒講，Lead 反覆重派 verify
+
+更新日期：2026-12-16。狀態：**待調查**（同一張卡觀察到 3 次；原因已讀程式確認，未修正）。
+
+**使用者可見症狀：**`REQ-20261216-quota-gate` 接續的 task 中，verify 一直重跑：第四輪由 agy-pod 跑了兩次、第六輪由本機 claude 跑了一次，報告裡每條檢查都寫了 exit code（第六輪全部 0），bridge 卻記成沒有證據（`evidence missing: the report had no parseable commands/exit codes`），task 停在 verify 階段，Lead 又派下一次 verify。Lead 把原因猜成「JSON 包在程式碼區塊裡」，下一次 verify 仍列一樣多的指令，必然再失敗。
+
+**預期行為：**verify 的 agent 事先知道指令條數上限；超過時 bridge 明確回報「commands 超過 20 條」，讓 Lead 能修正，而不是籠統地說沒有證據。
+
+**重現方式／環境：**2026-12-16，本機 macOS，bridge main `d630cff`。verify 依卡片驗收條件逐條列檢查，共 21～22 條。
+
+**已確認原因（讀 `src/coding-workflow.ts`）：**
+- 約第 373–386 行：`codingResult.commands` 超過 20 條（或任一條超過 500 字元、exitCode 不是整數）時，`parseCodingResult` 直接略過這份 codingResult，等同報告裡沒有結果。主控 session 把第六輪的 JSON 取出來解析，格式正確，共 22 條，就是被這條規則擋掉。
+- 約第 301–303 行給 Worker 的回覆格式與 verify 說明，沒有提到 20 條上限。
+- 約第 561 行的失敗訊息只寫「沒有可解析的 commands／exit codes」，看不出是條數超過。
+
+**當次處理：**主控 session 取消第六輪，在卡片接續說明寫明 commands 最多 20 條、多個 grep 用 `&&` 合成一條，以第七輪接續（結果待補）。
+
+**修正範圍：**無。可能方向：(1) Worker 提示寫明 commands 上限與單條長度上限；(2) 解析失敗時回報具體原因（例如「commands 有 22 條，上限 20」），讓 Lead 看得到；(3) 檢討 20 條是否太少（驗收條件多的卡容易超過）。
+
+**下一步：**由使用者決定方向後開卡。
+
 ## ISSUE-279：task 內 reviewer 判 pass 但附 nit，bridge 降成 inconclusive，卡片完成卻不能 commit；Lead 收尾報告仍寫 pass；只想重跑 review 時必須多派一個 implement
 
 更新日期：2026-12-16。狀態：**待調查**（觀察到一次；降級規則已讀程式確認，修正方向未決定）。
