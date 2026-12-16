@@ -313,3 +313,26 @@ test("comma separated Lead policy preserves order and rejects duplicate or empty
     );
   }
 });
+
+test("auto_resume is omitted by default and accepts only true or false", () => {
+  const base = "version: 1\nprojects:\n  local:Foo: L1\n";
+  const omitted = parsePolicy(base);
+  assert.ok(omitted.ok);
+  assert.equal(omitted.policy.autoResume, undefined);
+  for (const [text, expected] of [["true", true], ["false", false]] as const) {
+    const parsed = parsePolicy(`auto_resume: ${text}\n${base}`);
+    assert.ok(parsed.ok);
+    assert.equal(parsed.policy.autoResume, expected);
+  }
+});
+
+test("auto_resume rejects invalid values and duplicate keys", () => {
+  for (const value of ["yes", "1", "False", "maybe", ""]) {
+    const parsed = parsePolicy(`version: 1\nauto_resume:${value ? ` ${value}` : ""}\n`);
+    assert.equal(parsed.ok, false, `value "${value}"`);
+    if (!parsed.ok) assert.match(parsed.error, /auto_resume/);
+  }
+  const dup = parsePolicy("version: 1\nauto_resume: true\nauto_resume: false\n");
+  assert.equal(dup.ok, false);
+  if (!dup.ok) assert.match(dup.error, /duplicate key "auto_resume"/);
+});

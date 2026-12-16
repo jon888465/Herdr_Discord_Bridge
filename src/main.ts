@@ -114,8 +114,14 @@ import { promisify } from "node:util";
 import { missingCardMessage, syncCards, taskSourceFrom } from "./card-sync.js";
 import { loadPolicy } from "./policy.js";
 import {
+  autoResumedEventId,
+  endResume,
+  isResumeActive,
+  pickAutoResumeCandidate,
   recordInterruptedCardTasks,
   resumeCardFlow,
+  runAutoResume,
+  tryBeginResume,
   taskViewFrom,
   type ResumeDeps,
   type ResumeOutcome,
@@ -3942,6 +3948,8 @@ function startAutopick(runtime: Runtime): () => void {
     const read = new CardStore(rootDir).read(id);
     return read.ok ? read.card : undefined;
   };
+  const steps = buildAutopickSteps(runtime, command);
+  autopickSteps = steps;
   const report = (result: AutopickReport): void => {
     const summary = `自動撿卡 ${result.cardId}（${result.project}，${result.level}）：${
       result.outcome === "reached"
@@ -3953,7 +3961,7 @@ function startAutopick(runtime: Runtime): () => void {
     autopickSources.delete(result.cardId);
     autopickRemoteLeads.delete(result.cardId);
     if (result.outcome === "reached") return;
-    const logged = new CardStore(rootDir).recordEvent(result.cardId, {
+    const logged = new CardStore(rootDir, { maxFileBytes: LEDGER_MAX_FILE_BYTES }).recordEvent(result.cardId, {
       event: "failed",
       code:
         result.outcome === "stopped" ? "autopick_stopped" : "autopick_failed",
@@ -3978,7 +3986,62 @@ function startAutopick(runtime: Runtime): () => void {
       const listed = new CardStore(rootDir).list();
       return listed.cards.map((item) => item.card);
     },
-    steps: (autopickSteps = buildAutopickSteps(runtime, command)),
+    steps,
+    autoResume: {
+      pick: (policy, skip) => {
+        if (!runtime.tasks) return undefined;
+        const store = new CardStore(rootDir, { maxFileBytes: LEDGER_MAX_FILE_BYTES });
+        return pickAutoResumeCandidate({
+          policy,
+          cards: store.list().cards.map((item) => item.card),
+          skip,
+          entries: (id) => {
+            const log = store.readLog(id);
+            return log.ok ? log.entries : undefined;
+          },
+          task: taskViewFrom(runtime.tasks),
+          worktree: (id) => lazyCardWorktrees().active(id),
+          isBusy: (id) => isResumeActive(id) || continuingCards.has(id),
+        });
+      },
+      run: async (job) => {
+        continuingCards.add(job.card.id);
+        try {
+          // 背景任務的回覆不能混進 command() 的 output。
+          const resumeContext = createConsoleContext((text) => console.log(text), AUTOPICK_USER);
+          return await runAutoResume(job, {
+            steps,
+            recordAutoResumed: (resumed) =>
+              new CardStore(rootDir, { maxFileBytes: LEDGER_MAX_FILE_BYTES }).recordEvent(resumed.card.id, {
+                event: "auto_resumed",
+                fromTaskId: resumed.fromTaskId,
+                time: nowSeconds(),
+                eventId: autoResumedEventId(resumed.fromTaskId),
+              }).ok,
+            resume: async (resumed) => {
+              if (!tryBeginResume(resumed.card.id)) throw new Error("卡片正在接續中");
+              try {
+                let started: Awaited<ReturnType<typeof startTeamTask>> | undefined;
+                return await resumeCardFlow(
+                  resumeDepsFor(runtime, async (prompt, options) => {
+                    started = await startTeamTask(prompt, true, resumeContext, runtime, options.cardId, {
+                      workspaceId: options.workspaceId,
+                      lead: options.lead,
+                    });
+                    return { taskId: started.taskId, lead: ledgerLead(started.lead) };
+                  }),
+                  { cardId: resumed.card.id },
+                );
+              } finally {
+                endResume(resumed.card.id);
+              }
+            },
+          });
+        } finally {
+          continuingCards.delete(job.card.id);
+        }
+      },
+    },
     defaults: {
       ...(runtime.config.cardDefaults?.lead
         ? { defaultLead: runtime.config.cardDefaults.lead }

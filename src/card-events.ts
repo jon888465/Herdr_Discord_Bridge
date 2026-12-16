@@ -117,6 +117,7 @@ export type CardEvent = { time: string; eventId: string } & (
       taskId: string;
       recovery: "recoverable" | "unknown";
     }
+  | { event: "auto_resumed"; fromTaskId: string }
   | { event: "precheck_warning"; reason: string; code?: import("./card-delivery-precheck.js").DeliveryPrecheckWarningCode }
   | { event: "failed"; code: string; reason?: string }
   | { event: "cancelled"; by: "user" | "bridge" }
@@ -513,6 +514,11 @@ function render(fields: Fields): { text: string; suspicious: boolean } {
         suspicious: false,
       };
     }
+    case "auto_resumed":
+      return {
+        text: `bridge 自動接續中斷的 task ${text(fields, "fromTaskId", TASK_ID, "task id")}`,
+        suspicious: false,
+      };
     case "precheck_warning": {
       const reason = failureReason(fields);
       const code = fields.code;
