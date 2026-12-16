@@ -1,5 +1,43 @@
 # Known Issues
 
+## ISSUE-278：task 刪掉開始前就留在 worktree 的未追蹤檔後，PR 預檢 `git add` 失敗，diff 上限沒有檢查
+
+更新日期：2026-12-16。狀態：**待調查**（觀察到一次；根因已讀程式確認，未修正）。
+
+**使用者可見症狀：**`REQ-20261211-quota-aware-roles` 拆卡後的第二輪 task，implement 交付後通知「無法預檢 PR diff：流程照常繼續」，任務紀錄原因是 `git add 失敗（fatal: pathspec 'src/quota-gate.ts' did not match any files）`。流程照常往下，但這一輪的 diff 沒有做上限檢查（ISSUE-187 的預檢）。
+
+**預期行為：**task 刪掉基準裡就有的未追蹤檔時，預檢應該忽略這個路徑（它沒有東西可以提交），照常量出 diff 大小；不應因此跳過上限檢查。
+
+**重現方式／環境：**2026-12-16，本機 macOS，bridge main `a40fda1`。第一輪 task 因 diff 超限停下，worktree 留下未提交的修改與未追蹤的新檔（含 `src/quota-gate.ts`）。用 `card assign --coding` 在同一個 worktree 開第二輪 task，要求移除其中一部分；Worker 刪掉 `src/quota-gate.ts` 後交付。
+
+**已確認根因（讀 `src/coding-version.ts` 約第 380–390 行、`src/card-delivery-precheck.ts` 約第 207–230 行、`src/card-commit.ts` 約第 202–232 行）：**coding 版本的 `worktreePaths` 由「基準與目前不同的路徑」組成；task 開始時就存在、之後被刪掉的未追蹤檔也算「不同」。預檢直接用 `git add -- <worktreePaths>` 重現交付內容，這個路徑既不在 HEAD、也不在工作樹，`git add` 就失敗。`card commit` 有先用工作樹實際的變動過濾掉這類路徑（註解：「建立後又刪掉的未追蹤檔」），預檢沒有同樣的過濾，所以只有預檢失敗、commit 不受影響。
+
+**影響範圍：**同一個 worktree 接續第二輪 task（拆卡、人工接手後再 assign、`card resume`）且刪掉先前留下的未追蹤檔時，預檢會失效，diff 超限要到開 PR 或 review 時才發現。
+
+**當次處理：**主控 session 手動量了交付內容，約 35,400 字元，在上限內；流程照常繼續。
+
+**修正範圍：**無。可能方向：預檢在 `git add` 前比照 `card commit`，排除工作樹裡不存在、也不在 HEAD 的路徑，並補單元測試。
+
+**下一步：**開修正卡。
+
+## ISSUE-277：autopick 從本機 checkout 的 HEAD 開 worktree，本機 main 落後 GitHub 時，PR 一開出就落後 main
+
+更新日期：2026-12-16。狀態：**待調查**（觀察到一次；是既定設計的副作用，修正方向未決定）。
+
+**使用者可見症狀：**沙盒卡 `REQ-20261216-s-queue-next` 的 PR 開出後，第 1 輪 review 在舊 head 判 pass，接著 loop 立刻自動同步分支（`branch_synced`），在新 head 再跑一輪 review 才 merge。這段期間沙盒 main 沒有新的 merge，多跑的一輪 review 是因為 PR 一開出就落後 main。
+
+**預期行為：**卡片的 worktree 從遠端最新的預設分支開始；或至少在 main 已知落後時提醒，不要讓每張卡的 PR 都多跑一輪同步與 review。
+
+**重現方式／環境：**2026-12-16，本機 macOS，bridge main `a40fda1`，沙盒 repo（L2、ruleset 要求分支與 main 同步）。沙盒本機 checkout 的 main 停在 `d2bddb5`；之後在 GitHub 上 merge 了兩個 PR（#16、#17），本機沒有 pull。autopick 撿起該卡時，worktree 基準是本機的 `d2bddb5`，不是 GitHub 上最新的 main。
+
+**已確認原因（讀 `src/worktree.ts` 第 170–171 行與 `SPEC.md` 隔離 worktree 一節）：**建立 worktree 時基準是 repo 目前的 HEAD，而且**不先 `git fetch`**，這是 SPEC 寫明的設計。本機 main 沒有和 GitHub 同步時，新分支就從舊的 commit 開始。ISSUE-274 的自動同步讓這次仍能自動 merge，代價是多一輪 review 與 CI；如果舊 main 與新 main 有衝突，PR 會停在衝突，要人工處理。
+
+**影響範圍：**所有 worktree 卡片（autopick 與手動 `card assign --worktree`）。bridge 本 repo 的本機 main 平常部署前會 pull，較少落後；沙盒 repo 等只在 GitHub 上 merge 的 repo 較容易發生。
+
+**修正範圍：**無。可能方向（未決定）：(a) 建 worktree 前先 `git fetch`，基準改成 `origin/<預設分支>`；(b) 維持現狀，在 SPEC 與通知寫明需要先同步本機 main，靠 ISSUE-274 自動同步補上；(c) 發現本機 main 落後 `origin` 時只警告。(a) 會改變「不先 fetch」的既定設計，要由使用者決定。
+
+**下一步：**由使用者決定方向；決定前，跑沙盒卡之前先 pull 沙盒本機的 main。
+
 ## ISSUE-276：bridge 重啟後 console 選取的 Agent 已不在，console 手動 `card assign` 失敗
 
 更新日期：2026-12-16。狀態：**待調查**（觀察到一次；根因未完全確認）。
