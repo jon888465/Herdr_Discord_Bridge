@@ -1,4 +1,5 @@
 import { collectAgentQuotaWithRemote, formatQuotaSummary } from "./agent-quota.js";
+import { evaluateQuotaGate, type QuotaAgent } from "./quota-gate.js";
 import {
   machineBusyReason,
   remoteRoleWork,
@@ -17,7 +18,7 @@ import {
 import { assertCoreConfig, startCoreBridge } from "./runtime/core-bridge.js";
 import { resolveRuntimeKind } from "./runtime/select.js";
 import { CoreAdapter, resolveCoreSocketPath } from "./runtime/core-adapter.js";
-import { parseNotifyTarget } from "./card.js";
+import { parseNotifyTarget, type Card } from "./card.js";
 import {
   malformedCardAutopickEligible,
   malformedCardIdentity,
@@ -85,7 +86,7 @@ import {
   type PreparedAttachment,
 } from "./attachments.js";
 import { agentOrigin, recordAgentOrigin } from "./agent-origin.js";
-import { readLocalCardFile, runCardCommand } from "./card-command.js";
+import { readLocalCardFile, rejectQuotaBlock, runCardCommand, type CardQuotaSelection } from "./card-command.js";
 import { sharedCardAssignments } from "./card-assignments.js";
 import { sharedCardWorktrees, type CardWorktreeStore } from "./card-worktrees.js";
 import {
@@ -225,7 +226,7 @@ import {
   createConsoleContext,
 } from "./console.js";
 import { defaultProfileFor } from "./agent-pool.js";
-import { leadLaunchArgs, LEAD_KINDS, preflightLead, type LeadKind } from "./card-lead.js";
+import { leadLaunchArgs, LEAD_KINDS, preflightLead, type LeadKind, type LeadSpec } from "./card-lead.js";
 import { effectiveCardLead, effectiveCardRoles, sameCardRoles } from "./card-defaults.js";
 import { AUTOPICK_USER, createAutopickSteps, sourceLeadRecord, type WorktreeSource } from "./autopick-wiring.js";
 import {
@@ -1377,14 +1378,71 @@ export async function handleCommand(
             task: taskId ? runtime.tasks?.store.get(taskId) : undefined,
           });
         },
-        prepareWorktree: async (card) => {
+        checkQuota: async (card, options) => {
+          const picked = context.source === "console" && context.routing.userId === AUTOPICK_USER
+            ? autopickSelections.get(card.id) : undefined;
+          if (picked?.quota) {
+            if (!picked.originalCard || !sameAutopickQuotaCard(card, picked.originalCard))
+              throw new Error("卡片角色或 quota 宣告在 preflight 後改變，未開始");
+            return picked.quota;
+          }
+          const ctx = cardRoleContext(runtime);
+          const roles = effectiveCardRoles(card.roles, card.mode === "readonly" ? undefined : runtime.config.cardDefaults, ctx.profiles);
+          const { lead, agents } = await activeLeadFor(context, runtime, "card assign");
+          const live = (actor: AgentRecord): QuotaAgent => {
+            const kind = actor.agent ?? "";
+            const model = options.worktree
+              ? defaultProfileFor(ctx.profiles, kind)?.model
+              : typeof actor.model === "string" ? actor.model : undefined;
+            return { agent: kind, machine: options.worktree ? "local" : machineOfActor(actor), model, session: actor.agent_session };
+          };
+          const original = live(lead);
+          const gate = leadGateFor(ctx.profiles);
+          const roster = new Set(runtime.routing.workspaceTargets(lead.workspace_id).map((target) => target.paneId));
+          const candidateActors = new Map<QuotaAgent, AgentRecord>();
+          if (!options.worktree) {
+            for (const candidate of agents) {
+              if (candidate.pane_id === lead.pane_id || candidate.workspace_id !== lead.workspace_id ||
+                  !roster.has(candidate.pane_id) || candidate.agent_status !== "idle") continue;
+              try {
+                assertAgentAvailable(candidate, runtime);
+                validateAgentTarget(candidate, undefined, runtime.config.allowedWorkspaceIds);
+                candidateActors.set(live(candidate), candidate);
+              } catch { /* This live candidate cannot start a task. */ }
+            }
+          }
+          const leadCandidates = options.worktree
+            ? quotaLeadCandidates(ctx)
+            : [...candidateActors.keys()];
+          const report = await quotaSnapshot(runtime);
+          const plan = evaluateQuotaGate({
+            roles, context: ctx, report, lead: original, leadCandidates,
+            eligibleLead: (agent) => options.worktree
+              ? !gate(agent.agent) && allowedQuotaLead(agent, ctx)
+              : (LEAD_KINDS as readonly string[]).includes(agent.agent) && !gate(agent.agent),
+            ignore: options.ignore,
+          });
+          return {
+            plan, report, originalLead: lead, worktree: options.worktree,
+            replacementLead: plan.lead ? candidateActors.get(plan.lead) : undefined,
+          };
+        },
+        prepareWorktree: async (card, quota) => {
           // 自動撿卡的 worktree 卡：來源只是放 repo 的 workspace，沒有 agent（見 WorktreeSource）。
-          const source = autopickSources.get(card.id);
-          const { workspaceId, lead } = source
+          const source = context.source === "console" && context.routing.userId === AUTOPICK_USER
+            ? autopickSources.get(card.id)
+            : undefined;
+          const { workspaceId, lead: sourceLead } = source
             ? { workspaceId: undefined, lead: sourceLeadRecord(source) }
             : await activeLeadFor(context, runtime);
+          if (!source && quota?.originalLead && !matchesQuotaLead(sourceLead, quota.originalLead))
+            throw new Error("額度檢查後，來源 Lead 已變更，未建立 worktree");
+          const replacement = quota?.plan.actions.find((action) => action.role === "lead" && action.event === "quota_swap");
+          const selected = replacement?.event === "quota_swap" ? replacement.replacement : undefined;
+          const lead = selected ? { ...sourceLead, agent: selected.agent } : sourceLead;
           const manualLeadArgs = (() => {
             if (source) return source.args;
+            if (selected) return leadLaunchArgs(quotaLeadSpec(selected), cardRoleContext(runtime));
             const kind = lead.agent;
             if (!kind || !(LEAD_KINDS as readonly string[]).includes(kind)) return undefined;
             const ctx = cardRoleContext(runtime);
@@ -1517,19 +1575,23 @@ export async function handleCommand(
           return outcome;
         },
         startTask: async (prompt, options) => {
-          const pickedRoles = options.cardId
-            ? autopickSelections.get(options.cardId)?.roles
+          const picked = options.cardId && context.source === "console" && context.routing.userId === AUTOPICK_USER
+            ? autopickSelections.get(options.cardId)
             : undefined;
-          const expectedRoles = pickedRoles ?? options.expectedRoles;
+          const expectedRoles = picked?.roles ?? options.expectedRoles;
           if (
             options.cardId &&
-            (expectedRoles !== undefined ||
-              autopickSelections.has(options.cardId))
+            (expectedRoles !== undefined || options.quota ||
+              picked)
           ) {
             const fresh = new CardStore(join(stateDirectory(), "cards"), {
               maxFileBytes: LEDGER_MAX_FILE_BYTES,
             }).read(options.cardId);
-            if (!fresh.ok || !sameCardRoles(fresh.card.roles, expectedRoles))
+            if (!fresh.ok || !sameCardRoles(fresh.card.roles, expectedRoles) ||
+                (options.expectedQuota && (fresh.card.status !== "ready" ||
+                  fresh.card.quota !== options.expectedQuota.field ||
+                  fresh.card.mode !== options.expectedQuota.mode)) ||
+                (picked?.originalCard && !sameAutopickQuotaCard(fresh.card, picked.originalCard)))
               throw new Error("卡片角色宣告在 preflight 後改變，未啟動任務");
           }
           started = await startTeamTask(
@@ -1538,6 +1600,8 @@ export async function handleCommand(
             context,
             runtime,
             options.cardId,
+            undefined,
+            options.quota,
           );
           return {
             taskId: started.taskId,
@@ -2575,6 +2639,53 @@ export function cardRoleContext(runtime: {
   };
 }
 
+function matchesQuotaLead(live: AgentRecord, expected: AgentRecord): boolean {
+  return live.pane_id === expected.pane_id && live.terminal_id === expected.terminal_id &&
+    live.workspace_id === expected.workspace_id && live.agent === expected.agent && live.model === expected.model &&
+    (!hasAgentSession(expected.agent_session) || sameAgentSession(live.agent_session, expected.agent_session));
+}
+
+function quotaSnapshot(runtime: Runtime) {
+  return collectAgentQuotaWithRemote({
+    profiles: runtime.pool?.profiles ?? runtime.config.agentProfiles,
+    machines: runtime.config.machines,
+    remoteExec: (machine) => {
+      if (runtime.herdr instanceof HerdrHub && runtime.herdr.isDisconnected(machine.id))
+        throw new Error("machine disconnected");
+      return sshRemoteExec(machine);
+    },
+  });
+}
+
+function quotaLeadSpec(agent: QuotaAgent): LeadSpec {
+  return {
+    agent: agent.agent as LeadKind,
+    ...(agent.machine !== "local" ? { machine: agent.machine } : {}),
+    ...(agent.model ? { model: agent.model } : {}),
+    ...(agent.level ? { effort: agent.level } : {}),
+  };
+}
+
+function quotaLeadCandidates(ctx: RoleContext): QuotaAgent[] {
+  return [
+    ...LEAD_KINDS.map((agent) => {
+      const profile = defaultProfileFor(ctx.profiles, agent);
+      return { machine: "local", agent, model: profile?.model, level: profile?.level };
+    }),
+    ...ctx.profiles.map((p) => ({ machine: "local", agent: p.kind, model: p.model, level: p.level })),
+  ];
+}
+
+function allowedQuotaLead(agent: QuotaAgent, ctx: RoleContext): boolean {
+  if (!(LEAD_KINDS as readonly string[]).includes(agent.agent)) return false;
+  try {
+    preflightLead(quotaLeadSpec(agent), ctx);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 async function startTeamTask(
   prompt: string,
   coding: boolean,
@@ -2583,6 +2694,7 @@ async function startTeamTask(
   cardId?: string,
   /** `card resume`：在卡片 worktree 的 workspace 派工（不看也不改呼叫者的路由）。 */
   target?: { workspaceId: string; lead: AgentRecord },
+  quota?: CardQuotaSelection,
 ): Promise<{
   taskId: string;
   lead: AgentRecord;
@@ -2607,8 +2719,9 @@ async function startTeamTask(
         profiles,
       )
     : undefined;
-  const roleSnapshot = effectiveRoles
-    ? preflightRoles(effectiveRoles, cardRoleContext(runtime))
+  const selectedRoles = quota?.plan.roles ?? effectiveRoles;
+  const roleSnapshot = selectedRoles
+    ? preflightRoles(selectedRoles, cardRoleContext(runtime))
     : undefined;
   if (roleSnapshot && !coding) throw new Error("卡片角色指定需要 --coding");
   const workspaceId = target
@@ -2627,8 +2740,10 @@ async function startTeamTask(
   const targets = runtime.routing.workspaceTargets(workspaceId);
   const agents = await runtime.herdr.listAgentsWithWorkspaceNames();
   const activeRoute = target ? undefined : runtime.routing.resolve(context.routing);
-  const leadTarget =
-    activeRoute?.workspaceId === workspaceId && activeRoute.paneId
+  const replacement = quota?.replacementLead;
+  const leadTarget = replacement
+    ? targets.find((member) => member.paneId === replacement.pane_id)
+    : activeRoute?.workspaceId === workspaceId && activeRoute.paneId
       ? activeRoute
       : runtime.routing.workspaceActiveTarget(workspaceId);
   if (!leadTarget?.paneId)
@@ -2639,6 +2754,13 @@ async function startTeamTask(
   const lead = remoteLead?.agent ?? agents.find((agent) => agent.pane_id === leadTarget.paneId);
   if (!lead)
     throw new Error(`Lead pane ${leadTarget.paneId} is stale or unavailable`);
+  const expectedLead = quota?.replacementLead ?? (quota?.worktree ? undefined : quota?.originalLead);
+  if (expectedLead && (!matchesQuotaLead(lead, expectedLead) ||
+      (replacement && lead.agent_status !== "idle")))
+    throw new Error("額度檢查後，Lead 已變更，未啟動任務");
+  if (quota?.worktree && quota.plan.lead &&
+      (lead.agent !== quota.plan.lead.agent || machineOfActor(lead) !== quota.plan.lead.machine))
+    throw new Error("worktree Lead 與額度檢查的 Agent 不符，未啟動任務");
   if (!remoteLead) validateAgentTarget(lead, leadTarget, runtime.config.allowedWorkspaceIds);
   // ISSUE-189：名單中已失效的 Worker 只略過並回報，不讓整個任務失敗；身分不符或未授權仍擋下。
   const staleWorkers: string[] = [];
@@ -2700,11 +2822,7 @@ async function startTeamTask(
   let quotaSummary: string | undefined;
   if (coding) {
     try {
-      quotaSummary = formatQuotaSummary(await collectAgentQuotaWithRemote({
-        remoteExec: sshRemoteExec,
-        profiles: runtime.pool?.profiles ?? runtime.config.agentProfiles,
-        machines: runtime.config.machines,
-      }));
+      quotaSummary = formatQuotaSummary(quota?.report ?? await quotaSnapshot(runtime));
     } catch { /* Optional planning context must never block task start. */ }
   }
   const running = runtime.tasks.run(
@@ -3707,7 +3825,7 @@ const autopickSources = new Map<string, WorktreeSource>();
 const autopickRemoteLeads = new Map<string, { agent: AgentRecord; machine: string; afterTurn(): Promise<void>; cleanup(reason?: RoleCleanupReason): Promise<unknown> }>();
 const autopickSelections = new Map<
   string,
-  { agent: string; leadSelection: "card" | "policy"; roles?: CardRoles }
+  { agent: string; leadSelection: "card" | "policy"; roles?: CardRoles; quota?: CardQuotaSelection; originalCard?: Card }
 >();
 
 /** startAutopick 建立的步驟與回報；`card resume` 的後續（commit／PR／loop）走同一組。 */
@@ -3835,7 +3953,7 @@ function buildAutopickSteps(
     return read.ok ? read.card : undefined;
   };
   return createAutopickSteps({
-      validateJob: (job) => {
+      validateJob: async (job) => {
         const current = readCard(job.card.id);
         const ctx = cardRoleContext(runtime);
         const currentEffective = current
@@ -3851,19 +3969,51 @@ function buildAutopickSteps(
           !job.leadSpec &&
           !current?.leadSpec &&
           !currentEffective &&
+          job.card.mode === "readonly" &&
           current?.lead === job.card.lead
         )
           return;
         if (
           !current ||
           current.status !== "ready" ||
+          current.mode !== job.card.mode ||
           !sameCardRoles(current.roles, job.card.roles) ||
           current.lead !== job.card.lead ||
-          JSON.stringify(current.leadSpec) !== JSON.stringify(job.card.leadSpec)
+          JSON.stringify(current.leadSpec) !== JSON.stringify(job.card.leadSpec) ||
+          current.quota !== job.card.quota
         )
           throw new Error("卡片角色宣告在 preflight 後改變，未啟動 Lead");
         if (job.leadSpec) preflightLead(job.leadSpec, ctx, { mode: job.card.mode });
         if (currentEffective) preflightRoles(currentEffective, ctx);
+        if (current.mode === "readonly") return;
+        const allowed = loadPolicy(join(configDirectory(), "policy.yml")).policy.autopickLead ?? ["claude"];
+        const gate = leadGateFor(ctx.profiles);
+        const lead = { machine: job.leadSpec?.machine ?? "local", agent: job.lead, model: job.leadSpec?.model, level: job.leadSpec?.effort };
+        const report = await quotaSnapshot(runtime);
+        const plan = evaluateQuotaGate({
+          roles: currentEffective, context: ctx, report, lead,
+          leadCandidates: quotaLeadCandidates(ctx),
+          eligibleLead: (agent) => allowed.some((kind) => kind === agent.agent) &&
+            !gate(agent.agent) && allowedQuotaLead(agent, ctx),
+          ignore: current.quota === "ignore",
+        });
+        const store = new CardStore(rootDir, { maxFileBytes: LEDGER_MAX_FILE_BYTES });
+        const fresh = store.read(current.id);
+        if (!fresh.ok || !sameAutopickQuotaCard(fresh.card, current))
+          throw new Error("卡片狀態或角色宣告在額度檢查後改變，未啟動 Lead");
+        rejectQuotaBlock(store, current.id, plan, nowSeconds());
+        recordAutopickPicked(store, current.id);
+        const selection = autopickSelections.get(current.id);
+        if (selection) {
+          selection.quota = { plan, report, worktree: true };
+          selection.originalCard = current;
+          if (plan.lead && plan.lead !== lead) {
+            const replacement = quotaLeadSpec(plan.lead);
+            job.lead = replacement.agent;
+            job.leadSpec = replacement;
+            selection.agent = replacement.agent;
+          }
+        }
       },
       leadArgs: (job) => leadLaunchArgs(job.leadSpec, cardRoleContext(runtime), { mode: job.card.mode }),
       startRemoteLead: async (job) => {
@@ -3932,6 +4082,24 @@ function createIsolatedCommand(runtime: Runtime): (text: string) => Promise<stri
   };
 }
 
+function sameAutopickQuotaCard(card: Card, expected: Card): boolean {
+  return card.status === "ready" &&
+    card.mode === expected.mode &&
+    card.quota === expected.quota &&
+    sameCardRoles(card.roles, expected.roles) &&
+    card.lead === expected.lead &&
+    JSON.stringify(card.leadSpec) === JSON.stringify(expected.leadSpec);
+}
+
+function recordAutopickPicked(store: CardStore, id: string): void {
+  recordRoleSafely(() => store.appendLog(id, [{
+    event: "autopick_picked",
+    time: nowSeconds(),
+    eventId: `picked-${randomBytes(12).toString("hex")}`,
+    text: "bridge 已撿起卡片",
+  }]));
+}
+
 function startAutopick(runtime: Runtime): () => void {
   const rootDir = join(stateDirectory(), "cards");
   let output: string[] = [];
@@ -3961,7 +4129,7 @@ function startAutopick(runtime: Runtime): () => void {
     autopickSelections.delete(result.cardId);
     autopickSources.delete(result.cardId);
     autopickRemoteLeads.delete(result.cardId);
-    if (result.outcome === "reached") return;
+    if (result.outcome === "reached" || result.quotaBlocked) return;
     const logged = new CardStore(rootDir, { maxFileBytes: LEDGER_MAX_FILE_BYTES }).recordEvent(result.cardId, {
       event: "failed",
       code:
@@ -4088,17 +4256,8 @@ function startAutopick(runtime: Runtime): () => void {
         leadSelection: job.leadSelection ?? "policy",
         ...(job.card.roles ? { roles: structuredClone(job.card.roles) } : {}),
       });
-      new CardStore(rootDir, { maxFileBytes: LEDGER_MAX_FILE_BYTES }).appendLog(
-        job.card.id,
-        [
-          {
-            event: "autopick_picked",
-            time: nowSeconds(),
-            eventId: `picked-${randomBytes(12).toString("hex")}`,
-            text: "bridge 已撿起卡片",
-          },
-        ],
-      );
+      if (job.card.mode === "readonly")
+        recordAutopickPicked(new CardStore(rootDir, { maxFileBytes: LEDGER_MAX_FILE_BYTES }), job.card.id);
     },
     onReport: report,
     onError: (error) => console.error(`自動撿卡失敗：${safeError(error)}`),
@@ -5563,7 +5722,7 @@ function helpText(prefix: string): string {
     `\`${prefix} team ask [--coding] <prompt>\` — 建立持久化任務，由 Lead 動態分工；--coding 才啟用本機 Git 驗收`,
     `\`${prefix} team questions <task-id>\` / \`${prefix} team reply <task-id> <question-id> <answer>\` — 指定問題回答`,
     `\`${prefix} team status [task-id]\` / \`${prefix} team cancel <task-id>\` — 查看／取消任務`,
-    `\`${prefix} card list [status]\` / \`${prefix} card show <id>\` — 查看營運卡片；\`card import\`（附上 .md 檔）匯入為 draft；\`card assign <id> [--coding]\` 把 ready 的卡片交給目前 workspace 的 Team（同 \`team ask\`）；任務還在跑卻刪了卡片時用 \`card recreate <id>\` 重建；\`card assign <id> --worktree\` 在隔離的 worktree 做，完成後 \`card cleanup <id>\` 清掉（\`card cleanup --stale\` 整理目錄已不存在的舊紀錄）；\`card policy [專案]\` 查看專案政策（唯讀）；\`card pr <id>\` 把 done 卡片的分支 push 並開 PR（需專案政策 L1 以上）；\`card review <id> [--agent <種類>]\` 對開著的 PR 開新 pane 讓另一個 Agent 做獨立 review（結果寫進卡片，用完關閉 pane）；\`card fix <id> [--agent <種類>]\` 把 review 的 open findings 交給新開 pane 的新作者修一圈（不 push；總上限 3 次 review）；\`card loop <id> [--agent <種類>] [--fix-agent <種類>]\` 自動跑 review → fix → push → review 直到通過或需要人（bridge 自己 push 這張卡的分支到既有 PR），\`card loop stop <id>\` 要求停止；\`card merge <id> [--method squash|merge|rebase]\` 合併卡片開著的 PR（只有專案政策 L2、review 通過且 head 一致、CI 全綠、沒有敏感路徑才會合併，不成立就列出原因）`,
+    `\`${prefix} card list [status]\` / \`${prefix} card show <id>\` — 查看營運卡片；\`card import\`（附上 .md 檔）匯入為 draft；\`card assign <id> [--coding] [--ignore-quota]\` 把 ready 的卡片交給目前 workspace 的 Team（同 \`team ask\`）；任務還在跑卻刪了卡片時用 \`card recreate <id>\` 重建；\`card assign <id> --worktree\` 在隔離的 worktree 做，完成後 \`card cleanup <id>\` 清掉（\`card cleanup --stale\` 整理目錄已不存在的舊紀錄）；\`card policy [專案]\` 查看專案政策（唯讀）；\`card pr <id>\` 把 done 卡片的分支 push 並開 PR（需專案政策 L1 以上）；\`card review <id> [--agent <種類>]\` 對開著的 PR 開新 pane 讓另一個 Agent 做獨立 review（結果寫進卡片，用完關閉 pane）；\`card fix <id> [--agent <種類>]\` 把 review 的 open findings 交給新開 pane 的新作者修一圈（不 push；總上限 3 次 review）；\`card loop <id> [--agent <種類>] [--fix-agent <種類>]\` 自動跑 review → fix → push → review 直到通過或需要人（bridge 自己 push 這張卡的分支到既有 PR），\`card loop stop <id>\` 要求停止；\`card merge <id> [--method squash|merge|rebase]\` 合併卡片開著的 PR（只有專案政策 L2、review 通過且 head 一致、CI 全綠、沒有敏感路徑才會合併，不成立就列出原因）`,
     `\`${prefix} usage [pane-or-profile-id]\` — 被動讀取 CLI usage；unknown 顯示原因`,
     `\`${prefix} quota report <pane> <available|limited|exhausted|unknown> <budget-group> [valid-seconds]\` — 明確額度回報；quota status 查詢`,
     `\`${prefix} failover arm <source> <candidate1,candidate2> <goal>\` → \`failover run <id> confirm-source-stopped\` — 確認停止後自動選擇候選並驗證切換；status/cancel 可查詢／取消`,
@@ -5623,7 +5782,7 @@ function consoleHelpText(): string {
     "team reply <task-id> <question-id> <answer> — 回答指定問題",
     "team cancel <task-id> — 停止任務派送並取消仍 active 的工作",
     "card list [status] | card show <id> | card import <本機 .md 路徑> [--slug <名稱>] — 營運卡片（匯入為 draft）",
-    "card assign <id> [--coding] — 把 ready 的卡片交給目前 workspace 的 Team（同 team ask）",
+    "card assign <id> [--coding] [--ignore-quota] — 把 ready 的卡片交給目前 workspace 的 Team（同 team ask）",
     "card assign <id> --worktree [--coding] — 先在目前 Agent 所在 repo 建立隔離 worktree（分支 card/<id>）並啟動同種 Agent，再指派",
     "card cleanup <id> — 移除卡片的 worktree（有未提交修改就保留；不刪分支、不強制）",
     "card cleanup --stale [--confirm] — 列出目錄已不存在的 worktree 紀錄；--confirm 才標成已移除（只改索引）",

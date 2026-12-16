@@ -1149,6 +1149,16 @@ PR B 單獨驗證（2026-12-10，本機 macOS，以 `5891983` 為基礎）：`sr
 
 **待驗收：**尚未部署或重啟 bridge，部署後的 coding Lead 規劃摘要與同期 CLI 快照尚未完成對照驗收，既有任務與舊訊息不補送。部署後用一張 coding 卡確認規劃提示與同期 CLI 快照一致。
 
+### 2026-12-16 更新：coding 卡片開始前的額度守門
+
+`REQ-20261216-quota-gate`，**已修正、待驗收**。舊版在手動指派及 autopick 都會啟動指定低額度 Agent 的 ready 卡，因額度只供規劃。兩入口現依 SPEC 換派、阻擋通知或放行。
+
+限制包括 coding 的 `autopick_picked` 延至額度檢查通過後記錄、兩入口未傳 `authorSessions`（仍由派工及驗收守門），以及 agy 合併家族視窗（`REQ-20261216-agy-quota-per-family`）。
+
+2026-12-16 本機 macOS 的額度專項測試 11 項通過，typecheck、lint、build 皆通過。`npm test` 共 2,883 項，2,882 通過、0 失敗、1 項 Linux 專用測試跳過。
+
+尚未部署或重啟 bridge，執行中版本未實機驗收，舊訊息不補送。下一步在沙盒以低額度分別測手動與 autopick 的換派、阻擋、放行，核對啟動角色與 Discord／Herdr 通知。
+
 ## ISSUE-245：唯讀卡以本機 agy 當 Lead 時，卡在來源 repo 的資料夾信任提示
 
 2026-12-08。狀態：**待調查**（發生 1 次、已重現；設定層已繞過，程式未修）。

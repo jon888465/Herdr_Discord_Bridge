@@ -576,3 +576,5 @@ def cache_quota(kind, data):
             except OSError:
                 pass
 ```
+
+Coding cards check Lead and role quota at launch. See the [20% quota gate](SPEC.md#pre-start-quota-gate) for reassignment and overrides.

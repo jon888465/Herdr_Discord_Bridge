@@ -562,3 +562,5 @@ def cache_quota(kind, data):
             except OSError:
                 pass
 ```
+
+Coding 卡片啟動前會檢查 Lead 與角色額度。20% 門檻與放行方式見 [卡片開始前的額度守門](SPEC.md#pre-start-quota-gate)。
