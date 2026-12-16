@@ -3,6 +3,8 @@ import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import type { AgentProfile } from "./agent-pool.js";
 import type { MachineConfig } from "./machines.js";
+import type { RemoteExec } from "./remote-checkout.js";
+import { remoteQuotaCommand } from "./agent-quota-remote.js";
 
 interface QuotaWindow {
   name: string;
@@ -22,6 +24,7 @@ interface Observation {
 }
 
 interface Entry extends Observation {
+  possiblySharedWith?: string[];
   machine: string;
   kind: string;
   profiles: string[];
@@ -379,6 +382,132 @@ export function collectAgentQuota(options: Options = {}): QuotaReport {
   return { generatedAt, entries };
 }
 
+const REMOTE_FAILURE = "remote quota read failed";
+
+async function remoteCodexQuota(
+  exec: RemoteExec,
+  now: number,
+): Promise<Observation> {
+  try {
+    const { code, stdout } = await exec([...remoteQuotaCommand], 5000);
+    if (code !== 0 || Buffer.byteLength(stdout) > 4096)
+      return unknown(REMOTE_FAILURE);
+    const output: unknown = JSON.parse(stdout);
+    if (!output || typeof output !== "object" || Array.isArray(output))
+      return unknown(REMOTE_FAILURE);
+    const event = record(output);
+    if (Object.keys(event).length === 0) return unknown("no rollout quota");
+    if (
+      Object.keys(event).some(
+        (key) => key !== "timestamp" && key !== "rate_limits",
+      )
+    )
+      return unknown(REMOTE_FAILURE);
+    const at =
+      typeof event.timestamp === "string" ? Date.parse(event.timestamp) : NaN;
+    const limits = record(event.rate_limits);
+    const windows: QuotaWindow[] = [];
+    for (const [key, value] of Object.entries(limits)) {
+      if (key !== "primary" && key !== "secondary")
+        return unknown(REMOTE_FAILURE);
+      const raw = record(value);
+      if (
+        Object.keys(raw).some(
+          (field) =>
+            field !== "used_percent" &&
+            field !== "window_minutes" &&
+            field !== "resets_at",
+        )
+      )
+        return unknown(REMOTE_FAILURE);
+      const { used_percent, window_minutes, resets_at } = raw;
+      if (
+        !finite(used_percent) ||
+        !finite(window_minutes) ||
+        window_minutes <= 0 ||
+        (Object.hasOwn(raw, "resets_at") && !finite(resets_at))
+      )
+        return unknown(REMOTE_FAILURE);
+      const name =
+        window_minutes === 300
+          ? "5h"
+          : window_minutes === 10080
+            ? "weekly"
+            : key;
+      windows.push(
+        windowOf(name, window_minutes, used_percent, resets_at, at, now),
+      );
+    }
+    if (!finite(at) || event.rate_limits !== limits || !windows.length)
+      return unknown(REMOTE_FAILURE);
+    if (at > now) return unknown("no rollout quota");
+    return observation("codex-rollout", at, windows);
+  } catch {
+    return unknown(REMOTE_FAILURE);
+  }
+}
+
+export function quotaWindowsPossiblyShared(
+  a: QuotaWindow,
+  b: QuotaWindow,
+): boolean {
+  return (
+    a.name === b.name &&
+    a.windowMinutes === b.windowMinutes &&
+    !a.stale &&
+    !b.stale &&
+    a.resetsAt !== null &&
+    b.resetsAt !== null &&
+    a.usedPercent !== null &&
+    b.usedPercent !== null &&
+    Math.abs(Date.parse(a.resetsAt) - Date.parse(b.resetsAt)) <= 5000 &&
+    Math.abs(a.usedPercent - b.usedPercent) <= 3 + 1e-12
+  );
+}
+
+export async function collectAgentQuotaWithRemote(
+  options: Options & {
+    remoteExec?: (machine: MachineConfig) => RemoteExec;
+  } = {},
+): Promise<QuotaReport> {
+  const report = collectAgentQuota(options);
+  const remoteExec = options.remoteExec;
+  if (remoteExec) {
+    await Promise.all(
+      report.entries.map(async (entry) => {
+        const machine = options.machines?.find((m) => m.id === entry.machine);
+        if (entry.machine === "local" || !machine?.cardReview) return;
+        let data = unknown("no remote passive quota source");
+        if (entry.kind === "codex") {
+          try {
+            data = await remoteCodexQuota(
+              remoteExec(machine),
+              Date.parse(report.generatedAt),
+            );
+          } catch {
+            data = unknown(REMOTE_FAILURE);
+          }
+        }
+        Object.assign(entry, data);
+        if (!data.reason) delete entry.reason;
+      }),
+    );
+  }
+  for (const a of report.entries) {
+    const peers = report.entries.filter(
+      (b) =>
+        a !== b &&
+        a.kind === b.kind &&
+        a.windows.some((x) =>
+          b.windows.some((y) => quotaWindowsPossiblyShared(x, y)),
+        ),
+    );
+    if (peers.length)
+      a.possiblySharedWith = [...new Set(peers.map((b) => b.machine))];
+  }
+  return report;
+}
+
 const advice =
   "Avoid assignments with large expected usage on Agents with low remaining quota; unknown does not mean insufficient.";
 export function formatQuotaSummary(report: QuotaReport): string {
@@ -395,7 +524,10 @@ export function formatQuotaSummary(report: QuotaReport): string {
         : `${entry.status} (${entry.reason})`;
     for (const id of entry.profiles.length ? entry.profiles : [""]) {
       const profile = id ? ` [${id}]` : "";
-      const line = `- ${entry.machine} ${entry.kind}${profile}: ${value}${entry.dataAt ? " · data " + entry.dataAt : ""}`;
+      const shared = entry.possiblySharedWith
+        ? ` · 可能共用額度: ${entry.possiblySharedWith.join(", ")}`
+        : "";
+      const line = `- ${entry.machine} ${entry.kind}${profile}: ${value}${entry.dataAt ? " · data " + entry.dataAt : ""}${shared}`;
       if (
         lines.length >= 38 ||
         lines.join("\n").length + line.length + advice.length + 40 > 4000

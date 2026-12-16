@@ -1008,9 +1008,9 @@ PR B 單獨驗證（2026-12-10，本機 macOS，以 `5891983` 為基礎）：`sr
 
 ## ISSUE-246：規劃 coding 角色時看不到候選 Agent 的剩餘額度
 
-更新日期：2026-12-08。狀態：**已修正、待驗收**。卡片：`REQ-20261208-agent-quota-script`。
+更新日期：2026-12-16。狀態：**已修正、待驗收**。初版卡片：`REQ-20261208-agent-quota-script`。
 
-**2026-12-11 使用觀察：**額度摘要只給 Lead 參考，卡片 `roles` 指定的 Agent 額度低時照樣開始；`REQ-20261211-issue253-agy-cold-start` 因此跑到一半改派。當時本機 claude、agy 與所有遠端 machine 都是 `unknown`；用 ssh 讀 codex-pod 的 rollout，5h 重置時間與本機 codex 相同到秒，推定共用帳號（未另行確認）。後續卡：`REQ-20261211-quota-aware-roles`（draft）。
+**2026-12-11 使用觀察：**額度摘要只給 Lead 參考，卡片 `roles` 指定的 Agent 額度低時照樣開始；`REQ-20261211-issue253-agy-cold-start` 因此跑到一半改派。當時本機 claude、agy 與所有遠端 machine 都是 `unknown`；用 ssh 讀 codex-pod 的 rollout，5h 重置時間與本機 codex 相同到秒，推定共用帳號（未另行確認）。後續卡：`REQ-20261211-quota-aware-roles`，見下方 2026-12-16 更新。
 
 症狀與根因：原本的 `usage` 解析 pane 畫面，`quota status` 顯示操作者回報；coding 規劃提示沒有各候選的被動額度快照。可在舊版開 coding 任務查看規劃提示重現。期望能辨識資料時間、過期與未知，交由 Lead 衡量預計用量。
 
@@ -1025,7 +1025,7 @@ PR B 單獨驗證（2026-12-10，本機 macOS，以 `5891983` 為基礎）：`sr
 | agy | 在 CLI cache 目錄未找到可辨識的額度快取，未檢查 sqlite／pb 內容。 | statusline 讀取 quota buckets 的 remaining_fraction／remaining_amount、reset_in_seconds 和 disabled。選用快取使用 capture time 推算 reset，只有絕對量時百分比為 null。真實快取待驗證。 | unknown，包括已設定 statusline 的機器，尚未讀取快取。 |
 | pi | 設定、模型目錄及最近 20 個 session 的抽查未見 provider 剩餘額度。 | 本機 LM Studio 依 provider 參數或模型前綴判別，標 not-applicable；其他 provider 為 unknown。 | unknown，未驗證 provider 是否有可被動讀取的來源。 |
 
-修正範圍：唯讀 CLI 輸出每台 machine 與 kind 的快照，pi 依 profile 分列。缺少選用快取時，預期只有本機 Codex 顯示數字。遠端候選一律註明 `remote reading not implemented`。快照僅供 coding Lead 規劃參考，bridge 繼續沿用既有派工規則。使用方式及快取寫法見兩份 README，欄位契約與讀取上限見 SPEC.md 的 Agent quota snapshot。
+2026-12-08 初版修正範圍：唯讀 CLI 輸出每台 machine 與 kind 的快照，pi 依 profile 分列。缺少選用快取時，預期只有本機 Codex 顯示數字。遠端候選一律註明 `remote reading not implemented`。快照僅供 coding Lead 規劃參考，bridge 繼續沿用既有派工規則。使用方式及快取寫法見兩份 README，欄位契約與讀取上限見 SPEC.md 的 Agent quota snapshot。
 
 **人工規劃建議（僅文件，尚未校準）**：5 小時剩餘低於 25% 或每週剩餘低於 15% 時，避免大型指派；任一視窗低於 10% 時，盡量避免指派。只參考仍有效的數字，未知不代表不足。
 
@@ -1035,7 +1035,17 @@ PR B 單獨驗證（2026-12-10，本機 macOS，以 `5891983` 為基礎）：`sr
 
 **遠端 verify 與人工收尾（2026-12-08）：**task 內的 verify 派到 codex-pod，完整 `npm test` 有 38 項與本次無關的失敗（改動前的 main 也一樣；pod CPU 上限 1 顆、`run.sh` 測試的 `require is not defined` 等，另開唯讀調查卡 `REQ-20261208-pod-require-error`），task 以「no successful verification」結束。依使用者決定改在本機收尾：本機 `npm test` 2,586 項、2,585 通過、0 失敗、1 略過；暫時停用資料年齡的 stale 判斷時 `agent-quota` 測試 1 項失敗，還原後通過；本機實跑 `scripts/herdr-agent-quota` 讀到本機 Codex 的 5h／weekly 剩餘量，其餘為 unknown 或 not-applicable。
 
-**待驗收與交接**：尚未部署或重啟 bridge，執行中版本未驗收，既有任務與舊訊息不補送。合併涉及 scripts/，由 repo 擁有者處理。部署後先在同一時段執行 CLI 並對照 Codex 畫面，再用一張 coding 卡確認 Lead 提示。Claude／agy 需由使用者套用快取後對照實際 statusline。遠端讀取與 pi provider 證據待另卡調查。
+**待驗收與交接**：尚未部署或重啟 bridge，執行中版本未驗收，既有任務與舊訊息不補送。合併涉及 scripts/，由 repo 擁有者處理。部署後先在同一時段執行 CLI 並對照 Codex 畫面，再用一張 coding 卡確認 Lead 提示。Claude／agy 需由使用者套用快取後對照實際 statusline。遠端讀取的交接以 2026-12-16 更新為準。pi provider 證據仍待另卡調查。
+
+### 2026-12-16 更新：遠端 Codex 快照與共用額度提示
+
+狀態：**已修正、待驗收**。舊版以 `scripts/herdr-agent-quota` 或 coding Lead 規劃摘要重現，遠端候選一律為 `unknown`。根因是 CLI 與規劃摘要只接同步本機 reader。新版透過既有 SSH 對 `cardReview` 開放的遠端 Codex 唯讀取樣，缺少被動來源的遠端種類仍顯示 `unknown`。同種類的有效視窗按名稱與長度比較，重置相差最多 5 秒、用量相差最多 3 個百分點時提示可能共用額度。開始前檢查與換人另由 `REQ-20261216-quota-gate` 追蹤。
+
+**自動化驗證（2026-12-16，本機 macOS）：**首次 `npm test` 有 1 項失敗。TypeScript 編譯未移除先前的 `dist/test/quota-gate.test.js`，測試啟動器仍載入它，導致匯入已移除的函式時失敗。已清除該測試與 quota gate 的舊編譯產物。原始碼的本機 build 與重跑的 `npm test` 均通過，2,872 項中 2,871 通過、0 失敗、1 跳過。額度相關的 12 項測試另行執行也全數通過。`npm run typecheck` 與 `npm run lint` 通過。
+
+**遠端實測（2026-12-16）：**用 `scripts/herdr-agent-quota` 實測一次，讀到遠端 Codex 額度。5h 剩 100%，重置於 2026-12-14 06:54:44 UTC，早於實測日，讀取時已過期（stale），不可作為當前額度。weekly 為有效視窗，剩 100%，重置於 2026-12-20 11:13:49 UTC。
+
+**待驗收：**尚未部署或重啟 bridge，部署後的 coding Lead 規劃摘要與同期 CLI 快照尚未完成對照驗收，既有任務與舊訊息不補送。部署後用一張 coding 卡確認規劃提示與同期 CLI 快照一致。
 
 ## ISSUE-245：唯讀卡以本機 agy 當 Lead 時，卡在來源 repo 的資料夾信任提示
 

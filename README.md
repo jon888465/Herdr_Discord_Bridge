@@ -525,7 +525,7 @@ merge/restart. Unit tests do not establish live acceptance.
 
 ## Read remaining Agent quota
 
-After `npm run build`, run `scripts/herdr-agent-quota` for a read-only JSON snapshot. The script loads the bridge config (including the Herdr plugin fallback) and sends no requests. Without opt-in caches only local Codex is expected to show numbers. Check the data time and each window’s `stale` flag. Local LM Studio pi profiles show `not-applicable`; other pi providers and remote machines show `unknown`. Coding Leads receive a bounded summary when planning.
+After `npm run build`, run `scripts/herdr-agent-quota` for a read-only JSON snapshot. It reads local quota sources and uses SSH with Python 3 for remote Codex candidates enabled by `cardReview`. Other remote kinds show `unknown`. Check `dataAt` and each window’s `stale` flag. Matching reset times and usage can indicate possibly shared quota. Coding Leads receive a bounded summary.
 
 **Optional statusline cache.** Add this function to your own Python statusline. After parsing stdin into `data`, call `cache_quota("claude", data)` or `cache_quota("agy", data)`, then render your existing statusline normally. It silently skips failures and atomically replaces `~/.claude/quota-cache.json` or `~/.gemini/antigravity-cli/quota-cache.json` (0600) with capture time and quota fields. Updates require an Agent supplying quota. The repository never edits Agent settings.
 

@@ -2,7 +2,8 @@ import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { configFilePath, loadConfig, type Config } from "./config.js";
-import { collectAgentQuota } from "./agent-quota.js";
+import { collectAgentQuotaWithRemote } from "./agent-quota.js";
+import { sshRemoteExec } from "./remote-checkout.js";
 
 let config: Partial<Config> = {};
 try {
@@ -23,7 +24,8 @@ try {
 }
 console.log(
   JSON.stringify(
-    collectAgentQuota({
+    await collectAgentQuotaWithRemote({
+      remoteExec: sshRemoteExec,
       profiles: config.agentProfiles,
       machines: config.machines,
     }),

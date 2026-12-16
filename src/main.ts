@@ -1,4 +1,4 @@
-import { collectAgentQuota, formatQuotaSummary } from "./agent-quota.js";
+import { collectAgentQuotaWithRemote, formatQuotaSummary } from "./agent-quota.js";
 import {
   machineBusyReason,
   remoteRoleWork,
@@ -154,7 +154,7 @@ import { resolveCardAuthor } from "./card-author.js";
 import { CardFixerStore } from "./card-fixers.js";
 import { localWorkspacePort } from "./card-workspace.js";
 import { reviewCardPullRequest } from "./card-review-wiring.js";
-import { RemoteFailure, remoteReviewDeps, type RemoteReviewDeps } from "./remote-checkout.js";
+import { RemoteFailure, remoteReviewDeps, sshRemoteExec, type RemoteReviewDeps } from "./remote-checkout.js";
 import { sshRemoteFetch } from "./remote-write-result.js";
 import type { RemoteRoleDeps } from "./remote-snapshot.js";
 import { startRemoteRole } from "./remote-snapshot.js";
@@ -2700,7 +2700,8 @@ async function startTeamTask(
   let quotaSummary: string | undefined;
   if (coding) {
     try {
-      quotaSummary = formatQuotaSummary(collectAgentQuota({
+      quotaSummary = formatQuotaSummary(await collectAgentQuotaWithRemote({
+        remoteExec: sshRemoteExec,
         profiles: runtime.pool?.profiles ?? runtime.config.agentProfiles,
         machines: runtime.config.machines,
       }));

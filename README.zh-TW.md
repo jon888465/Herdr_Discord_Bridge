@@ -511,7 +511,7 @@ machine、agent、已知 model 與各維度來源。完整契約、重試語意�
 
 ## 查詢 Agent 剩餘額度
 
-執行 `npm run build` 後，用 `scripts/herdr-agent-quota` 輸出唯讀 JSON 快照。指令沿用 bridge 設定與 Herdr plugin 備援位置，不送出請求。未啟用選用快取時，預期只有本機 Codex 有數字。請查看資料時間與各視窗的 `stale`。本機 LM Studio pi profile 顯示 `not-applicable`，其餘 pi provider 與遠端候選顯示 `unknown`。coding Lead 會在規劃時收到摘要。
+執行 `npm run build` 後，用 `scripts/herdr-agent-quota` 輸出唯讀 JSON 快照。指令讀取本機資料，並透過 SSH 與 Python 3 查詢由 `cardReview` 開放的遠端 Codex；其他遠端種類顯示 `unknown`。請查看資料時間與各視窗的 `stale`。重置時間與用量接近時會提示可能共用額度。coding Lead 會在規劃時收到有上限的摘要。
 
 **選用 statusline 快取。** 自行維護 Python statusline 時，可加入下列函式，在解析 stdin 為 `data` 後呼叫 `cache_quota("claude", data)` 或 `cache_quota("agy", data)`，保留原有顯示與 stdout。函式只寫擷取時間與額度欄位，在同目錄建立 0600 暫存檔後原子取代 `~/.claude/quota-cache.json` 或 `~/.gemini/antigravity-cli/quota-cache.json`。Agent 提供額度才更新，寫入失敗不影響顯示。由使用者自行套用，repo 不修改 Agent 設定。
 
