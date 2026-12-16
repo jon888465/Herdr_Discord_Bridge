@@ -1507,7 +1507,7 @@ export async function handleCommand(
               callerWorkspaceId: runtime.routing.resolve(context.routing)?.workspaceId,
             },
           );
-          launchResumeContinuation(outcome);
+          launchResumeContinuation(runtime, outcome);
           return outcome;
         },
         startTask: async (prompt, options) => {
@@ -3774,15 +3774,17 @@ function resumeDepsFor(
 }
 
 /** 接續的 task 啟動後，背景依專案等級走 commit／PR／loop；失敗記 autopick_stopped／autopick_failed。 */
-function launchResumeContinuation(outcome: ResumeOutcome): void {
+function launchResumeContinuation(runtime: Runtime, outcome: ResumeOutcome): void {
   const rootDir = join(stateDirectory(), "cards");
-  const steps = autopickSteps;
-  if (!steps || continuingCards.has(outcome.cardId)) return;
-  const read = new CardStore(rootDir).read(outcome.cardId);
-  if (!read.ok) return;
+  if (!autopickSteps || continuingCards.has(outcome.cardId)) return;
   continuingCards.add(outcome.cardId);
   void (async () => {
     try {
+      const read = new CardStore(rootDir, { maxFileBytes: LEDGER_MAX_FILE_BYTES }).read(
+        outcome.cardId,
+      );
+      if (!read.ok) throw new Error(`讀卡失敗：${read.error}`);
+      const steps = buildAutopickSteps(runtime, createIsolatedCommand(runtime));
       autopickReport?.(
         await continueAfterCodingTask(
           {
@@ -3796,67 +3798,36 @@ function launchResumeContinuation(outcome: ResumeOutcome): void {
         ),
       );
     } catch (error) {
-      console.error(`card resume 後續失敗：${safeError(error)}`);
+      const reason = safeError(error);
+      console.error(`card resume 後續失敗：${reason}`);
+      const logged = new CardStore(rootDir, { maxFileBytes: LEDGER_MAX_FILE_BYTES }).recordEvent(
+        outcome.cardId,
+        {
+          event: "failed",
+          code: "autopick_failed",
+          reason: `resume：${reason}`.slice(0, 200),
+          time: new Date().toISOString().replace(/\.\d{3}Z$/, "Z"),
+          eventId: `autopick-resume-${Date.now()}`,
+        },
+      );
+      if (!logged.ok) console.error(`card resume：卡片紀錄失敗（${outcome.cardId}）：${logged.error}`);
     } finally {
       continuingCards.delete(outcome.cardId);
     }
   })();
 }
 
-function startAutopick(runtime: Runtime): () => void {
+/** 每次呼叫帶入獨立的 command（各自的 output 與 context），避免多個流程共用可變狀態。 */
+function buildAutopickSteps(
+  runtime: Runtime,
+  command: (text: string) => Promise<string>,
+): AutopickSteps {
   const rootDir = join(stateDirectory(), "cards");
-  let output: string[] = [];
-  const context = createConsoleContext(
-    (text) => output.push(text),
-    AUTOPICK_USER,
-  );
-  const command = async (text: string): Promise<string> => {
-    const [name, ...args] = text.split(" ");
-    output = [];
-    await handleCommand(name, args, context, runtime);
-    return output.join("\n");
-  };
   const readCard = (id: string) => {
     const read = new CardStore(rootDir).read(id);
     return read.ok ? read.card : undefined;
   };
-  const report = (result: AutopickReport): void => {
-    const summary = `自動撿卡 ${result.cardId}（${result.project}，${result.level}）：${
-      result.outcome === "reached"
-        ? `完成到 ${result.lastStep}`
-        : `${result.outcome === "stopped" ? "停下來等人" : "失敗"}，停在 ${result.lastStep}：${result.reason ?? ""}`
-    }`;
-    console.log(summary);
-    autopickSelections.delete(result.cardId);
-    autopickSources.delete(result.cardId);
-    autopickRemoteLeads.delete(result.cardId);
-    if (result.outcome === "reached") return;
-    const logged = new CardStore(rootDir).recordEvent(result.cardId, {
-      event: "failed",
-      code:
-        result.outcome === "stopped" ? "autopick_stopped" : "autopick_failed",
-      reason:
-        result.lastStep === "loop"
-          ? `loop：${Array.from(result.reason ?? "")
-              .slice(0, 194)
-              .join("")}`
-          : `${result.lastStep}：${result.reason ?? ""}`.slice(0, 200),
-      time: new Date().toISOString().replace(/\.\d{3}Z$/, "Z"),
-      eventId: `autopick-${result.lastStep}-${Date.now()}`,
-    });
-    if (!logged.ok)
-      console.error(
-        `自動撿卡：卡片紀錄失敗（${result.cardId}）：${logged.error}`,
-      );
-  };
-  autopickReport = report;
-  const picker = createAutopicker({
-    policy: () => loadPolicy(join(configDirectory(), "policy.yml")),
-    readyCards: () => {
-      const listed = new CardStore(rootDir).list();
-      return listed.cards.map((item) => item.card);
-    },
-    steps: (autopickSteps = createAutopickSteps({
+  return createAutopickSteps({
       validateJob: (job) => {
         const current = readCard(job.card.id);
         const ctx = cardRoleContext(runtime);
@@ -3940,7 +3911,74 @@ function startAutopick(runtime: Runtime): () => void {
       allowedWorkspaceIds: runtime.config.allowedWorkspaceIds,
       sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
       now: () => Date.now(),
-    })),
+  });
+}
+
+function createIsolatedCommand(runtime: Runtime): (text: string) => Promise<string> {
+  let output: string[] = [];
+  const context = createConsoleContext((text) => output.push(text), AUTOPICK_USER);
+  return async (text) => {
+    const [name, ...args] = text.split(" ");
+    output = [];
+    await handleCommand(name, args, context, runtime);
+    return output.join("\n");
+  };
+}
+
+function startAutopick(runtime: Runtime): () => void {
+  const rootDir = join(stateDirectory(), "cards");
+  let output: string[] = [];
+  const context = createConsoleContext(
+    (text) => output.push(text),
+    AUTOPICK_USER,
+  );
+  const command = async (text: string): Promise<string> => {
+    const [name, ...args] = text.split(" ");
+    output = [];
+    await handleCommand(name, args, context, runtime);
+    return output.join("\n");
+  };
+  const readCard = (id: string) => {
+    const read = new CardStore(rootDir).read(id);
+    return read.ok ? read.card : undefined;
+  };
+  const report = (result: AutopickReport): void => {
+    const summary = `自動撿卡 ${result.cardId}（${result.project}，${result.level}）：${
+      result.outcome === "reached"
+        ? `完成到 ${result.lastStep}`
+        : `${result.outcome === "stopped" ? "停下來等人" : "失敗"}，停在 ${result.lastStep}：${result.reason ?? ""}`
+    }`;
+    console.log(summary);
+    autopickSelections.delete(result.cardId);
+    autopickSources.delete(result.cardId);
+    autopickRemoteLeads.delete(result.cardId);
+    if (result.outcome === "reached") return;
+    const logged = new CardStore(rootDir).recordEvent(result.cardId, {
+      event: "failed",
+      code:
+        result.outcome === "stopped" ? "autopick_stopped" : "autopick_failed",
+      reason:
+        result.lastStep === "loop"
+          ? `loop：${Array.from(result.reason ?? "")
+              .slice(0, 194)
+              .join("")}`
+          : `${result.lastStep}：${result.reason ?? ""}`.slice(0, 200),
+      time: new Date().toISOString().replace(/\.\d{3}Z$/, "Z"),
+      eventId: `autopick-${result.lastStep}-${Date.now()}`,
+    });
+    if (!logged.ok)
+      console.error(
+        `自動撿卡：卡片紀錄失敗（${result.cardId}）：${logged.error}`,
+      );
+  };
+  autopickReport = report;
+  const picker = createAutopicker({
+    policy: () => loadPolicy(join(configDirectory(), "policy.yml")),
+    readyCards: () => {
+      const listed = new CardStore(rootDir).list();
+      return listed.cards.map((item) => item.card);
+    },
+    steps: (autopickSteps = buildAutopickSteps(runtime, command)),
     defaults: {
       ...(runtime.config.cardDefaults?.lead
         ? { defaultLead: runtime.config.cardDefaults.lead }
