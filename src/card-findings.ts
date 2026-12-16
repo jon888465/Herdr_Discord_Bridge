@@ -1,7 +1,7 @@
 // 營運卡片內文的「Review 發現」區塊（追蹤清單 F8，ADR-0002 決定 12）：reviewer 發現的問題清單。
 //
 // 這是決定 9／11「bridge 不把 Agent 的自由文字寫進卡片」的一個**有界例外**：每筆只有結構化欄位加一行
-// 最多 200 字的摘要，摘要過機敏檢查，命中就整段改成固定訊息；不收程式碼片段與長篇說明。
+// 最多 400 字的摘要，摘要過機敏檢查，命中就整段改成固定訊息；不收程式碼片段與長篇說明。
 // 區塊由 bridge 管理（人加的行會保留）；和流程紀錄不同，它是「更新」而不是「只追加」（狀態會往前走），
 // 而且不輪替——findings 是待辦，不能被移到旁檔。
 //
@@ -22,7 +22,7 @@ export const STATUSES = ["open", "fixed", "resolved", "dismissed"] as const;
 export const VERDICTS = ["pass", "changes_requested", "inconclusive"] as const;
 export const MAX_FINDINGS = 100;
 export const MAX_BATCH_FINDINGS = 30;
-export const MAX_SUMMARY_CHARS = 200;
+export const MAX_SUMMARY_CHARS = 400;
 export const SUMMARY_OMITTED = "（已省略：疑似含機敏資料）";
 
 export type Severity = (typeof SEVERITIES)[number];

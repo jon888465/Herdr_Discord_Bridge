@@ -224,7 +224,7 @@ test("anything that does not exactly account for the open findings is refused", 
     ["a duplicate id", reply({ fixed: ["F1", "F1", "F2"] })],
     ["a skipped entry without a reason", reply({ fixed: ["F1"], skipped: [{ id: "F2" }] })],
     ["a reason with a newline", reply({ fixed: ["F1"], skipped: [{ id: "F2", reason: "a\nb" }] })],
-    ["a reason that is too long", reply({ fixed: ["F1"], skipped: [{ id: "F2", reason: "字".repeat(201) }] })],
+    ["a reason that is too long", reply({ fixed: ["F1"], skipped: [{ id: "F2", reason: "字".repeat(401) }] })],
   ];
   for (const [label, text] of bad) {
     const result = parseFixReply(text, ["F1", "F2"]);
@@ -246,4 +246,14 @@ test("ISSUE-224: skipped 的說明含雙引號、跳脫被畫面吃掉時，補�
   assert.deepEqual(parseFixReply(unescaped, ["F1", "F2"]), { ok: true, fixed: ["F1"], skipped: [{ id: "F2", reason: '需要人決定 "是否保留" 欄位' }] });
   // 沒交代 open finding 仍然拒絕。
   assert.equal(parseFixReply(reply({ fixed: ["F1"], skipped: [] }).replace(/\\"/g, '"'), ["F1", "F2"]).ok, false);
+});
+
+test("a skipped reason of exactly 400 characters is accepted and 401 is rejected; the prompt states the 400 limit (ISSUE-273)", () => {
+  const ok = parseFixReply(reply({ fixed: ["F1"], skipped: [{ id: "F2", reason: "😀".repeat(400) }] }), ["F1", "F2"]);
+  assert.equal(ok.ok, true);
+  const bad = parseFixReply(reply({ fixed: ["F1"], skipped: [{ id: "F2", reason: "字".repeat(401) }] }), ["F1", "F2"]);
+  assert.equal(bad.ok, false);
+  const prompt = (buildFixPrompt({ card, findings: [finding()], round: 1 }) as { prompt: string }).prompt;
+  assert.match(prompt, /400/);
+  assert.equal(/\b200 字/.test(prompt), false);
 });

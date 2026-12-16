@@ -8,6 +8,7 @@ import {
   MAX_REVIEW_DIFF_CHARS,
   MAX_REVIEW_FILES,
   acceptanceCriteria,
+  buildOverLimitRewritePrompt,
   buildReviewPrompt,
   inconclusiveBatch,
   parseReviewReply,
@@ -335,4 +336,80 @@ test("ISSUE-224: 自由文字含雙引號、跳脫被畫面吃掉＋折行時，
   const bad = reply({ verdict: "maybe" }).replace(/\\"/g, '"');
   assert.equal(parseReviewReply(bad, context).ok, false);
   assert.equal(parseReviewReply('{"verdict": "pass", "criteria": [ {"index": 1, "reason": "x "y" z"} ', context).ok, false);
+});
+
+// ISSUE-273：summary／note 上限 400 字，唯一原因是超長時回報 overLimit 供重寫。
+const goodFinding = { severity: "low", path: "src/export.ts", summary: "命名" };
+
+test("a finding summary and a criterion note of exactly 400 characters are accepted, 401 are rejected with overLimit (ISSUE-273)", () => {
+  const ok = parseReviewReply(
+    reply({
+      criteria: allMet.map((c, i) => (i === 0 ? { ...c, note: "字".repeat(400) } : c)),
+      findings: [{ ...goodFinding, summary: "😀".repeat(400) }],
+    }),
+    context,
+  );
+  assert.ok(ok.ok, ok.ok ? "" : ok.reason);
+
+  const longSummary = parseReviewReply(reply({ findings: [{ ...goodFinding, summary: "字".repeat(401) }] }), context);
+  assert.equal(longSummary.ok, false);
+  assert.deepEqual(!longSummary.ok && longSummary.overLimit, [{ field: "finding 1 的 summary", length: 401 }]);
+  assert.match(!longSummary.ok ? longSummary.reason : "", /400/);
+  assert.equal((!longSummary.ok ? longSummary.reason : "").includes("字字字"), false);
+
+  const longNote = parseReviewReply(
+    reply({ criteria: allMet.map((c, i) => (i === 1 ? { ...c, note: "x".repeat(401) } : c)) }),
+    context,
+  );
+  assert.equal(longNote.ok, false);
+  assert.deepEqual(!longNote.ok && longNote.overLimit, [{ field: "criteria 2 的 note", length: 401 }]);
+});
+
+test("every over-limit field is listed when they are the only problem", () => {
+  const result = parseReviewReply(
+    reply({
+      criteria: allMet.map((c, i) => (i === 0 ? { ...c, note: "a".repeat(450) } : c)),
+      findings: [{ ...goodFinding, summary: "b".repeat(401) }, goodFinding, { ...goodFinding, summary: "c".repeat(500) }],
+    }),
+    context,
+  );
+  assert.equal(result.ok, false);
+  assert.deepEqual(!result.ok && result.overLimit, [
+    { field: "criteria 1 的 note", length: 450 },
+    { field: "finding 1 的 summary", length: 401 },
+    { field: "finding 3 的 summary", length: 500 },
+  ]);
+});
+
+test("an over-limit field mixed with a second kind of error is rejected without overLimit", () => {
+  const long = "字".repeat(401);
+  const cases: Array<[string, string]> = [
+    ["long note + bad finding path", reply({ criteria: allMet.map((c, i) => (i === 0 ? { ...c, note: long } : c)), findings: [{ ...goodFinding, path: "other.ts" }] })],
+    ["long summary + bad severity", reply({ findings: [{ severity: "urgent", path: "src/export.ts", summary: long }] })],
+    ["long summary + newline", reply({ findings: [{ ...goodFinding, summary: `${long}\n換行` }] })],
+    ["long summary + pipe", reply({ findings: [{ ...goodFinding, summary: `${long} | x` }] })],
+    ["long note + newline note elsewhere", reply({ criteria: allMet.map((c, i) => (i === 0 ? { ...c, note: long } : i === 1 ? { ...c, note: "a\nb" } : c)) })],
+    ["long finding 1 + bad finding 2", reply({ findings: [{ ...goodFinding, summary: long }, { ...goodFinding, severity: "urgent" }] })],
+    ["long summary + bad status", reply({ criteria: allMet.map((c, i) => (i === 2 ? { ...c, status: "maybe" } : c)), findings: [{ ...goodFinding, summary: long }] })],
+    ["long summary + bad verdict", reply({ verdict: "maybe", findings: [{ ...goodFinding, summary: long }] })],
+  ];
+  for (const [label, text] of cases) {
+    const result = parseReviewReply(text, context);
+    assert.equal(result.ok, false, label);
+    assert.equal(!result.ok && result.overLimit, undefined, label);
+  }
+  const notJson = parseReviewReply("看起來不錯", context);
+  assert.equal(!notJson.ok && notJson.overLimit, undefined);
+});
+
+test("the rewrite prompt names each over-limit field with its length and the 400 limit, without raw text", () => {
+  const prompt = buildOverLimitRewritePrompt([
+    { field: "finding 2 的 summary", length: 523 },
+    { field: "criteria 1 的 note", length: 401 },
+  ]);
+  assert.match(prompt, /finding 2 的 summary：目前 523 字/);
+  assert.match(prompt, /criteria 1 的 note：目前 401 字/);
+  assert.match(prompt, /400/);
+  assert.match(prompt, /只能讀取/);
+  assert.match(prompt, /完整的單一 JSON/);
 });

@@ -20,7 +20,7 @@
 
 ## ISSUE-273：PR reviewer 的 finding summary 超過 200 字，整輪 review 判 inconclusive，判定被丟棄
 
-更新日期：2026-12-16。狀態：**待調查**（修正方向已由使用者決定，未修正）。
+更新日期：2026-12-16。狀態：**已修正、待驗收**（原始碼、build 與單元測試層級；尚未部署、尚未重啟 bridge、尚未實機驗收）。
 
 **使用者可見症狀：**PR #502 第 1 輪 PR review（reviewer 本機 agy）判 inconclusive，原因只有 `finding 2: invalid summary (1 to 200 characters)`；reviewer 實際有看完 diff 並給出判定，但整份回覆被丟棄，多用掉一輪 loop。
 
@@ -30,9 +30,16 @@
 
 **使用者決定（2026-12-16）：**(1) 上限改為 400；(2) 超長時把錯誤退回**同一個 reviewer**，請它壓縮 summary 後重新輸出一次（不交給 Lead：Lead 是實作方，改寫 reviewer 的意見會破壞獨立性，且 PR 階段 Lead 可能已不在）；(3) 重新輸出仍不合格就維持 inconclusive，原因寫明 summary 超長，不做程式截斷。
 
-**修正範圍：**未修正，待開卡。相關：ISSUE-267（loop 的 inconclusive 原因沒有記錄）。
+**修正範圍（2026-12-16，原始碼層級）：**
+- `src/card-findings.ts`：`MAX_SUMMARY_CHARS` 200 → 400（Unicode 字元）；同常數也管 criteria `note`（`card-review.ts`）與 fixer `skipped[].reason`（`card-fix.ts`），提示文字跟著常數。已存的 200 字以內紀錄照常可讀。
+- `src/card-review.ts`：`parseReviewReply` 只在整份回覆唯一的不合格原因是 summary／note 超長時，於失敗結果附 `overLimit`（欄位與字數，不含原文）；其他錯誤不附。新增 `buildOverLimitRewritePrompt`。
+- `src/card-review-flow.ts`：`reviewInPane` 在 `overLimit` 時，同一 pane、同一 session 只重送一次；重送前後沿用 session 核對與工作樹指紋檢查；重寫仍不合格 → inconclusive，原因含「summary 超長，reviewer 重寫後仍不合格」，不截斷。正常一回合路徑的外部呼叫不變。
+- 非 codex reviewer 的 session 核對維持既有基準（探測過的 session）；重寫回合另與第一回合觀察到的 session 比對。
+- 不改：task 內的 review、review 判定規則與 merge 守門、不交給 Lead 改寫 reviewer 內容。ISSUE-267 不在範圍。
 
-**未驗證／下一步：**開卡實作上述三點；summary 其他格式規則（換行、` | `、機敏資料）不變。
+**測試（2026-12-16，本機 macOS）：**`npm run typecheck` 通過；`npm run lint` 通過（334 個 TypeScript 檔）；`npm test`（含 build）2,856 項：2,855 通過、0 失敗、1 略過。新增單元測試涵蓋 400／401 字邊界（summary、note、fixer reason）、混合錯誤不重送、重寫採用／仍超長／blocked／逾時、session 與工作樹指紋變動不採用。既有測試只改與 200 數字直接相關的斷言（`card-findings`、`card-fix`）。已做去識別化審核（新增行無 IP、主機名、帳號、家目錄路徑、Discord id）。
+
+**未驗證／下一步：**尚未部署、尚未重啟 bridge；尚未以真實 reviewer（含超長回覆）做 `card review`／`card loop` 實機驗收，build 與單元測試通過不等同端到端通過。下一步：合併後重啟 bridge，找一張卡讓 reviewer 產生超長 summary（或在提示中要求長 summary）驗證只重送一次並採用重寫後的判定，通過後改「已驗收」。
 
 ## ISSUE-272：Herdr 重複使用 workspace id 後，舊卡的 autopick Lead 清理每分鐘印一次「workspace label mismatch」
 
