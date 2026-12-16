@@ -6,7 +6,13 @@
 // PR 現在的 head**（review 之後沒有新 commit）；CI 全部成功；PR 開著、不是草稿、GitHub 認為能合併且是最新；
 // PR 沒有動到敏感路徑（查不到也算敏感）。
 
-import type { ChecksConclusion, MergeMethod } from "./github.js";
+import type {
+  ChecksConclusion,
+  Exec,
+  GithubRepo,
+  MergeMethod,
+  PullRequestMergeState,
+} from "./github.js";
 
 export interface MergeFacts {
   level: "L0" | "L1" | "L2";
@@ -35,7 +41,66 @@ export interface MergeFacts {
   sensitivePaths: string[] | null;
 }
 
-export type MergeCheck = { ok: true } | { ok: false; reasons: string[] };
+export const BRANCH_BEHIND_REASON =
+  "PR 的分支落後目標分支，要先同步（Update branch）並讓 CI 在最新的 head 上重跑";
+
+/** 只有所有其他 merge 條件都成立時才提供同步操作。 */
+export class BranchBehindError extends Error {
+  constructor(
+    message: string,
+    readonly oldHead: string,
+    readonly sync: () => Promise<string>,
+  ) {
+    super(message);
+  }
+}
+
+/**
+ * GitHub 回 202 後才更新 head。只送一次寫入，之後有上限地查詢結果。
+ * expected_head_sha 讓 GitHub 在 PR head 已被其他人更新時拒絕。
+ */
+export async function syncBehindBranch(
+  exec: Exec,
+  repo: GithubRepo,
+  number: number,
+  oldHead: string,
+  readState: () => Promise<PullRequestMergeState>,
+  sleep: (ms: number) => Promise<void>,
+): Promise<string> {
+  if (
+    !/^[a-z0-9-]+$/i.test(repo.owner) ||
+    !/^[a-z0-9_.-]+$/i.test(repo.repo) ||
+    !Number.isInteger(number) ||
+    number < 1 ||
+    number > 9_999_999 ||
+    !/^[0-9a-f]{40}$/.test(oldHead)
+  )
+    throw new Error("無法確認要同步的 PR 或 head");
+  try {
+    await exec("gh", [
+      "api",
+      "--method",
+      "PUT",
+      `repos/${repo.owner}/${repo.repo}/pulls/${number}/update-branch`,
+      "-f",
+      `expected_head_sha=${oldHead}`,
+    ]);
+  } catch (error) {
+    throw new Error("GitHub Update branch 請求失敗", { cause: error });
+  }
+
+  for (let attempt = 0; attempt < 10; attempt++) {
+    if (attempt > 0) await sleep(3000);
+    const state = await readState();
+    if (state.state !== "OPEN") throw new Error("PR 已關閉或合併");
+    if (state.headSha !== oldHead) return state.headSha;
+  }
+  throw new Error("GitHub 尚未回報同步後的新 head");
+}
+
+export type MergeCheck =
+  | { ok: true }
+  | { ok: false; reasons: string[]; behindOnly?: true };
 
 const CHECK_TEXT: Record<Exclude<ChecksConclusion, "success">, string> = {
   pending: "CI 還在跑（有檢查進行中），等全部完成且成功再 merge",
@@ -87,11 +152,11 @@ export function checkMergeable(facts: MergeFacts): MergeCheck {
     if (pr.isDraft) reasons.push("這個 PR 是草稿（draft）");
     if (pr.mergeable === "CONFLICTING" || pr.mergeStateStatus === "DIRTY")
       reasons.push("PR 與目標分支有衝突，要先解決");
-    else if (pr.mergeStateStatus === "BEHIND")
-      reasons.push(
-        "PR 的分支落後目標分支，要先同步（Update branch）並讓 CI 在最新的 head 上重跑",
-      );
-    else if (pr.mergeStateStatus === "BLOCKED")
+    else if (pr.mergeStateStatus === "BEHIND") {
+      reasons.push(BRANCH_BEHIND_REASON);
+      if (pr.mergeable !== "MERGEABLE")
+        reasons.push("GitHub 尚未確認這個 PR 可以合併");
+    } else if (pr.mergeStateStatus === "BLOCKED")
       reasons.push(
         "GitHub 回報這個 PR 被 branch protection 擋住（缺少必要的檢查或審查）",
       );
@@ -110,7 +175,15 @@ export function checkMergeable(facts: MergeFacts): MergeCheck {
       `這個 PR 動到敏感路徑：${facts.sensitivePaths.join("、")}。這類 PR 一律由人 merge，不自動 merge`,
     );
 
-  return reasons.length === 0 ? { ok: true } : { ok: false, reasons };
+  if (reasons.length === 0) return { ok: true };
+  if (
+    reasons.length === 1 &&
+    pr.state === "OPEN" &&
+    pr.mergeStateStatus === "BEHIND" &&
+    pr.mergeable === "MERGEABLE"
+  )
+    return { ok: false, reasons, behindOnly: true };
+  return { ok: false, reasons };
 }
 
 const METHODS: readonly MergeMethod[] = ["squash", "merge", "rebase"];

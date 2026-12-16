@@ -6,14 +6,21 @@
 import path from "node:path";
 import type { Card } from "./card.js";
 import { blockingOpenFindings, parseFindings } from "./card-findings.js";
-import { checkMergeable, pickMergeMethod } from "./card-merge.js";
+import {
+  BranchBehindError,
+  checkMergeable,
+  pickMergeMethod,
+  syncBehindBranch,
+} from "./card-merge.js";
 import { projectName } from "./card-projects.js";
 import type { CardPullRequest } from "./card-prs.js";
 import type { CardWorktree } from "./card-worktrees.js";
-import type {
-  ChecksSummary,
-  MergeMethod,
-  PullRequestMergeState,
+import {
+  defaultExec,
+  type ChecksSummary,
+  type Exec,
+  type MergeMethod,
+  type PullRequestMergeState,
 } from "./github.js";
 import { levelFor, type LoadedPolicy } from "./policy.js";
 import { sensitivePathsIn } from "./sensitive-paths.js";
@@ -27,6 +34,8 @@ const defaultSleep = (ms: number) =>
   new Promise<void>((resolve) => setTimeout(resolve, ms));
 
 export interface MergeWiringDeps {
+  /** Update branch 的執行器；測試可注入。 */
+  exec?: Exec;
   /** 等待用；測試可注入。 */
   sleep?: (ms: number) => Promise<void>;
   /** 只用來知道卡片屬於哪個專案（worktree 清掉之後仍可用）。 */
@@ -54,6 +63,12 @@ export interface MergeRun {
   method: MergeMethod;
 }
 
+export interface MergeOptions {
+  method?: string;
+  /** 只有 loop 能接手唯一 BEHIND 拒絕後的同步。 */
+  syncIfBehind?: true;
+}
+
 /** 唯讀：這一刻這張卡開著的 PR 的 CI 結果（`card loop --merge` 等 CI 用）；沒有開著的 PR 就丟錯誤。 */
 export async function readCardChecks(
   deps: Pick<MergeWiringDeps, "prs"> & {
@@ -76,7 +91,7 @@ export async function readCardChecks(
 export async function mergeCardPullRequest(
   deps: MergeWiringDeps,
   card: Card,
-  options: { method?: string },
+  options: MergeOptions,
 ): Promise<MergeRun> {
   const entry = deps.worktrees.latest(card.id);
   if (!entry)
@@ -145,10 +160,28 @@ export async function mergeCardPullRequest(
     checks: checks.conclusion,
     sensitivePaths: listed.complete ? sensitivePathsIn(listed.files) : null,
   });
-  if (!verdict.ok)
-    throw new Error(
-      `不 merge PR #${tracked.number}（${verdict.reasons.length} 項條件不成立）：\n${verdict.reasons.map((reason) => `- ${reason}`).join("\n")}`,
-    );
+  if (!verdict.ok) {
+    const reason = `不 merge PR #${tracked.number}（${verdict.reasons.length} 項條件不成立）：\n${verdict.reasons.map((item) => `- ${item}`).join("\n")}`;
+    if (options.syncIfBehind && verdict.behindOnly) {
+      const picked = pickMergeMethod(
+        options.method,
+        await deps.github.allowedMethods(repo),
+      );
+      if (!picked.ok) throw new Error(`${reason}\n- ${picked.error}`);
+      const oldHead = state.headSha;
+      throw new BranchBehindError(reason, oldHead, () =>
+        syncBehindBranch(
+          deps.exec ?? defaultExec,
+          repo,
+          tracked.number,
+          oldHead,
+          () => deps.github.mergeState(repo, tracked.number),
+          deps.sleep ?? defaultSleep,
+        ),
+      );
+    }
+    throw new Error(reason);
+  }
 
   const picked = pickMergeMethod(
     options.method,

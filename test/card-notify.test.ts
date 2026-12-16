@@ -545,3 +545,31 @@ test("precheck warning notifications use the recorded code independently of diag
     assert.equal(notificationReason(built.entry), `無法預檢 PR diff：${expected}`);
   }
 });
+
+test("ISSUE-274: a branch behind stop with CI wording identifies the branch", () => {
+  const event = {
+    time: "2026-12-16T00:00:00Z",
+    eventId: "behind-fixture",
+  };
+  const behind = "PR 的分支落後目標分支，要先同步（Update branch）並讓 CI 在最新的 head 上重跑";
+  assert.equal(notificationReason({
+    ...event,
+    event: "merge_blocked",
+    text: behind,
+  }), "分支落後");
+  assert.equal(notificationReason({
+    ...event,
+    event: "merge_blocked",
+    text: `${behind}\nCI 有檢查失敗`,
+  }), "分支落後、CI 條件未滿足");
+  assert.equal(notificationReason({
+    ...event,
+    event: "loop_stopped",
+    text: "behind：分支落後，無法同步後重跑 review 與 CI",
+  }), "分支落後");
+  assert.equal(notificationReason({
+    ...event,
+    event: "failed",
+    text: "autopick_stopped：loop：分支落後，無法同步後重跑 review 與 CI",
+  }), "分支落後");
+});

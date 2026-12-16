@@ -13,6 +13,9 @@
 // 每一步的結果都即時回報；回報失敗不會中斷 loop。
 
 import { MAX_LOOP_ROUNDS } from "./card-fix.js";
+import { BranchBehindError } from "./card-merge.js";
+
+const MAX_BRANCH_SYNCS = 2;
 
 export type LoopVerdict = "pass" | "changes_requested" | "inconclusive";
 
@@ -28,8 +31,8 @@ export interface LoopView {
 export interface LoopSteps {
   view(): LoopView;
   /**
-   * 做一次 review 並寫進卡片；前提不符等問題以丟錯誤表示。`expectedHead` 是這個 loop 最後推送的 commit
-   * （還沒推送過就沒有）；review 的材料必須來自它（ISSUE-239）。
+   * 做一次 review 並寫進卡片；前提不符等問題以丟錯誤表示。推送或同步後，
+   * review 的材料必須來自 `expectedHead`（ISSUE-239、ISSUE-274）。
    */
   review(expectedHead?: string): Promise<{ text: string; verdict: LoopVerdict }>;
   /** 把 open 的 findings 交給新作者修一圈（成功時 commit 在 worktree、finding 標 fixed）；沒開始以丟錯誤表示。 */
@@ -51,6 +54,8 @@ export interface LoopSteps {
   }>;
   /** `--merge` 才用：呼叫 `card merge`（它自己重新檢查所有條件）；不成立以丟錯誤表示，錯誤訊息列出原因。 */
   merge?(): Promise<{ text: string }>;
+  /** 寫入已完成的同步事件，之後才開始新 head 的 review。 */
+  recordSync?(oldHead: string, newHead: string): void;
 }
 
 export type LoopStopStep =
@@ -62,7 +67,8 @@ export type LoopStopStep =
   | "sensitive"
   | "push"
   | "ci"
-  | "merge";
+  | "merge"
+  | "behind";
 
 export type LoopResult =
   | { status: "passed"; steps: number; merged?: true }
@@ -86,9 +92,10 @@ export async function runLoop(
   const maxRounds = options.maxRounds ?? MAX_LOOP_ROUNDS;
   const maxAttempts = options.maxAttemptsPerHead ?? 2;
   let count = 0;
+  let syncs = 0;
   // push 之後的新 head 一定要先 review，即使還有 open 的 finding（作者可能略過了一筆）。
   let needsReview = false;
-  // 最後一次推送的 head；同一個 head 的重試沿用，下次 push 才換掉。
+  // 最後一次推送或同步的 head；同一個 head 的重試沿用。
   let expectedHead: string | undefined;
   let inconclusiveStreak = steps.view().latestVerdict === "inconclusive" ? 1 : 0;
 
@@ -112,8 +119,8 @@ export async function runLoop(
     );
   const cancelled = (note = ""): LoopResult =>
     stop("cancel", `使用者要求停止（在步驟之間生效）${note}`);
-  // review 通過之後：沒有 `--merge` 就結束；有就等 CI、全綠才 merge（merge 是最後一步、只做一次）。
-  const passed = async (): Promise<LoopResult> => {
+  // 回傳 undefined 表示已同步，回到 loop 審查新 head。
+  const passed = async (): Promise<LoopResult | undefined> => {
     if (!options.merge) return { status: "passed", steps: count };
     if (steps.stopRequested()) return cancelled("；review 已通過，沒有 merge");
     let ci: Awaited<ReturnType<NonNullable<LoopSteps["waitCi"]>>>;
@@ -139,7 +146,32 @@ export async function runLoop(
       count++;
       await say(merged.text);
     } catch (error) {
-      return stop("merge", `card merge 拒絕或失敗：${message(error)}`);
+      if (!(error instanceof BranchBehindError))
+        return stop("merge", `card merge 拒絕或失敗：${message(error)}`);
+      if (steps.stopRequested()) return cancelled();
+      if (syncs >= MAX_BRANCH_SYNCS)
+        return stop("behind", "main 持續前進，已達分支落後自動同步上限（2 次），退回人工處理");
+      const { latestRound } = steps.view();
+      if (latestRound >= maxRounds)
+        return stop("behind", `分支落後，已達 review 總上限（${maxRounds} 輪），無法同步後重新 review`);
+      let newHead: string;
+      try {
+        newHead = await error.sync();
+      } catch (syncError) {
+        return stop("behind", `分支落後，同步失敗：${message(syncError)}`);
+      }
+      count++;
+      syncs++;
+      expectedHead = newHead;
+      needsReview = true;
+      inconclusiveStreak = 0;
+      try {
+        steps.recordSync?.(error.oldHead, newHead);
+      } catch {
+        return stop("behind", `分支已同步（${error.oldHead} → ${newHead}），但無法寫入流程紀錄`);
+      }
+      await say(`已同步 PR 分支：${error.oldHead} → ${newHead}。`);
+      return undefined;
     }
     return { status: "passed", steps: count, merged: true };
   };
@@ -149,7 +181,11 @@ export async function runLoop(
   for (let turn = 0; turn < safety; turn++) {
     if (steps.stopRequested()) return cancelled();
     const view = steps.view();
-    if (!needsReview && view.latestVerdict === "pass") return passed();
+    if (!needsReview && view.latestVerdict === "pass") {
+      const result = await passed();
+      if (result) return result;
+      continue;
+    }
 
     const fixNext =
       !needsReview &&
@@ -204,7 +240,11 @@ export async function runLoop(
     }
     await say(reviewed.text);
     needsReview = false;
-    if (reviewed.verdict === "pass") return passed();
+    if (reviewed.verdict === "pass") {
+      const result = await passed();
+      if (result) return result;
+      continue;
+    }
     if (reviewed.verdict === "inconclusive") {
       inconclusiveStreak++;
       if (inconclusiveStreak >= maxAttempts)

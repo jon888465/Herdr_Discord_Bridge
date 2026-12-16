@@ -1,3 +1,4 @@
+import { BranchBehindError, checkMergeable } from "../src/card-merge.js";
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
@@ -353,4 +354,125 @@ test("ISSUE-239: the review after fix and push expects the pushed head, keeps it
     "a".repeat(40),
     "b".repeat(40),
   ]);
+});
+
+test("ISSUE-274: sync forces review of the new head and a fresh CI wait before merge", async () => {
+  for (const newCi of ["success", "failure"] as const) {
+    const run = withMerge(setup(["pass", "pass"]), "success");
+    const review = run.steps.review;
+    const waitCi = run.steps.waitCi!;
+    const oldHead = "a".repeat(40);
+    const newHead = "b".repeat(40);
+    let synced = false;
+    run.steps.review = async (head) => {
+      assert.equal(head, synced ? newHead : undefined);
+      return review(head);
+    };
+    run.steps.waitCi = async () => {
+      const ci = await waitCi();
+      return { ...ci, state: synced ? newCi : ci.state };
+    };
+    run.steps.merge = async () => {
+      run.log.push("merge");
+      if (!synced)
+        throw new BranchBehindError("分支落後", oldHead, async () => {
+          run.log.push("sync");
+          synced = true;
+          return newHead;
+        });
+      return { text: "merged" };
+    };
+    run.steps.recordSync = (before, after) => {
+      assert.deepEqual([before, after], [oldHead, newHead]);
+      run.log.push("recordSync");
+    };
+    const result = await runLoop(run.steps, { merge: true });
+    const expected = ["review", "waitCi", "merge", "sync", "recordSync", "review", "waitCi"];
+    if (newCi === "success") {
+      assert.deepEqual(result, { status: "passed", steps: 6, merged: true });
+      expected.push("merge");
+    } else {
+      assert.equal(result.status === "stopped" && result.step, "ci");
+    }
+    assert.deepEqual(run.log, expected);
+  }
+});
+
+test("ISSUE-274: repeated BEHIND stops after two successful syncs", async () => {
+  const run = withMerge(setup(["pass", "pass", "pass"]), "success");
+  const heads = ["a", "b", "c"].map((digit) => digit.repeat(40));
+  let syncs = 0;
+  run.steps.merge = async () => {
+    run.log.push("merge");
+    throw new BranchBehindError("分支落後", heads[syncs], async () => {
+      run.log.push("sync");
+      return heads[++syncs];
+    });
+  };
+  const result = await runLoop(run.steps, { merge: true });
+  assert.equal(result.status === "stopped" && result.step, "behind");
+  assert.match(result.status === "stopped" ? result.reason : "", /main 持續前進/);
+  assert.deepEqual(run.log, [
+    "review", "waitCi", "merge", "sync",
+    "review", "waitCi", "merge", "sync",
+    "review", "waitCi", "merge",
+  ]);
+});
+
+test("ISSUE-274: sync failure stops immediately without retry", async () => {
+  const run = withMerge(
+    setup(["pass"]),
+    "success",
+    new BranchBehindError("分支落後", "a".repeat(40), async () => {
+      run.log.push("sync");
+      throw new Error("Update branch failed");
+    }),
+  );
+  const result = await runLoop(run.steps, { merge: true });
+  assert.equal(result.status === "stopped" && result.step, "behind");
+  assert.match(result.status === "stopped" ? result.reason : "", /Update branch failed/);
+  assert.deepEqual(run.log, ["review", "waitCi", "merge", "sync"]);
+});
+
+test("ISSUE-274: exhausted review allowance stops before updating the branch", async () => {
+  const run = withMerge(
+    setup(["pass"]),
+    "success",
+    new BranchBehindError("分支落後", "a".repeat(40), async () => {
+      assert.fail("must not sync without an available review round");
+    }),
+  );
+  const result = await runLoop(run.steps, { merge: true, maxRounds: 1 });
+  assert.equal(result.status === "stopped" && result.step, "behind");
+  assert.match(result.status === "stopped" ? result.reason : "", /review 總上限/);
+  assert.deepEqual(run.log, ["review", "waitCi", "merge"]);
+});
+
+test("ISSUE-274: BEHIND with conflicting or sensitive changes stops without a sync", async () => {
+  const headSha = "a".repeat(40);
+  for (const mergeable of ["CONFLICTING", "MERGEABLE"]) {
+    const run = withMerge(setup(["pass"]), "success");
+    run.steps.merge = async () => {
+      run.log.push("merge");
+      const gate = checkMergeable({
+        level: "L2",
+        cardStatus: "done",
+        review: { verdict: "pass", headSha12: headSha.slice(0, 12), openFindings: 0 },
+        pr: { state: "OPEN", headSha, isDraft: false, mergeable, mergeStateStatus: "BEHIND" },
+        checks: "success",
+        sensitivePaths: mergeable === "MERGEABLE" ? [".github/workflows/check.yml"] : [],
+      });
+      assert.equal(gate.ok, false);
+      if (gate.behindOnly)
+        throw new BranchBehindError(gate.reasons.join("\n"), headSha, async () => {
+          run.log.push("unexpected sync");
+          throw new Error("must not sync");
+        });
+      throw new Error(gate.reasons.join("\n"));
+    };
+    const result = await runLoop(run.steps, { merge: true });
+    assert.equal(result.status === "stopped" && result.step, "merge");
+    assert.match(result.status === "stopped" ? result.reason : "", /衝突|敏感路徑/);
+    assert.deepEqual(run.log, ["review", "waitCi", "merge"]);
+  }
 });

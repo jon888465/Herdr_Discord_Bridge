@@ -1,7 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  BRANCH_BEHIND_REASON,
   checkMergeable,
+  syncBehindBranch,
   pickMergeMethod,
   type MergeFacts,
 } from "../src/card-merge.js";
@@ -136,4 +138,68 @@ test("an unknown method, a method the repository forbids, or a repository that a
   assert.equal(noDefault.ok, false);
   assert.match(noDefault.ok ? "" : noDefault.error, /--method/);
   assert.equal(pickMergeMethod(undefined, []).ok, false);
+});
+
+test("ISSUE-274: BEHIND is recoverable only with no other merge rejection", () => {
+  const behind = { ...good().pr, mergeStateStatus: "BEHIND" };
+  assert.deepEqual(checkMergeable(good({ pr: behind })), {
+    ok: false,
+    reasons: [BRANCH_BEHIND_REASON],
+    behindOnly: true,
+  });
+  for (const patch of [
+    { pr: { ...behind, mergeable: "CONFLICTING" } },
+    { pr: { ...behind, mergeable: "UNKNOWN" } },
+    { sensitivePaths: [".github/workflows/check.yml"] },
+    { sensitivePaths: null },
+    { checks: "failure" },
+  ] satisfies Partial<MergeFacts>[]) {
+    const verdict = checkMergeable(good({ pr: behind, ...patch }));
+    assert.equal(verdict.ok, false);
+    assert.equal(verdict.ok === false && verdict.behindOnly, undefined);
+  }
+});
+
+test("ISSUE-274: branch update uses the old head as a precondition and polls for the new head", async () => {
+  const newHead = "a".repeat(40);
+  const state = { ...good().pr, base: "main" };
+  const calls: Array<string[]> = [];
+  let reads = 0;
+  const result = await syncBehindBranch(
+    async (file, args) => {
+      calls.push([file, ...args]);
+      return { stdout: "" };
+    },
+    { owner: "example", repo: "project" },
+    42,
+    HEAD,
+    async () => ({ ...state, headSha: ++reads === 1 ? HEAD : newHead }),
+    async () => {},
+  );
+  assert.deepEqual(calls, [[
+    "gh", "api", "--method", "PUT",
+    "repos/example/project/pulls/42/update-branch",
+    "-f", `expected_head_sha=${HEAD}`,
+  ]]);
+  assert.equal(reads, 2);
+  assert.equal(result, newHead);
+});
+
+test("ISSUE-274: an API error stops before polling or fallback writes", async () => {
+  let writes = 0;
+  await assert.rejects(
+    syncBehindBranch(
+      async () => {
+        writes++;
+        throw new Error("request rejected");
+      },
+      { owner: "example", repo: "project" },
+      42,
+      HEAD,
+      async () => assert.fail("must not poll after a rejected update"),
+      async () => assert.fail("must not wait after a rejected update"),
+    ),
+    /Update branch 請求失敗/,
+  );
+  assert.equal(writes, 1);
 });

@@ -3,6 +3,7 @@
 // 通知失敗一律不影響 autopick、card loop、card merge。
 
 import { createHash } from "node:crypto";
+import { BRANCH_BEHIND_REASON } from "./card-merge.js";
 import { redactOutbound } from "./redact-secrets.js";
 import { deliveryLimitNotification } from "./card-review-fetch.js";
 import { isCardId, parseNotifyTarget, type Card } from "./card.js";
@@ -201,10 +202,18 @@ export function notificationReason(event: LogEntry): string {
     /敏感|sensitive/.test(event.text)
   )
     return "敏感路徑未滿足";
+  if (
+    (event.event === "loop_stopped" && event.text.startsWith("behind：")) ||
+    ((event.event === "autopick_stopped" || event.event === "failed") &&
+      /autopick_stopped.*loop：(?:分支落後|main 持續前進|分支已同步)/.test(event.text))
+  )
+    return "分支落後";
+  const reason = event.text.replaceAll(BRANCH_BEHIND_REASON, "分支落後");
   const categories: string[] = [];
   for (const [pattern, label] of [
     [/敏感|sensitive/, "敏感路徑"],
     [/政策|L[012]/, "專案政策"],
+    [/分支落後/, "分支落後"],
     [/CI|checks/, "CI 條件"],
     [/review|finding/, "review 條件"],
     [/head|commit/, "版本條件"],
@@ -215,7 +224,8 @@ export function notificationReason(event: LogEntry): string {
     [/狀態|draft|CLOSED|OPEN/, "狀態條件"],
     [/連線|connection|unavailable/, "連線不可用"],
   ] as const)
-    if (pattern.test(event.text)) categories.push(label);
+    if (pattern.test(reason)) categories.push(label);
+  if (categories.length === 1 && categories[0] === "分支落後") return "分支落後";
   return categories.length
     ? `${categories.join("、")}未滿足`
     : "流程未完成，原因已記錄於卡片";
