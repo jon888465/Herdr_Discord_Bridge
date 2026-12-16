@@ -23,9 +23,9 @@
 
 **下一步：**由使用者決定方向後開卡。
 
-## ISSUE-278：task 刪掉開始前就留在 worktree 的未追蹤檔後，PR 預檢 `git add` 失敗，diff 上限沒有檢查
+## ISSUE-278：同一個 worktree 接續的 task，PR 預檢量不準：刪掉先前留下的未追蹤檔時 `git add` 失敗；先前留下的修改不算進交付大小
 
-更新日期：2026-12-16。狀態：**待調查**（觀察到一次；根因已讀程式確認，未修正）。
+更新日期：2026-12-16。狀態：**待調查**（兩種情況各觀察到一次；根因已讀程式確認，未修正）。
 
 **使用者可見症狀：**`REQ-20261211-quota-aware-roles` 拆卡後的第二輪 task，implement 交付後通知「無法預檢 PR diff：流程照常繼續」，任務紀錄原因是 `git add 失敗（fatal: pathspec 'src/quota-gate.ts' did not match any files）`。流程照常往下，但這一輪的 diff 沒有做上限檢查（ISSUE-187 的預檢）。
 
@@ -39,7 +39,9 @@
 
 **當次處理：**主控 session 手動量了交付內容，約 35,400 字元，在上限內；流程照常繼續。
 
-**修正範圍：**無。可能方向：預檢在 `git add` 前比照 `card commit`，排除工作樹裡不存在、也不在 HEAD 的路徑，並補單元測試。
+**第二種情況：先前留下的修改不算進交付大小（2026-12-16，使用者決定併入本 issue）：**`REQ-20261216-quota-gate` 第一輪實作留在 worktree 未 commit；之後在同一個 worktree 開的接續 task 只重跑 review 與 verify、沒有改檔案，task 到 ready-to-integrate，沒有任何預檢警告或超限停止。主控 session 手動量整份交付（相對 base 的已追蹤 diff 約 64,550 字元，加兩個未追蹤新檔約 24,270 字元）約 88,800 字元，超過上限 80,000。已確認原因（讀 `src/coding-version.ts` 約第 380–390 行、`src/card-delivery-precheck.ts` 約第 206–230 行）：`worktreePaths` 只列「本輪 task 基準與目前不同」的路徑；先前留下的修改在本輪開始時已在基準裡，本輪沒改就不在清單內。清單為空時預檢不重現工作樹，直接量 HEAD 與 merge-base 的差異；HEAD 仍是 base，量到 0。實際交付（`card commit` 會連同基準裡既有、仍未提交的修改一起提交）卻包含全部修改，所以預檢低估。當次處理：使用者決定再開一輪只精簡文件，主控 session 在 commit 前手動量大小。
+
+**修正範圍：**無。可能方向：(1) 預檢在 `git add` 前比照 `card commit`，排除工作樹裡不存在、也不在 HEAD 的路徑；(2) 預檢量的範圍比照 `card commit` 實際會提交的內容（本輪變化加上基準裡既有、仍未提交的修改），而不是只量本輪變化；兩者都補單元測試。
 
 **下一步：**開修正卡。
 
