@@ -1,0 +1,400 @@
+import test, { type TestContext } from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import type { Card } from "../src/card.js";
+import { CardStore } from "../src/card-store.js";
+import { CardWorktreeStore } from "../src/card-worktrees.js";
+import { createCardNotifier } from "../src/card-notify.js";
+import { buildAssignmentPrompt, parseAssignmentPrompt, RESUME_CONTINUATION_NOTE } from "../src/card-handoff.js";
+import { buildLogEntry } from "../src/card-events.js";
+import { parsePolicy, type LoadedPolicy } from "../src/policy.js";
+import { TeamTaskEngine } from "../src/team-task-engine.js";
+import { TeamTaskStore } from "../src/team-task-store.js";
+import { continueAfterCodingTask, type AutopickSteps } from "../src/autopick.js";
+import {
+  interruptedEventId,
+  recordInterruptedCardTasks,
+  resumeCardFlow,
+  validateCardResume,
+  type ResumeDeps,
+  type ResumeTaskView,
+} from "../src/card-resume.js";
+import type { AgentRecord } from "../src/types.js";
+
+const ID = "REQ-20261216-resume";
+const NOW = "2026-12-16T00:00:00Z";
+const REPO = "/example/repo/Proj";
+const PROJECT = "local:Proj";
+const BODY = "## 描述\n實作功能 X\n\n## 驗收條件\n- X 可用\n";
+
+const agent = (over: Partial<AgentRecord> = {}): AgentRecord => ({
+  pane_id: "w9:p1",
+  terminal_id: "term-1",
+  workspace_id: "w9",
+  tab_id: "t1",
+  agent: "claude",
+  agent_status: "idle",
+  ...over,
+});
+
+function loaded(): LoadedPolicy {
+  const parsed = parsePolicy(`version: 1\nprojects:\n  ${PROJECT}: L1\n`);
+  assert.ok(parsed.ok);
+  return { status: "loaded", policy: parsed.policy, file: "policy.yml" };
+}
+
+function baseCard(over: Partial<Card> = {}): Card {
+  return {
+    id: ID,
+    type: "requirement",
+    status: "in_progress",
+    title: "接續測試",
+    version: 1,
+    created: "2026-12-15",
+    updated: "2026-12-15",
+    projects: [PROJECT],
+    tasks: ["task-old"],
+    body: BODY,
+    ...over,
+  } as Card;
+}
+
+const tmp = (t: TestContext, prefix: string): string => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  return dir;
+};
+
+function world(t: TestContext, options: { card?: Partial<Card>; task?: Partial<ResumeTaskView> | null; allowed?: string[]; agents?: AgentRecord[]; workspaceListed?: boolean; leadKind?: string } = {}) {
+  const dir = tmp(t, "card-resume-");
+  const rootDir = path.join(dir, "cards");
+  fs.mkdirSync(rootDir, { mode: 0o700 });
+  const worktreePath = path.join(dir, "wt");
+  fs.mkdirSync(worktreePath);
+  fs.writeFileSync(path.join(worktreePath, "dirty.txt"), "uncommitted work");
+  const store = new CardStore(rootDir);
+  assert.ok(store.create(baseCard(options.card)).ok);
+  const worktrees = new CardWorktreeStore(path.join(dir, "card-worktrees.json"));
+  worktrees.record({ cardId: ID, workspaceId: "w9", sourceWorkspaceId: "w1", path: worktreePath, repoPath: REPO, branch: "card/req" }, NOW);
+
+  const tasks = new Map<string, ResumeTaskView>();
+  if (options.task !== null)
+    tasks.set("task-old", { taskId: "task-old", state: "blocked", codingMode: true, recovery: { status: "recoverable" }, lead: agent(), ...options.task });
+  const agents = options.agents ?? [agent({ agent_status: "idle" })];
+  const calls: string[] = [];
+  const requests: Array<{ method: string; params?: Record<string, unknown> }> = [];
+  const trusted: string[] = [];
+  const workspaceListed = options.workspaceListed ?? true;
+  const authorized: string[] = [];
+  const started: Array<{ prompt: string; options: Parameters<ResumeDeps["startTask"]>[1] }> = [];
+  let cancelResult: { state: string; detail?: string } = { state: "cancelled" };
+
+  const port = {
+    prepareWorkspaceTrust: (kind: string, paneId: string, cwd?: string) => void trusted.push(`${kind}:${paneId}:${cwd}`),
+    listAgentsWithWorkspaceNames: async () => agents,
+    request: async (method: string, params?: Record<string, unknown>) => {
+      requests.push({ method, params });
+      if (method === "workspace.list") return { workspaces: workspaceListed ? [{ workspace_id: "w9" }] : [] };
+      if (method === "tab.create") return { root_pane: { pane_id: "w9:p5" } };
+      if (method === "workspace.create") return { workspace: { workspace_id: "w12" }, root_pane: { pane_id: "w12:p1" } };
+      if (method === "agent.start") {
+        const paneId = String(params?.pane_id);
+        agents.push(agent({ pane_id: paneId, workspace_id: paneId.split(":")[0]!, terminal_id: "term-new", agent: String(params?.kind), agent_status: "idle" }));
+      }
+      return {};
+    },
+  };
+
+  const deps: ResumeDeps = {
+    rootDir,
+    today: () => "2026-12-16",
+    now: () => NOW,
+    worktrees,
+    task: (id) => tasks.get(id),
+    cancelTask: async (id) => (calls.push(`cancel:${id}`), cancelResult),
+    port,
+    assignments: { record: (input) => void calls.push(`assign:${input.taskId}`) },
+    authorize: (id, source) => void authorized.push(`${source}>${id}`),
+    allowedWorkspaceIds: options.allowed ?? [],
+    resolveLead: () => ({ kind: options.leadKind ?? "claude", args: [] }),
+    awaitReady: async (a) => a,
+    policy: () => loaded(),
+    startTask: async (prompt, taskOptions) => (
+      started.push({ prompt, options: taskOptions }),
+      { taskId: "task-new", lead: { agent: taskOptions.lead.agent ?? "claude", machine: "local" } }
+    ),
+  };
+  const read = (file: string) => fs.readFileSync(file, "utf8");
+  const snapshot = () => ({
+    card: read(path.join(rootDir, `${ID}.md`)),
+    worktrees: read(path.join(dir, "card-worktrees.json")),
+    files: fs.existsSync(worktreePath) ? fs.readdirSync(worktreePath).sort().join(",") : "(missing)",
+  });
+  return {
+    dir, rootDir, worktreePath, store, worktrees, tasks, deps, calls, requests, trusted, authorized, started, agents, snapshot,
+    setCancel: (value: { state: string; detail?: string }) => { cancelResult = value; },
+  };
+}
+
+async function assertRejectedUntouched(t: TestContext, w: ReturnType<typeof world>, pattern: RegExp) {
+  const before = w.snapshot();
+  await assert.rejects(resumeCardFlow(w.deps, { cardId: ID }), pattern);
+  assert.deepEqual(w.snapshot(), before, "no card / worktree / file change");
+  assert.deepEqual([w.started, w.calls, w.requests], [[], [], []], "no new task, cancel, assignment or Herdr request");
+  void t;
+}
+
+test("restart records one task_interrupted per card-referenced task; unreferenced ones are ignored", (t) => {
+  const w = world(t);
+  const reconciled = [
+    { taskId: "task-old", recovery: { status: "recoverable" as const } },
+    { taskId: "task-team-ask", recovery: { status: "unknown" as const } },
+  ];
+  const options = { rootDir: w.rootDir, now: () => NOW };
+  assert.deepEqual(recordInterruptedCardTasks(reconciled, options).recorded, [`${ID}:task-old`]);
+  recordInterruptedCardTasks(reconciled, options);
+  const log = w.store.readLog(ID);
+  assert.ok(log.ok);
+  const interrupted = log.entries.filter((e) => e.event === "task_interrupted");
+  assert.equal(interrupted.length, 1);
+  assert.equal(interrupted[0]!.eventId, interruptedEventId("task-old"));
+  assert.equal(interrupted[0]!.text, "task task-old 因 bridge 重啟中斷（recovery=recoverable）");
+  assert.ok(!log.entries.some((e) => e.text.includes("task-team-ask")));
+});
+
+test("restart touches nothing without tasks or a cards directory", (t) => {
+  const dir = tmp(t, "card-resume-empty-");
+  const missing = path.join(dir, "cards");
+  assert.deepEqual(recordInterruptedCardTasks([], { rootDir: missing, now: () => NOW }), { recorded: [], problems: [] });
+  assert.deepEqual(recordInterruptedCardTasks([{ taskId: "task-old" }], { rootDir: missing, now: () => NOW }), { recorded: [], problems: [] });
+  assert.equal(fs.existsSync(missing), false);
+});
+
+test("unusual task ids give valid deterministic event ids", () => {
+  const weird = "task-" + "x".repeat(80);
+  assert.match(interruptedEventId(weird), /^interrupted-[0-9a-f]{40}$/);
+  assert.equal(interruptedEventId(weird), interruptedEventId(weird));
+  assert.equal(interruptedEventId("task-abc"), "task-abc-interrupted");
+});
+
+test("task_interrupted event validates its fields", () => {
+  const base = { event: "task_interrupted" as const, taskId: "task-1", recovery: "unknown" as const, time: NOW, eventId: "e1" };
+  assert.equal(buildLogEntry({ ...base, recovery: "bogus" as never }).ok, false);
+  assert.equal(buildLogEntry({ ...base, taskId: "bad id" }).ok, false);
+  assert.equal(buildLogEntry(base).ok, true);
+});
+
+test("interruption is notified once with the resume command and no card text", async (t) => {
+  const w = world(t, { card: { notify: "discord:555", body: `${BODY}\n私密內容 SECRET-BODY` } });
+  recordInterruptedCardTasks([{ taskId: "task-old", recovery: { status: "unknown" } }], { rootDir: w.rootDir, now: () => NOW });
+  const sent: string[] = [];
+  const none = async () => undefined;
+  const notifier = createCardNotifier({
+    store: w.store, now: () => "2026-12-16T00:00:05Z", startedAt: NOW, prUrl: () => undefined,
+    discord: async (_thread, text) => void sent.push(text), pane: none, agent: none, log: () => undefined,
+  });
+  await notifier.tick();
+  await notifier.tick();
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0], `[bridge 通知] ${ID} · task_interrupted · 任務因 bridge 重啟中斷；用 \`card resume ${ID}\` 接續`);
+  assert.ok(!sent[0]!.includes("SECRET-BODY"));
+});
+
+test("reconcile() returns the tasks it marked interrupted", async (t) => {
+  const dir = tmp(t, "card-resume-engine-");
+  const lead = agent({ agent_session: { kind: "id", value: "s" } });
+  const store = new TeamTaskStore(path.join(dir, "tasks"));
+  store.create({ taskId: "task-old", prompt: "x", lead, workers: [], replan: true, timeoutMs: 500 });
+  store.update("task-old", "fixture", (task) => {
+    task.state = "running";
+  });
+  const engine = new TeamTaskEngine(store, { listAgentsWithWorkspaceNames: async () => [lead] } as never, new Set());
+  const result = await engine.reconcile();
+  assert.deepEqual(result.map((task) => [task.taskId, task.state, task.recovery?.status]), [["task-old", "blocked", "recoverable"]]);
+  assert.equal((await engine.reconcile()).length, 1);
+});
+
+test("resume prompt stays parsable and ends with the continuation note", () => {
+  const card = baseCard();
+  const plain = buildAssignmentPrompt(card);
+  const resume = buildAssignmentPrompt(card, { resume: true });
+  assert.ok(plain.ok && resume.ok);
+  assert.ok(!plain.prompt.includes(RESUME_CONTINUATION_NOTE) && resume.prompt.startsWith(plain.prompt));
+  assert.ok(resume.prompt.endsWith(RESUME_CONTINUATION_NOTE));
+  assert.deepEqual(parseAssignmentPrompt(resume.prompt, ID), parseAssignmentPrompt(plain.prompt, ID));
+});
+
+for (const [label, card, pattern] of [
+  ["a card that is not in_progress", { status: "ready" }, /in_progress/],
+  ["a readonly card", { mode: "readonly" }, /readonly/],
+  ["a card without tasks", { tasks: [] }, /沒有任何 task/],
+] as Array<[string, Partial<Card>, RegExp]>)
+  test(`resume rejects ${label}, with no change`, async (t) => {
+    await assertRejectedUntouched(t, world(t, { card }), pattern);
+  });
+
+for (const [label, task, pattern] of [
+  ["running", { state: "running", recovery: undefined }, /running/],
+  ["blocked without restart recovery", { state: "blocked", recovery: undefined }, /不是 bridge 重啟/],
+  ["cancelling without restart recovery", { state: "cancelling", recovery: undefined }, /cancelling/],
+  ["completed", { state: "completed" }, /completed/],
+  ["failed", { state: "failed" }, /failed/],
+  ["not a coding task", { codingMode: false }, /coding/],
+] as Array<[string, Partial<ResumeTaskView>, RegExp]>)
+  test(`resume rejects a last task that is ${label}, with no change`, async (t) => {
+    await assertRejectedUntouched(t, world(t, { task }), pattern);
+  });
+
+test("resume rejects when the last task is missing from the task store", async (t) => {
+  await assertRejectedUntouched(t, world(t, { task: null }), /找不到/);
+});
+
+test("resume rejects a missing worktree index or directory, with no change", async (t) => {
+  const gone = world(t);
+  fs.rmSync(gone.worktreePath, { recursive: true });
+  await assertRejectedUntouched(t, gone, /worktree 目錄已不存在/);
+  const none = world(t);
+  none.deps.worktrees = { active: () => undefined, updateWorkspaceId: () => { throw new Error("must not"); } } as never;
+  await assertRejectedUntouched(t, none, /沒有作用中的 worktree/);
+});
+
+test("resume enforces the workspace allow-list", async (t) => {
+  await assertRejectedUntouched(t, world(t, { allowed: ["w1"] }), /worktree 的 workspace 不在授權名單/);
+  const caller = world(t, { allowed: ["w9"] });
+  const before = caller.snapshot();
+  await assert.rejects(resumeCardFlow(caller.deps, { cardId: ID, callerWorkspaceId: "w77" }), /下指令的 workspace/);
+  assert.deepEqual(caller.snapshot(), before);
+  const ok = world(t, { allowed: ["w9", "w1"] });
+  assert.doesNotThrow(() => validateCardResume(ok.deps, { cardId: ID, callerWorkspaceId: "w1" }));
+});
+
+test("resume rejects invalid prompt or roles before side effects", async (t) => {
+  const noDescription = world(t, { card: { body: "沒有描述" } });
+  await assertRejectedUntouched(t, noDescription, /描述/);
+  const roles = world(t);
+  roles.deps.validateRoleCard = () => { throw new Error("卡片角色指定無效"); };
+  await assertRejectedUntouched(t, roles, /角色/);
+});
+
+test("resume stops when the old task stays in cancelling", async (t) => {
+  const w = world(t);
+  w.setCancel({ state: "cancelling", detail: "舊 turn 尚未停下" });
+  const before = w.snapshot();
+  await assert.rejects(resumeCardFlow(w.deps, { cardId: ID }), /仍在 cancelling.*舊 turn 尚未停下/);
+  assert.deepEqual(w.snapshot(), before);
+  assert.deepEqual(w.calls, ["cancel:task-old"]);
+  assert.equal(w.started.length + w.requests.length, 0);
+});
+
+test("resume refuses while an agent in the worktree workspace is working or blocked", async (t) => {
+  for (const status of ["working", "blocked"] as const) {
+    const w = world(t, { agents: [agent({ pane_id: "w9:p2", terminal_id: "other", agent_status: status })] });
+    await assert.rejects(resumeCardFlow(w.deps, { cardId: ID }), /還有 Agent 在工作.*w9:p2/);
+    assert.equal(w.started.length, 0);
+    assert.equal(w.requests.length, 0);
+    assert.equal((w.store.read(ID) as { card: Card }).card.tasks?.length, 1);
+  }
+});
+
+test("resume reuses the idle Lead, worktree and uncommitted files", async (t) => {
+  const w = world(t);
+  const before = w.snapshot();
+  const outcome = await resumeCardFlow(w.deps, { cardId: ID, callerWorkspaceId: "w1" });
+  assert.equal(outcome.leadMode, "reused");
+  assert.equal(outcome.taskId, "task-new");
+  assert.equal(outcome.cancelledPrevious, true);
+  assert.deepEqual(w.calls, ["cancel:task-old", "assign:task-new"]);
+  assert.equal(w.started.length, 1);
+  assert.deepEqual([w.started[0]!.options.workspaceId, w.started[0]!.options.lead.pane_id], ["w9", "w9:p1"]);
+  assert.ok(w.started[0]!.prompt.includes(RESUME_CONTINUATION_NOTE));
+  assert.deepEqual(w.requests, []);
+  assert.equal(w.snapshot().worktrees, before.worktrees);
+  assert.equal(w.snapshot().files, before.files);
+  assert.equal(fs.readFileSync(path.join(w.worktreePath, "dirty.txt"), "utf8"), "uncommitted work");
+  const read = w.store.read(ID);
+  assert.ok(read.ok);
+  assert.equal(read.card.status, "in_progress");
+  assert.deepEqual(read.card.tasks, ["task-old", "task-new"]);
+  const log = w.store.readLog(ID);
+  assert.ok(log.ok);
+  assert.deepEqual(log.entries.map((e) => e.eventId).filter((id) => id.startsWith("task-new")), ["task-new-resumed", "task-new-assigned", "task-new-started"]);
+  assert.equal(outcome.level, "L1");
+});
+
+test("resume starts a new Lead pane in the worktree workspace and pre-trusts agy", async (t) => {
+  const w = world(t, { agents: [], leadKind: "agy", task: { lead: agent({ agent: "agy" }) } });
+  const outcome = await resumeCardFlow(w.deps, { cardId: ID });
+  assert.equal(outcome.leadMode, "started");
+  assert.deepEqual(w.requests.map((r) => r.method), ["workspace.list", "tab.create", "agent.start"]);
+  assert.deepEqual(w.requests[1]!.params, { workspace_id: "w9", cwd: w.worktreePath, focus: false });
+  assert.deepEqual(w.trusted, [`agy:w9:p5:${w.worktreePath}`]);
+  assert.deepEqual([w.started[0]!.options.workspaceId, w.started[0]!.options.lead.pane_id], ["w9", "w9:p5"]);
+});
+
+test("resume reopens a closed workspace, updates the index and authorizes it", async (t) => {
+  const w = world(t, { agents: [], workspaceListed: false, task: { state: "cancelled" } });
+  const outcome = await resumeCardFlow(w.deps, { cardId: ID });
+  assert.equal(outcome.workspaceId, "w12");
+  assert.deepEqual(w.calls, ["assign:task-new"], "an already cancelled task is not cancelled again");
+  assert.equal(w.requests[1]!.method, "workspace.create");
+  assert.equal(w.requests[1]!.params?.cwd, w.worktreePath);
+  assert.equal(w.worktrees.active(ID)?.workspaceId, "w12");
+  assert.deepEqual(w.authorized, ["w1>w12"]);
+  assert.equal(w.started[0]!.options.workspaceId, "w12");
+  assert.equal(outcome.cancelledPrevious, false);
+});
+
+test("resume does not dispatch when a restarted Lead never becomes ready", async (t) => {
+  const w = world(t, { agents: [] });
+  w.deps.awaitReady = async () => undefined;
+  await assert.rejects(resumeCardFlow(w.deps, { cardId: ID }), /沒有就緒/);
+  assert.equal(w.started.length, 0);
+  assert.equal((w.store.read(ID) as { card: Card }).card.tasks?.length, 1);
+});
+
+test("worktree store refuses a workspace another live worktree uses", (t) => {
+  const w = world(t);
+  const other = path.join(w.dir, "other-wt");
+  fs.mkdirSync(other);
+  w.worktrees.record({ cardId: "REQ-20261216-other", workspaceId: "w20", sourceWorkspaceId: "w1", path: other, repoPath: REPO, branch: "card/other" }, NOW);
+  assert.throws(() => w.worktrees.updateWorkspaceId(ID, "w20"), /already recorded/);
+  assert.throws(() => w.worktrees.updateWorkspaceId(ID, "bad id"), /invalid/);
+  assert.equal(w.worktrees.updateWorkspaceId(ID, "w21").workspaceId, "w21");
+});
+
+function fakeSteps(options: { merged?: boolean } = {}) {
+  const commands: string[] = [];
+  const steps: AutopickSteps = {
+    startLead: async () => ({ close: async () => undefined }),
+    command: async (text) => (commands.push(text), "ok"),
+    waitTask: async () => ({ completed: true, detail: "completed" }),
+    waitCardDone: async () => true,
+    loop: async () => (commands.push("loop"), { merged: options.merged ?? true, text: "loop 結束：已 merge" }),
+  };
+  return { steps, commands };
+}
+
+for (const [level, expected, lastStep] of [
+  ["L0", [`card commit ${ID}`], "commit"],
+  ["L1", [`card commit ${ID}`, `card pr ${ID}`], "pr"],
+  ["L2", [`card commit ${ID}`, `card pr ${ID}`, "loop"], "loop"],
+] as const)
+  test(`after a resumed task, ${level} continues to ${lastStep}`, async () => {
+    const { steps, commands } = fakeSteps();
+    const report = await continueAfterCodingTask({ card: baseCard(), project: PROJECT, level }, steps, undefined, ["resume"]);
+    assert.deepEqual(commands, [...expected]);
+    assert.equal(report.outcome, "reached");
+    assert.equal(report.lastStep, lastStep);
+    assert.equal(report.log[0], "resume");
+  });
+
+test("continuation stops without committing when the task did not complete", async () => {
+  const { steps, commands } = fakeSteps();
+  steps.waitTask = async () => ({ completed: false, detail: "blocked" });
+  const report = await continueAfterCodingTask({ card: baseCard(), project: PROJECT, level: "L2" }, steps, undefined);
+  assert.equal(report.outcome, "stopped");
+  assert.equal(report.lastStep, "task");
+  assert.deepEqual(commands, []);
+});

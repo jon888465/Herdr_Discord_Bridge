@@ -222,6 +222,19 @@ export function loopStopReason(text: string, maxChars = 194): string {
 export const NOT_STARTED =
   "Lead 尚未就緒，任務沒有啟動，卡片仍是 ready（請到新 workspace 的 pane 處理後重試）";
 
+/** 續跑只需要的欄位：`runAutopick` 與 `card resume`（card-resume.ts）共用。 */
+export type ContinuationJob = Pick<AutopickJob, "card" | "project" | "level"> &
+  Partial<Pick<AutopickJob, "reviewerAgent">>;
+
+const mappedReason = (detail: string): RoleCleanupReason =>
+  /blocked|需要人|卡住/i.test(detail)
+    ? "blocked"
+    : /逾時|timeout/i.test(detail)
+      ? "timeout"
+      : /cancel|取消/i.test(detail)
+        ? "cancelled"
+        : "failed";
+
 export async function runAutopick(
   job: AutopickJob,
   steps: AutopickSteps,
@@ -260,15 +273,6 @@ export async function runAutopick(
   const cleanup = async (reason: RoleCleanupReason) => {
     if (leadStarted && lead.cleanupOnExit) await lead.close(reason).catch(() => undefined);
   };
-  const mappedReason = (detail: string): RoleCleanupReason =>
-    /blocked|需要人|卡住/i.test(detail)
-      ? "blocked"
-      : /逾時|timeout/i.test(detail)
-        ? "timeout"
-        : /cancel|取消/i.test(detail)
-          ? "cancelled"
-          : "failed";
-
   const run = async (step: AutopickStep, text: string): Promise<string> => {
     const reply = await steps.command(text);
     log.push(step);
@@ -287,8 +291,49 @@ export async function runAutopick(
       await cleanup("failed");
       return report("stopped", "assign", NOT_STARTED);
     }
+  } catch (error) {
+    await cleanup(mappedReason(error instanceof Error ? error.message : String(error)));
+    return fail(step, error);
+  }
+  return continueAfterCodingTask(job, steps, lead, log);
+}
 
-    step = "task";
+/**
+ * coding task 已啟動之後的共同進度（`runAutopick` 與 `card resume` 共用，REQ-20261216）：
+ * waitTask → waitCardDone →［readonly 結束］→ commit［L0 結束］→ pr［L1 結束］→ loop --merge［L2］。
+ * 沒有 `lead`（接續的卡）就沒有 Lead 要收尾。
+ */
+export async function continueAfterCodingTask(
+  job: ContinuationJob,
+  steps: AutopickSteps,
+  lead: LeadHandle = { close: async () => undefined },
+  log: string[] = [],
+): Promise<AutopickReport> {
+  const id = job.card.id;
+  const report = (
+    outcome: AutopickReport["outcome"],
+    lastStep: AutopickStep,
+    reason?: string,
+  ): AutopickReport => ({
+    cardId: id,
+    project: job.project,
+    level: job.level,
+    outcome,
+    lastStep,
+    ...(reason ? { reason } : {}),
+    log,
+  });
+  const cleanup = async (reason: RoleCleanupReason) => {
+    if (lead.cleanupOnExit) await lead.close(reason).catch(() => undefined);
+  };
+  const run = async (step: AutopickStep, text: string): Promise<string> => {
+    const reply = await steps.command(text);
+    log.push(step);
+    return reply;
+  };
+  const readonly = job.card.mode === "readonly";
+  let step: AutopickStep = "task";
+  try {
     const task = await steps.waitTask(id);
     log.push("task");
     if (!task.completed) {
@@ -333,7 +378,7 @@ export async function runAutopick(
     return report("reached", "loop");
   } catch (error) {
     await cleanup(mappedReason(error instanceof Error ? error.message : String(error)));
-    return fail(step, error);
+    return report("failed", step, error instanceof Error ? error.message : String(error));
   }
 }
 

@@ -2,7 +2,20 @@
 
 ## ISSUE-271：bridge 重啟後中斷的卡片任務要 5 個人工步驟才能接續，且沒有通知
 
-更新日期：2026-12-15。狀態：**待調查**（接續實測完成，記錄現況；尚未設計自動接續）。
+更新日期：2026-12-16。狀態：**已修正、待驗收**（原始碼與自動化測試完成；**尚未重啟或部署 bridge，尚未做 Discord／Herdr／CLI 實機驗收**）。
+
+**2026-12-16 修正（REQ-20261216-restart-auto-resume，只做第 1、2 點；第 3 點自動接續已拆到 `REQ-20261216-restart-auto-resume-auto`，**尚未實作**）：**
+
+1. **通知：**`reconcile()` 改為回傳這次標成中斷的 task（既有行為不變）；啟動時先還原 worktree workspace 授權再 reconcile，對被卡片 `tasks` 引用的 task 寫 `task_interrupted`（事件 id 固定，重複不重記）。
+2. **`card resume <id>`：**拒絕條件（全在副作用之前，零變更）：非 `in_progress`、readonly、沒有 task、最後 task 找不到或非 coding、狀態不是 `blocked`＋`recovery`／`cancelling`＋`recovery`／`cancelled`、沒有 worktree 或目錄不存在、白名單未授權、prompt 或角色驗證失敗。舊 task 沒停到 `cancelled` 就停住；worktree workspace 有 `working`／`blocked` Agent 就拒絕（舊 Lead／Worker 還在忙不處理）；原 Lead idle／done 才沿用，否則在原 worktree 開新 pane。完整流程見 SPEC「重啟中斷的卡片任務」。
+
+**測試（2026-12-16，本機 macOS，原始碼與 build 層級，不是實機）：**新增 `test/card-resume.test.ts`（第 1、2 點）；既有測試未修改，結果見下方「測試結果」。
+
+**未驗證／下一步：****未做 Discord／Herdr／CLI 實機驗收，bridge 尚未重啟或部署**；重啟前已中斷的舊 task 不會補記事件或補送通知。下一步：沙盒卡任務執行中 `run.sh -r`，驗證通知與 `card resume` 走到 commit。
+
+---
+
+**以下為 2026-12-15 的接續實測記錄（修正前現況）：**
 
 **使用者可見症狀：**卡片任務執行中重啟 bridge，task 變成 `blocked`（`status: unknown`），卡片留在 `in_progress`，notify 對象沒有收到任何通知；要接續得自己找出 task、切 workspace、改卡片狀態、換指令。
 
@@ -27,9 +40,9 @@
 - 角色快照在任務建立時凍結，任務中改卡片的 `lead`／`roles` 對進行中的任務無效。
 - 本機 claude Worker 的 shell 工具會擋單獨的長 `sleep`，實測時無法用它製造等待空檔。
 
-**根因：**未確認是否要改設計；目前行為符合 SPEC 第 607 行「重啟後 non-terminal task 不自動執行」。
+**根因：**設計缺口，不是 bug：SPEC「重啟後 non-terminal task 不自動執行」只定義了標成 blocked，沒有通知也沒有接續入口（2026-12-16 已實作通知與 `card resume`，自動接續尚未實作）。額度用完換人（`REQ-20261111-quota-handoff`）不在這次範圍。
 
-**下一步：**依上面的人工步驟寫「自動接續」需求卡（至少：重啟後依卡片 notify 通知、提供一個接續指令把取消、改狀態、沿用 worktree 指派合成一步，完成後照專案等級繼續 commit／PR）。相關草稿 `REQ-20261111-quota-handoff`。
+**測試結果（2026-12-16，本機 macOS，原始碼與 build 層級）：**`npm run typecheck` 通過；`npm test` 2828 個測試、2827 通過、0 失敗、1 略過（既有測試未修改）。**不是 Discord／Herdr／CLI 端到端驗收；bridge 尚未重啟或部署。**
 
 ## ISSUE-270：Worker 回報沒完成、請 Lead 決定時，agy Lead 仍直接派 review 與 verify
 

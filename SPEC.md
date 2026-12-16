@@ -4,7 +4,7 @@
 
 有記錄通知對象的卡，CI／merge 結果由卡片通知送出（PR 監看對這些卡只印 console，避免重複）；沒有記錄通知對象的舊卡、PR 關閉與刪卡維持原本回報到原 thread；`card loop` 在 Discord 的進度回覆不變。通知只處理 notifier 啟動之後的事件，沒有通知對象的舊卡歷史事件不回溯、不寫入紀錄。選填 `notify: discord:<thread id>` 或 `notify: agent:<pane id>:<terminal id>:<agent>`，parser／serializer／check 共用驗證。匯入清空不可信來源，Discord thread import／assign 記來源，Agent 自填。無來源不猜，console／帳本記「沒有通知對象」，舊卡不通知 Agent。
 
-每 5 秒掃帳本，通知撿卡、唯讀卡 completed、PR、review、CI、merged、failed／autopick_stopped、merge_blocked、loop_stopped；唯讀卡 completed 僅在通知時卡片 `mode: readonly` 且事件不早於 notifier 啟動時間、或已有目標認領紀錄時處理；寫入卡的 completed 永不通知、也不寫通知紀錄。啟動前尚未捕捉目標的完成事件（即使緊鄰重啟）不回補。完成訊息只含經驗證的卡片 id、`completed` 與固定 `已完成；用 \`card show <id>\` 查看結果`（其中 `<id>` 為該卡 id），不含事件原文、任務內文或 Lead 報告；event id 去重、凍結對象。Discord 僅原 thread，沿用分段／速率限制，最多三次；先持久化 sending，只有明確 failed 才重試，結果不明不重送。認領寫失敗不送，同程序最多試三次（無法寫盤的計數不能跨重啟保存）。Agent 僅原 pane，working／blocked／unknown 排隊；進度類事件（autopick_picked、pr_opened、review_verdict、ci_result）排隊超過 30 分鐘放棄並記錄，completed／failed／autopick_stopped／merge_blocked／loop_stopped／merged 不過期（ISSUE-148）；idle／done 送前雙查 pane／terminal／Agent，權限／選單不送，身分不符放棄。兩路當機皆寧可漏送、不重送。
+每 5 秒掃帳本，通知撿卡、唯讀卡 completed、PR、review、CI、merged、failed／autopick_stopped、merge_blocked、loop_stopped、task_interrupted（REQ-20261216，見「重啟中斷的卡片任務」）；唯讀卡 completed 僅在通知時卡片 `mode: readonly` 且事件不早於 notifier 啟動時間、或已有目標認領紀錄時處理；寫入卡的 completed 永不通知、也不寫通知紀錄。啟動前尚未捕捉目標的完成事件（即使緊鄰重啟）不回補。完成訊息只含經驗證的卡片 id、`completed` 與固定 `已完成；用 \`card show <id>\` 查看結果`（其中 `<id>` 為該卡 id），不含事件原文、任務內文或 Lead 報告；event id 去重、凍結對象。Discord 僅原 thread，沿用分段／速率限制，最多三次；先持久化 sending，只有明確 failed 才重試，結果不明不重送。認領寫失敗不送，同程序最多試三次（無法寫盤的計數不能跨重啟保存）。Agent 僅原 pane，working／blocked／unknown 排隊；進度類事件（autopick_picked、pr_opened、review_verdict、ci_result）排隊超過 30 分鐘放棄並記錄，completed／failed／autopick_stopped／merge_blocked／loop_stopped／merged／task_interrupted 不過期（ISSUE-148）；idle／done 送前雙查 pane／terminal／Agent，權限／選單不送，身分不符放棄。兩路當機皆寧可漏送、不重送。
 
 `[bridge 通知]` 僅含 id、引用標題、事件、已有的完整純文字 PR 網址、固定分類原因，不含描述／finding／credentials。通知失敗不改流程，互斥 merge 仍拒絕並記事件；不做停滯提醒。已部署（bridge 2026-11-07 重啟載入），尚未實機驗證。Agent 寫的卡片要自己填 `notify`（AGENTS.md「建立任務卡片」，ISSUE-121）。
 
@@ -604,7 +604,7 @@ Lead 仍由已選取的 live Agent 擔任。可不委派而直接完成工作；
 - `team ask` 先持久保存 task，再接受派送；`team status [task-id]`／`team cancel <task-id>` 只操作目前授權 workspace。例外（ISSUE-157）：task 所屬的 workspace 已不存在於 Herdr 時，`team cancel` 允許從其他 workspace 執行；workspace 還存在，或無法列出 workspace 時仍拒絕。
 - Task：planning、running、blocked、synthesizing（包含直接工作／驗證）、cancelling、completed、failed、cancelled。Assignment 沿用 pending、assigned、working、blocked、done、failed、cancelled。
 - 原 prompt、Lead/session、frozen roster、plans、reports、timestamps 與 lifecycle journal 保存至 atomic journals（Phase 1 為 v1，Phase 2 寫入 v2 並相容讀取 v1，coding 任務寫入 v3 並相容讀取 v1/v2）；未知 schema／損毀 fail closed。v2 不可帶 coding mode。Coding baseline、stage、artifact metadata 與 findings 在 journal；artifact 檔放在 journal 目錄下、工作樹之外，讀取限制在該 task 目錄且單檔最多 256 KiB。版本指紋含 base／head SHA，以及 staged、unstaged 與未忽略 untracked 內容；任務開始前的 dirty baseline 不當成交付，也不會被清掉。
-- 重啟後 non-terminal task 不自動執行，標 blocked/recoverable 或 unknown；cancelling 保留。核對 live pane/session，但不將 same-session 或 idle/done 當成本次 turn 已完成。
+- 重啟後 non-terminal task 不自動執行，標 blocked/recoverable 或 unknown；cancelling 保留。核對 live pane/session，但不將 same-session 或 idle/done 當成本次 turn 已完成。**例外只限被卡片 `tasks` 引用的 task（REQ-20261216，ISSUE-271，已修正、待驗收）：**`reconcile()` 後在引用它的卡片流程紀錄寫 `task_interrupted` 並依卡片 `notify` 通知，使用者用 `card resume <id>` 在原 worktree 新開 task 接續（不恢復舊 task、不重播 prompt）；**自動接續尚未實作，見後續卡 `REQ-20261216-restart-auto-resume-auto`**；沒被卡片引用的 task（`team ask` 等）維持上述行為。細節見「重啟中斷的卡片任務」。
 - cancel 停止後續派送，重用官方 Ctrl-C，等待 active turn 停止後才 cancelled／release；**等待派送期間（Herdr 的 `agent.prompt` 要等 Agent 自己停下才返回）每秒檢查一次，已記錄的 turn 其 Agent 身份相符且在 working 時先送一次 Ctrl-C，不必等 Agent 目前的長時間指令結束（ISSUE-061，已驗收：agy；Claude Code 與 Worker 路徑未實測，Ctrl-C 不保證子行程停下）；idle 的 turn 不送、每個 turn 至多一次、派送仍須先 settle 才釋放保留；**未知 identity、uncertain delivery、recovered active turn 保留 cancelling 並要求檢查。不得關閉共享 CLI。
 - **剛啟動、還沒有 session 的 Agent（ISSUE-066，已驗收；`working` 且身份不明的拒絕分支僅有單元測試）：** 派工時 Lead／Worker 的 session 可能是空的（例如 `agy` 要處理完第一個 prompt 才被 Herdr 登記 session）。等待回應時，若派工時沒有 session，**允許 session「第一次出現」**（pane、terminal、workspace、Agent 種類都沒變），並記住它；之後換成別的值或消失仍是「Agent identity changed」。派工時就有 session 的 Agent 規則不變（必須維持同一個 session）。`team cancel` 遇到「任務記錄的 session 是空的」的 turn：pane／terminal／workspace／Agent 種類都相符且目前已 `idle`／`done` → **不送任何訊號**直接收尾並釋放保留；`working`／`blocked` 且身份不明仍照舊拒絕送訊號、保留 cancelling。
 - ISSUE-014 correlation/settlement、動態 replanning、零 Worker、lazy start、existing-session reuse 與 conversation/attach/watch 保留。
@@ -904,6 +904,16 @@ Card 看板的 `project`（ISSUE-161，已實作，2026-11-16 實機驗收）：
 - **`card policy [<機器 id>:<專案目錄>]`**（Discord 與 console）：列出檔案狀態、預設等級與各專案等級；帶專案名稱時顯示該專案的有效等級（沒列出就標示用預設）。bridge 啟動時也會檢查一次並在 console 印出載入結果或問題。
 - **限制（誠實說明）：** 同一個 OS 使用者的任何程序（包含 Agent）都能改這個檔案；這裡只拒絕「別人可寫」的檔案，**不能防止同一使用者的 Agent 改檔案**。要真正防止，需要之後的防護（追蹤清單 G）或把檔案放在 Agent 無法寫入的位置。政策檔改動後需重啟 bridge 才會在啟動檢查中反映；`card policy` 每次都重新讀檔。
 - **已決定、未實作（追蹤清單 F3）：** push 與開 PR 第一版不做（使用者 2026-11-03：先只做政策檔載入）。之後開 PR 時，標題用卡片標題，內文只放卡片 id 與 bridge 產生的結構化事實（分支、基準、task id 等），**不貼卡片的描述與驗收條件**（卡片不進 git、可能含 Mantis 內容；repo 是公開的）。
+
+### 重啟中斷的卡片任務（REQ-20261216，ISSUE-271，2026-12-16，已修正、待驗收；未重啟 bridge、未做 Discord／Herdr／CLI 實機驗收）
+
+**1. 通知。**啟動時先還原 worktree workspace 授權再 `reconcile()`（回傳這次標成中斷的 task）。被卡片 `tasks` 引用的 task 在該卡流程紀錄記一筆 `task_interrupted`（task id、recovery；事件 id 由 task id 決定，重複 reconcile 只記一筆）；沒被引用的 task 不記錄。通知（非進度類、不過期）固定為 `[bridge 通知] <卡片 id> · task_interrupted · 任務因 bridge 重啟中斷；用 \`card resume <id>\` 接續`，不含畫面或卡片內容。
+
+**2. `card resume <id>`（Discord 與 console；任一已授權 workspace）。**以下拒絕條件都在任何副作用之前檢查，拒絕時零變更（不取消、不改卡片、不派 task、不呼叫 Herdr）：卡片非 `in_progress`、`mode: readonly`、沒有 task、最後 task 找不到或非 coding task；最後 task 狀態不是 `blocked`＋`recovery`、`cancelling`＋`recovery`、`cancelled`；沒有作用中 worktree 或目錄不存在；白名單非空時呼叫端或 worktree 的 workspace 未授權；prompt 或角色驗證失敗。
+
+通過後：(1) 最後 task 非 `cancelled` 就沿用 `cancel`；沒到 `cancelled`（停在 `cancelling`）就停住，不派新任務、不改卡片。(2) 該 worktree 的 workspace 有任何 `working`／`blocked` Agent（舊 Lead、Worker、reviewer）就拒絕並列出 pane，同一 worktree 不會兩個 Agent 同寫。(3) 原 Lead pane 還在、同種類且 `idle`／`done` 就沿用；否則依卡片有效 Lead 在原 worktree 開新 pane（workspace 已關閉就 `workspace.create` 重開並更新索引與授權；遠端 Lead 不支援；agy 預先信任），沒就緒就不派任務。不建新 git worktree、不動未提交檔案。(4) 派新 coding task，prompt 同 `card assign` 並附 `RESUME_CONTINUATION_NOTE`（先看工作樹已有的修改，已正確的不重做）。(5) 記錄 `tasks` 與 `resumed`／`assigned`／`started`；卡片維持 `in_progress`。完成後背景依政策等級（與 autopick 共用 `continueAfterCodingTask`）：`card commit`（L0 止）→ `card pr`（L1 止）→ `card loop --merge`（L2）；失敗或需要人就停下並通知。
+
+**限制：****尚未**實機驗收、**未部署或重啟 bridge**，重啟前中斷的舊 task 不補記或補通知。**自動接續尚未實作，見後續卡 `REQ-20261216-restart-auto-resume-auto`。**額度換人（`REQ-20261111-quota-handoff`）、失敗重試、非卡片 task、prompt replay 不在範圍。
 
 ### 開 PR 與 CI 回報（追蹤清單 F3，L1，**已實作，主要路徑 live 驗收通過 2026-11-03**，ISSUE-064；失敗路徑與 Discord 通知原文未取得證據）
 
