@@ -76,6 +76,7 @@ issue/spec documentation updates and reopening issues after failed acceptance.
 The current issue and verification ledger is [known issues](docs/known-issues.md).
 
 - [main 合併入口稽核](docs/merge-gates.md) 記錄 ISSUE-187 的本機查核、版本證據與線上待查項。
+- [本機 git 流程設計](docs/local-merge-flow.md)：**規劃中，尚未實作。** 測試在專案指定的機器跑、通過就本機 merge、遠端只當備份；`protect-main` 等未決問題待使用者決定。
 - [ISSUE-187 第二步](docs/known-issues.md#issue-187實作完成後才發現-pr-超過-review-上限流程只停手沒有把切分交回-lead) 記錄每次卡片 writer 交付後、verify 前的 PR diff 預檢與待完成的實機驗收；patch 隔離、autopick 警告及快照暫存語意見 ISSUE-208／209／210。
 - 下一步建議側欄 pane（`prompt-suggestions`，ISSUE-262）：在 Herdr TUI 右側開窄欄顯示 1–3 條規則式建議，依目標鎖定與輸入欄空白檢查以 `pane.send_text` 帶入單行文字（不送 Enter）；實作與 Claude／Codex 實測見 [known-issues](docs/known-issues.md) 與 [SPEC](SPEC.md)。
 
