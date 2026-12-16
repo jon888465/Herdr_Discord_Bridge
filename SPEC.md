@@ -905,7 +905,7 @@ Card 看板的 `project`（ISSUE-161，已實作，2026-11-16 實機驗收）：
 - **限制（誠實說明）：** 同一個 OS 使用者的任何程序（包含 Agent）都能改這個檔案；這裡只拒絕「別人可寫」的檔案，**不能防止同一使用者的 Agent 改檔案**。要真正防止，需要之後的防護（追蹤清單 G）或把檔案放在 Agent 無法寫入的位置。政策檔改動後需重啟 bridge 才會在啟動檢查中反映；`card policy` 每次都重新讀檔。
 - **已決定、未實作（追蹤清單 F3）：** push 與開 PR 第一版不做（使用者 2026-11-03：先只做政策檔載入）。之後開 PR 時，標題用卡片標題，內文只放卡片 id 與 bridge 產生的結構化事實（分支、基準、task id 等），**不貼卡片的描述與驗收條件**（卡片不進 git、可能含 Mantis 內容；repo 是公開的）。
 
-### 重啟中斷的卡片任務（REQ-20261216，ISSUE-271，2026-12-16，已修正、待驗收；未重啟 bridge、未做 Discord／Herdr／CLI 實機驗收）
+### 重啟中斷的卡片任務（REQ-20261216，ISSUE-271，2026-12-16；第 1、2 點已部署並於 Herdr console 實機驗收，Discord 未實測）
 
 **1. 通知。**啟動時先還原 worktree workspace 授權再 `reconcile()`（回傳這次標成中斷的 task）。被卡片 `tasks` 引用的 task 在該卡流程紀錄記一筆 `task_interrupted`（task id、recovery；事件 id 由 task id 決定，重複 reconcile 只記一筆）；沒被引用的 task 不記錄。通知（非進度類、不過期）固定為 `[bridge 通知] <卡片 id> · task_interrupted · 任務因 bridge 重啟中斷；用 \`card resume <id>\` 接續`，不含畫面或卡片內容。
 
@@ -913,7 +913,7 @@ Card 看板的 `project`（ISSUE-161，已實作，2026-11-16 實機驗收）：
 
 通過後：(1) 最後 task 非 `cancelled` 就沿用 `cancel`；沒到 `cancelled`（停在 `cancelling`）就停住，不派新任務、不改卡片。(2) 該 worktree 的 workspace 有任何 `working`／`blocked` Agent（舊 Lead、Worker、reviewer）就拒絕並列出 pane，同一 worktree 不會兩個 Agent 同寫。(3) 原 Lead pane 還在、同種類且 `idle`／`done` 就沿用；否則依卡片有效 Lead 在原 worktree 開新 pane（workspace 已關閉就 `workspace.create` 重開並更新索引與授權；遠端 Lead 不支援；agy 預先信任），沒就緒就不派任務。不建新 git worktree、不動未提交檔案。(4) 派新 coding task，prompt 同 `card assign` 並附 `RESUME_CONTINUATION_NOTE`（先看工作樹已有的修改，已正確的不重做）。(5) 記錄 `tasks` 與 `resumed`／`assigned`／`started`；卡片維持 `in_progress`。完成後背景依政策等級（與 autopick 共用 `continueAfterCodingTask`）：`card commit`（L0 止）→ `card pr`（L1 止）→ `card loop --merge`（L2）；失敗或需要人就停下並通知。
 
-**限制：****尚未**實機驗收、**未部署或重啟 bridge**，重啟前中斷的舊 task 不補記或補通知。**自動接續尚未實作，見後續卡 `REQ-20261216-restart-auto-resume-auto`。**額度換人（`REQ-20261111-quota-handoff`）、失敗重試、非卡片 task、prompt replay 不在範圍。
+**限制：**2026-12-16 以 main `0703cd1` 部署並在 Herdr console 實機驗收（見 `docs/known-issues.md` ISSUE-271）；Discord 下指令、另開 Lead pane、重開 workspace、L1／L2 後續未實測。重啟前中斷的舊 task 不補記或補通知。**自動接續尚未實作，見後續卡 `REQ-20261216-restart-auto-resume-auto`。**額度換人（`REQ-20261111-quota-handoff`）、失敗重試、非卡片 task、prompt replay 不在範圍。
 
 ### 開 PR 與 CI 回報（追蹤清單 F3，L1，**已實作，主要路徑 live 驗收通過 2026-11-03**，ISSUE-064；失敗路徑與 Discord 通知原文未取得證據）
 
