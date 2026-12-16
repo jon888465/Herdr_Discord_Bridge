@@ -54,12 +54,14 @@
 
 ## ISSUE-271：bridge 重啟後中斷的卡片任務要 5 個人工步驟才能接續，且沒有通知
 
-更新日期：2026-12-16。狀態：第 1、2 點（通知、`card resume`）**已驗收**（2026-12-16 本機 Herdr console 實機，見下方「實機驗收」；Discord 下指令未實測）；第 3 點自動接續**尚未實作**（`REQ-20261216-restart-auto-resume-auto`）。
+更新日期：2026-12-16。狀態：第 1、2 點（通知、`card resume`）**已驗收**（2026-12-16 本機 Herdr console 實機，見下方「實機驗收」；Discord 下指令未實測）；第 3 點自動接續**已修正、待驗收**（`REQ-20261216-restart-auto-resume-auto`，2026-12-16 原始碼、build 與單元測試層級；**尚未實機驗收、bridge 尚未重啟或部署**）。
 
-**2026-12-16 修正（REQ-20261216-restart-auto-resume，只做第 1、2 點；第 3 點自動接續已拆到 `REQ-20261216-restart-auto-resume-auto`，**尚未實作**）：**
+**2026-12-16 修正（REQ-20261216-restart-auto-resume，只做第 1、2 點；第 3 點自動接續已拆到 `REQ-20261216-restart-auto-resume-auto`，見下方「第 3 點」）：**
 
 1. **通知：**`reconcile()` 改為回傳這次標成中斷的 task（既有行為不變）；啟動時先還原 worktree workspace 授權再 reconcile，對被卡片 `tasks` 引用的 task 寫 `task_interrupted`（事件 id 固定，重複不重記）。
 2. **`card resume <id>`：**拒絕條件（全在副作用之前，零變更）：非 `in_progress`、readonly、沒有 task、最後 task 找不到或非 coding、狀態不是 `blocked`＋`recovery`／`cancelling`＋`recovery`／`cancelled`、沒有 worktree 或目錄不存在、白名單未授權、prompt 或角色驗證失敗。舊 task 沒停到 `cancelled` 就停住；worktree workspace 有 `working`／`blocked` Agent 就拒絕（舊 Lead／Worker 還在忙不處理）；原 Lead idle／done 才沿用，否則在原 worktree 開新 pane。完整流程見 SPEC「重啟中斷的卡片任務」。
+
+**第 3 點：自動接續（2026-12-16，已修正、待驗收；原始碼、build 與單元測試，不是實機）：**autopick 撿起後被重啟中斷的卡，bridge 重啟後在 autopick 的同一個單卡佇列自動執行一次 `card resume`（沿用 `resumeCardFlow`、`continueAfterCodingTask`，不重寫 PR #502）。**預設開啟**；`policy.yml` 加 `auto_resume: false` 關閉（bridge 不寫該檔，`card policy` 會顯示狀態）。每張卡上限 1 次，依流程紀錄 `auto_resumed` 計算、重啟後仍有效；先記錄再接續，記錄失敗不接續。非 autopick 專案、手動指派的卡、readonly、沒有 `recovery` 的 blocked task 只通知。與手動 `card resume` 共用進行中鎖。新增測試於 `test/policy.test.ts`、`test/card-resume.test.ts`（既有測試未修改）。**未驗證：**實機重啟後自動接續、L1／L2 後續、Discord 通知內容；下一步：沙盒 autopick 卡執行中重啟 bridge 驗收。
 
 **測試（2026-12-16，本機 macOS，原始碼與 build 層級，不是實機）：**新增 `test/card-resume.test.ts`（第 1、2 點）；既有測試未修改，結果見下方「測試結果」。
 
@@ -79,7 +81,7 @@
 
 **與 SPEC 描述的差異（不影響安全）：**SPEC 寫 worktree workspace 有 `working` Agent 時會拒絕並列出 pane；這次在更早的 cancel 步驟就停下，訊息列的是 cancel 的原因（`<pane>: session identity unknown; no signal sent`），沒有走到列 pane 的檢查。另外，同一次 `card resume` 會先把舊 task 從 `blocked` 推到 `cancelling` 再停下，不是「零變更」；這符合 SPEC 第 (1) 步（拒絕條件通過後才 cancel），但使用者看到的是 task 狀態已改變。
 
-**未驗證／下一步：**Discord 下 `card resume` 未實測；舊 Lead 已關閉時另開 Lead pane、worktree workspace 已關閉時重開的路徑未實測；L1／L2 專案完成後走到 PR／loop 未實測。重啟前已中斷的舊 task 不會補記事件或補送通知。第 3 點自動接續見 `REQ-20261216-restart-auto-resume-auto`。
+**未驗證／下一步：**Discord 下 `card resume` 未實測；舊 Lead 已關閉時另開 Lead pane、worktree workspace 已關閉時重開的路徑未實測；L1／L2 專案完成後走到 PR／loop 未實測。重啟前已中斷的舊 task 不會補記事件或補送通知。第 3 點自動接續已實作、尚未實機驗收（見上方「第 3 點」）。
 
 ---
 
@@ -108,7 +110,7 @@
 - 角色快照在任務建立時凍結，任務中改卡片的 `lead`／`roles` 對進行中的任務無效。
 - 本機 claude Worker 的 shell 工具會擋單獨的長 `sleep`，實測時無法用它製造等待空檔。
 
-**根因：**設計缺口，不是 bug：SPEC「重啟後 non-terminal task 不自動執行」只定義了標成 blocked，沒有通知也沒有接續入口（2026-12-16 已實作通知與 `card resume`，自動接續尚未實作）。額度用完換人（`REQ-20261111-quota-handoff`）不在這次範圍。
+**根因：**設計缺口，不是 bug：SPEC「重啟後 non-terminal task 不自動執行」只定義了標成 blocked，沒有通知也沒有接續入口（2026-12-16 已實作通知與 `card resume`；自動接續已實作、待實機驗收）。額度用完換人（`REQ-20261111-quota-handoff`）不在這次範圍。
 
 **測試結果（2026-12-16，本機 macOS，原始碼與 build 層級）：**`npm run typecheck` 通過；`npm test` 2828 個測試、2827 通過、0 失敗、1 略過（既有測試未修改）。**不是 Discord／Herdr／CLI 端到端驗收；bridge 尚未重啟或部署。**
 

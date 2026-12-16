@@ -24,7 +24,7 @@ import type { CardAssignment } from "./card-assignments.js";
 import type { StaleWorktree } from "./card-worktrees.js";
 import { describeRemoval, recordCleanupOnCard } from "./card-cleanup.js";
 import { levelFor, type LoadedPolicy } from "./policy.js";
-import type { ResumeOutcome } from "./card-resume.js";
+import { isResumeActive, tryBeginResume, endResume, type ResumeOutcome } from "./card-resume.js";
 import type { Card } from "./card.js";
 import type { CommitOutcome } from "./card-commit.js";
 import type { CleanupResult, PreparedWorktree } from "./card-worktree-flow.js";
@@ -406,7 +406,6 @@ export function readLocalCardFile(file: string): string {
 // 同一個程序內正在指派的卡片：startTask 之後、卡片狀態更新之前有 await，
 // 沒有這個保護時同時兩次 assign 都會看到 ready 而各啟動一個任務。
 const assigning = new Set<string>();
-const resuming = new Set<string>();
 
 async function resumeCardCommand(
   args: string[],
@@ -417,9 +416,8 @@ async function resumeCardCommand(
   const id = args[0]!;
   if (!isCardId(id)) throw new Error(`${id} 不是合法的卡片 id`);
   if (!deps.resumeCard) throw new Error("這個環境不支援 card resume");
-  if (resuming.has(id) || assigning.has(id) || reviewing.has(id))
+  if (isResumeActive(id) || assigning.has(id) || reviewing.has(id) || !tryBeginResume(id))
     throw new Error(`卡片 ${id} 正在指派、接續、review、修正、loop 或 merge 中`);
-  resuming.add(id);
   assigning.add(id);
   reviewing.add(id);
   try {
@@ -434,7 +432,7 @@ async function resumeCardCommand(
   } finally {
     reviewing.delete(id);
     assigning.delete(id);
-    resuming.delete(id);
+    endResume(id);
   }
 }
 
@@ -1345,6 +1343,9 @@ function showPolicy(args: string[], deps: CardCommandDeps): string {
     );
     for (const [name, repoPath] of picks)
       lines.push(`- ${name} → ${repoPath}（${loaded.policy.projects[name]}）`);
+    lines.push(
+      `重啟後自動接續（auto_resume）：${loaded.policy.autoResume === false ? "關閉（policy.yml 設了 auto_resume: false）；只通知，用 `card resume <id>` 手動接續" : "開啟（預設；每張卡最多 1 次，依流程紀錄計算；policy.yml 加 auto_resume: false 可關閉）"}`,
+    );
   }
   lines.push(
     "等級：L0 只在 worktree／分支工作、不 push；L1 push 分支並開 PR、由人 merge；L2 review、測試與 CI 都過後自動 merge。",

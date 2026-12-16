@@ -41,6 +41,8 @@ export interface Policy {
   autopick?: Record<string, string>;
   /** 自動撿卡時 bridge 自己開的 Lead 種類；只有設定過才存在，預設 [claude]。 */
   autopickLead?: AutopickLead[];
+  /** 重啟後自動接續中斷的 autopick 卡；省略＝開啟，`auto_resume: false` 關閉。 */
+  autoResume?: boolean;
 }
 
 export const DEFAULT_POLICY: Policy = Object.freeze({
@@ -58,6 +60,7 @@ const TOP_KEYS = [
   "projects",
   "autopick",
   "autopick_lead",
+  "auto_resume",
 ];
 const MAX_AUTOPICK = 20;
 
@@ -111,6 +114,10 @@ export function parsePolicy(text: string): ParsePolicyResult {
             `invalid "autopick_lead"; use ${AUTOPICK_LEADS.join(", ")}`,
           );
         policy.autopickLead = candidates as AutopickLead[];
+      } else if (key === "auto_resume") {
+        if (value !== "true" && value !== "false")
+          return fail(n, 'invalid "auto_resume"; use true or false');
+        policy.autoResume = value === "true";
       } else if (key === "version") {
         if (value !== "1")
           return fail(n, 'unsupported version; only "version: 1" is known');

@@ -13,7 +13,21 @@ import { parsePolicy, type LoadedPolicy } from "../src/policy.js";
 import { TeamTaskEngine } from "../src/team-task-engine.js";
 import { TeamTaskStore } from "../src/team-task-store.js";
 import { continueAfterCodingTask, type AutopickSteps } from "../src/autopick.js";
+import { runCardCommand, type CardCommandDeps } from "../src/card-command.js";
+import { createAutopicker, type AutopickReport } from "../src/autopick.js";
+import type { LogEntry } from "../src/card-ledger.js";
 import {
+  AUTO_RESUME_MAX_ATTEMPTS,
+  autoResumeCount,
+  autoResumedEventId,
+  endResume,
+  isResumeActive,
+  pickAutoResumeCandidate,
+  runAutoResume,
+  tryBeginResume,
+  wasAutopickTask,
+  type AutoResumeJob,
+  type PickAutoResumeInput,
   interruptedEventId,
   recordInterruptedCardTasks,
   resumeCardFlow,
@@ -397,4 +411,213 @@ test("continuation stops without committing when the task did not complete", asy
   assert.equal(report.outcome, "stopped");
   assert.equal(report.lastStep, "task");
   assert.deepEqual(commands, []);
+});
+
+// ───────────── 第 3 點：自動接續（ISSUE-271） ─────────────
+
+let entrySeq = 0;
+const entry = (event: string, text = ""): LogEntry => ({ time: NOW, event, text, eventId: `${event}-${++entrySeq}` });
+const picked = (): LogEntry[] => [entry("autopick_picked", "bridge 已撿起卡片"), entry("started", "開始執行 task task-old")];
+const AUTO_POLICY = (extra = "") => {
+  const parsed = parsePolicy(`${extra}version: 1\nprojects:\n  ${PROJECT}: L1\nautopick:\n  ${PROJECT}: ${REPO}\n`);
+  assert.ok(parsed.ok);
+  return parsed.policy;
+};
+const view: ResumeTaskView = { taskId: "task-old", state: "blocked", codingMode: true, recovery: { status: "recoverable" }, lead: agent() };
+
+function pickInput(over: Partial<PickAutoResumeInput> = {}, wt = os.tmpdir()): PickAutoResumeInput {
+  return {
+    policy: AUTO_POLICY(),
+    cards: [baseCard()],
+    skip: new Set(),
+    entries: () => picked(),
+    task: () => view,
+    worktree: () => ({ path: wt, repoPath: REPO }),
+    ...over,
+  };
+}
+
+test("auto_resumed event validates and its event id always fits 64 chars", () => {
+  const built = buildLogEntry({ event: "auto_resumed", fromTaskId: "task-1", time: NOW, eventId: "x-1" });
+  assert.ok(built.ok);
+  assert.equal(buildLogEntry({ event: "auto_resumed", fromTaskId: "bad id", time: NOW, eventId: "x-2" }).ok, false);
+  for (const id of ["task-1", "a".repeat(51), "a".repeat(52), "a".repeat(80)]) {
+    const eventId = autoResumedEventId(id);
+    assert.ok(eventId.length <= 64 && /^[A-Za-z0-9_-]{1,64}$/.test(eventId), eventId);
+    assert.equal(autoResumedEventId(id), eventId);
+  }
+  assert.equal(autoResumedEventId("task-1"), "task-1-auto-resumed");
+});
+
+test("wasAutopickTask finds the autopick origin of the exact task", () => {
+  assert.equal(wasAutopickTask(picked(), "task-old"), true);
+  assert.equal(wasAutopickTask([entry("assigned", "x"), entry("started", "開始執行 task task-old")], "task-old"), false);
+  assert.equal(wasAutopickTask([...picked(), entry("resumed"), entry("started", "開始執行 task task-2")], "task-2"), false);
+  assert.equal(wasAutopickTask([...picked(), entry("started", "開始執行 task task-2")], "task-2"), false);
+  assert.equal(wasAutopickTask([entry("autopick_picked", "x")], "task-old"), true);
+  const ten = [entry("autopick_picked", "x"), entry("started", "開始執行 task task-10"), entry("started", "開始執行 task task-1")];
+  assert.equal(wasAutopickTask(ten, "task-10"), true);
+  assert.equal(wasAutopickTask(ten, "task-1"), false);
+});
+
+test("pickAutoResumeCandidate picks the earliest interrupted autopick card", () => {
+  const a = baseCard({ id: "REQ-20261216-b", created: "2026-12-14" });
+  const b = baseCard({ id: "REQ-20261216-a", created: "2026-12-14" });
+  const c = baseCard({ id: "REQ-20261216-c", created: "2026-12-10" });
+  const job = pickAutoResumeCandidate(pickInput({ cards: [a, b, c] }));
+  assert.equal(job?.card.id, "REQ-20261216-c");
+  assert.equal(job?.fromTaskId, "task-old");
+  assert.equal(job?.project, PROJECT);
+  assert.equal(job?.level, "L1");
+  assert.equal(pickAutoResumeCandidate(pickInput({ cards: [a, b] }))?.card.id, "REQ-20261216-a");
+  assert.equal(AUTO_RESUME_MAX_ATTEMPTS, 1);
+});
+
+test("pickAutoResumeCandidate skips every ineligible card", () => {
+  const none = (over: Partial<PickAutoResumeInput>) => assert.equal(pickAutoResumeCandidate(pickInput(over)), undefined);
+  none({ policy: AUTO_POLICY("auto_resume: false\n") });
+  const plain = parsePolicy(`version: 1\nprojects:\n  ${PROJECT}: L1\n`);
+  assert.ok(plain.ok);
+  none({ policy: plain.policy });
+  none({ entries: () => [entry("assigned", "x"), entry("started", "開始執行 task task-old")] });
+  none({ skip: new Set([ID]) });
+  none({ isBusy: () => true });
+  none({ cards: [baseCard({ status: "ready" })] });
+  none({ cards: [baseCard({ mode: "readonly" })] });
+  none({ cards: [baseCard({ tasks: [] })] });
+  none({ task: () => ({ ...view, recovery: undefined }) });
+  none({ task: () => ({ ...view, state: "running" }) });
+  none({ task: () => ({ ...view, codingMode: false }) });
+  none({ task: () => undefined });
+  none({ worktree: () => undefined });
+  none({ worktree: () => ({ path: path.join(os.tmpdir(), "no-such-dir-resume-test"), repoPath: REPO }) });
+  none({ entries: () => undefined });
+});
+
+test("the auto-resume cap survives a restart because it is counted from the ledger", (t) => {
+  const dir = tmp(t, "card-auto-cap-");
+  const rootDir = path.join(dir, "cards");
+  fs.mkdirSync(rootDir, { mode: 0o700 });
+  assert.ok(new CardStore(rootDir).create(baseCard()).ok);
+  const first = new CardStore(rootDir);
+  const appended = first.appendLog(ID, picked());
+  assert.ok(appended.ok, JSON.stringify(appended));
+  const read = (store: CardStore) => {
+    const log = store.readLog(ID);
+    assert.ok(log.ok);
+    return log.entries;
+  };
+  assert.equal(autoResumeCount(read(new CardStore(rootDir))), 0);
+  assert.ok(pickAutoResumeCandidate(pickInput({ entries: () => read(new CardStore(rootDir)) })));
+  assert.ok(first.recordEvent(ID, { event: "auto_resumed", fromTaskId: "task-old", time: NOW, eventId: autoResumedEventId("task-old") }).ok);
+  const fresh = new CardStore(rootDir);
+  assert.equal(autoResumeCount(read(fresh)), 1);
+  assert.equal(pickAutoResumeCandidate(pickInput({ entries: () => read(fresh) })), undefined);
+  assert.ok(pickAutoResumeCandidate(pickInput({ entries: () => read(fresh), maxAttempts: 2 })));
+});
+
+function jobFor(): AutoResumeJob {
+  return { card: baseCard(), project: PROJECT, repoPath: REPO, level: "L1", fromTaskId: "task-old" };
+}
+
+test("runAutoResume records first, resumes, then continues like autopick", async () => {
+  const { steps, commands } = fakeSteps();
+  const order: string[] = [];
+  const report = await runAutoResume(jobFor(), {
+    steps,
+    recordAutoResumed: () => (order.push("record"), true),
+    resume: async () => void order.push("resume"),
+  });
+  assert.deepEqual(order, ["record", "resume"]);
+  assert.deepEqual(commands, [`card commit ${ID}`, `card pr ${ID}`]);
+  assert.equal(report.outcome, "reached");
+  assert.equal(report.log[0], "resume");
+});
+
+test("runAutoResume does not resume when the record fails or throws", async () => {
+  for (const record of [() => false, () => { throw new Error("disk"); }]) {
+    const { steps, commands } = fakeSteps();
+    let resumed = false;
+    const report = await runAutoResume(jobFor(), { steps, recordAutoResumed: record, resume: async () => void (resumed = true) });
+    assert.equal(resumed, false);
+    assert.equal(report.outcome, "failed");
+    assert.match(report.reason ?? "", /沒有接續/);
+    assert.deepEqual(commands, []);
+  }
+});
+
+test("runAutoResume reports a failed resume without commit, pr or loop", async () => {
+  const { steps, commands } = fakeSteps();
+  const report = await runAutoResume({ ...jobFor(), level: "L2" }, {
+    steps,
+    recordAutoResumed: () => true,
+    resume: async () => { throw new Error("Lead 沒有就緒"); },
+  });
+  assert.equal(report.outcome, "failed");
+  assert.match(report.reason ?? "", /自動接續失敗：Lead 沒有就緒/);
+  assert.deepEqual(commands, []);
+});
+
+test("auto-resume shares the autopick single-card queue", async () => {
+  const ready = baseCard({ id: "REQ-20261216-ready", status: "ready", tasks: [], projects: [PROJECT] });
+  const policy = AUTO_POLICY();
+  const events: string[] = [];
+  let release: () => void = () => undefined;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  const reports: AutopickReport[] = [];
+  const attemptedByPick: ReadonlySet<string>[] = [];
+  const { steps } = fakeSteps();
+  steps.startLead = async () => (events.push("autopick-start"), { close: async () => undefined });
+  const picker = createAutopicker({
+    policy: () => ({ status: "loaded", policy, file: "policy.yml" }),
+    readyCards: () => [ready],
+    steps,
+    onReport: (report) => void reports.push(report),
+    autoResume: {
+      pick: (_policy, skip) => {
+        attemptedByPick.push(new Set(skip));
+        return pickAutoResumeCandidate(pickInput({ policy, skip }));
+      },
+      run: async (job) => {
+        events.push(`resume-start:${job.card.id}`);
+        await gate;
+        events.push("resume-end");
+        return { cardId: job.card.id, project: job.project, level: job.level, outcome: "reached", lastStep: "pr", log: ["resume"] };
+      },
+    },
+  });
+  const first = picker.tick();
+  assert.ok(first);
+  assert.equal(picker.tick(), undefined);
+  assert.deepEqual(events, [`resume-start:${ID}`]);
+  release();
+  await first;
+  assert.equal(picker.busy, false);
+  assert.deepEqual(events, [`resume-start:${ID}`, "resume-end"]);
+  const second = picker.tick();
+  assert.ok(second);
+  await second;
+  assert.ok(events.includes("autopick-start"));
+  assert.equal(reports.length, 2);
+  assert.equal(reports[0]!.cardId, ID);
+  assert.equal(events.filter((item) => item.startsWith("resume-start")).length, 1);
+  assert.ok(attemptedByPick.at(-1)?.has(ID));
+});
+
+test("the resume lock prevents concurrent resumes of one card", () => {
+  assert.equal(isResumeActive("REQ-lock"), false);
+  assert.equal(tryBeginResume("REQ-lock"), true);
+  assert.equal(isResumeActive("REQ-lock"), true);
+  assert.equal(tryBeginResume("REQ-lock"), false);
+  endResume("REQ-lock");
+  assert.equal(isResumeActive("REQ-lock"), false);
+  assert.equal(tryBeginResume("REQ-lock"), true);
+  endResume("REQ-lock");
+});
+
+test("card policy shows auto_resume on by default and off when disabled", async () => {
+  const text = async (policy: PickAutoResumeInput["policy"]) =>
+    runCardCommand(["policy"], { policy: () => ({ status: "loaded", policy, file: "policy.yml" }) } as unknown as CardCommandDeps);
+  assert.match(await text(AUTO_POLICY()), /重啟後自動接續（auto_resume）：開啟/);
+  assert.match(await text(AUTO_POLICY("auto_resume: false\n")), /auto_resume）：關閉.*auto_resume: false/);
 });

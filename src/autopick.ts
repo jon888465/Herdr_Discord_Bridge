@@ -11,6 +11,7 @@
 
 import type { AgentProfile } from "./agent-pool.js";
 import type { Card } from "./card.js";
+import type { AutoResumeJob } from "./card-resume.js";
 import { effectiveCardLead } from "./card-defaults.js";
 import type { CardEvent } from "./card-events.js";
 import type { LeadSpec } from "./card-lead.js";
@@ -397,6 +398,11 @@ export interface AutopickerDeps {
   /** config.json 的 cardDefaults 與 agentProfiles，供解析有效 Lead 與角色預設。 */
   defaults?: AutopickDefaults;
   onRejected?(card: Card, reason: string): unknown;
+  /** 重啟後自動接續中斷的 autopick 卡；與撿卡共用同一個單卡佇列。 */
+  autoResume?: {
+    pick(policy: Policy, skip: ReadonlySet<string>): AutoResumeJob | undefined;
+    run(job: AutoResumeJob): Promise<AutopickReport>;
+  };
 }
 
 /**
@@ -406,6 +412,7 @@ export interface AutopickerDeps {
 export function createAutopicker(deps: AutopickerDeps) {
   const attempted = new Set<string>();
   const rejected = new Set<string>();
+  const resumeAttempted = new Set<string>();
   let running: Promise<void> | undefined;
   return {
     get busy(): boolean {
@@ -440,6 +447,21 @@ export function createAutopicker(deps: AutopickerDeps) {
         if (reason && !rejected.has(key)) {
           if (deps.onRejected?.(card, reason) !== false) rejected.add(key);
         }
+      }
+      const resume = deps.autoResume?.pick(loaded.policy, resumeAttempted);
+      if (resume) {
+        resumeAttempted.add(resume.card.id);
+        const resumeRun = deps.autoResume!.run;
+        running = (async () => {
+          try {
+            await deps.onReport(await resumeRun(resume));
+          } catch (error) {
+            deps.onError?.(error);
+          } finally {
+            running = undefined;
+          }
+        })();
+        return running;
       }
       const job = pickNext(
         loaded.policy,

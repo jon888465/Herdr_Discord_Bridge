@@ -13,11 +13,12 @@ import { projectName } from "./card-projects.js";
 import { directoryMissing, type CardWorktree, type CardWorktreeStore } from "./card-worktrees.js";
 import { agentNameForCard } from "./card-worktree-flow.js";
 import { roleEvent, recordRoleSafely } from "./card-events.js";
-import { levelFor, type LoadedPolicy, type PolicyLevel } from "./policy.js";
+import type { LogEntry } from "./card-ledger.js";
+import { autopickFor, levelFor, type LoadedPolicy, type Policy, type PolicyLevel } from "./policy.js";
 import type { AgentStartPort } from "./agent-start.js";
 import { startAgentInPane } from "./agent-start.js";
 import type { CardAssignment } from "./card-assignments.js";
-import { continueAfterCodingTask } from "./autopick.js";
+import { continueAfterCodingTask, type AutopickReport, type AutopickSteps } from "./autopick.js";
 import type { TeamTaskEngine } from "./team-task-engine.js";
 
 export { continueAfterCodingTask };
@@ -332,4 +333,129 @@ export function taskViewFrom(tasks: Pick<TeamTaskEngine, "store">): ResumeDeps["
       return undefined;
     }
   };
+}
+
+// ───────────────────────── 第 3 點：重啟後自動接續（ISSUE-271） ─────────────────────────
+
+/** 每張卡自動接續的次數上限；次數依卡片流程紀錄的 `auto_resumed` 計算，重啟後仍有效。 */
+export const AUTO_RESUME_MAX_ATTEMPTS = 1;
+
+const AUTO_RESUME_SAFE_ID = /^[A-Za-z0-9_-]{1,51}$/;
+/** 事件 id 上限 64 字元；「-auto-resumed」佔 13 字元。 */
+export function autoResumedEventId(fromTaskId: string): string {
+  return AUTO_RESUME_SAFE_ID.test(fromTaskId)
+    ? `${fromTaskId}-auto-resumed`
+    : `auto-resumed-${createHash("sha256").update(fromTaskId).digest("hex").slice(0, 40)}`;
+}
+
+/** 手動 `card resume` 與自動接續共用的進行中鎖，避免同一張卡同時接續。 */
+const activeResumes = new Set<string>();
+export function isResumeActive(cardId: string): boolean {
+  return activeResumes.has(cardId);
+}
+export function tryBeginResume(cardId: string): boolean {
+  if (activeResumes.has(cardId)) return false;
+  activeResumes.add(cardId);
+  return true;
+}
+export function endResume(cardId: string): void {
+  activeResumes.delete(cardId);
+}
+
+export interface AutoResumeJob {
+  card: Card;
+  project: string;
+  repoPath: string;
+  level: PolicyLevel;
+  fromTaskId: string;
+}
+
+export function autoResumeCount(entries: readonly LogEntry[]): number {
+  return entries.filter((entry) => entry.event === "auto_resumed").length;
+}
+
+/** 這個 task 是不是 autopick 撿起後啟動的：往前找最近的 `autopick_picked`，先遇到 `started`／`resumed` 就不是。 */
+export function wasAutopickTask(entries: readonly LogEntry[], taskId: string): boolean {
+  const startedAt = entries.findIndex((entry) => entry.event === "started" && entry.text === `開始執行 task ${taskId}`);
+  for (let i = (startedAt >= 0 ? startedAt : entries.length) - 1; i >= 0; i--) {
+    const event = entries[i]!.event;
+    if (event === "autopick_picked") return true;
+    if (event === "started" || event === "resumed") return false;
+  }
+  return false;
+}
+
+export interface PickAutoResumeInput {
+  policy: Policy;
+  cards: readonly Card[];
+  skip: ReadonlySet<string>;
+  entries(cardId: string): readonly LogEntry[] | undefined;
+  task(taskId: string): ResumeTaskView | undefined;
+  worktree(cardId: string): Pick<CardWorktree, "path" | "repoPath"> | undefined;
+  isBusy?: (cardId: string) => boolean;
+  maxAttempts?: number;
+}
+
+export function pickAutoResumeCandidate(input: PickAutoResumeInput): AutoResumeJob | undefined {
+  if (input.policy.autoResume === false) return undefined;
+  const max = input.maxAttempts ?? AUTO_RESUME_MAX_ATTEMPTS;
+  const candidates = input.cards
+    .filter(
+      (card) =>
+        card.status === "in_progress" && card.mode !== "readonly" && !input.skip.has(card.id) && !input.isBusy?.(card.id),
+    )
+    .sort((a, b) => (a.created === b.created ? a.id.localeCompare(b.id) : a.created < b.created ? -1 : 1));
+  for (const card of candidates) {
+    const lastId = card.tasks?.at(-1);
+    if (!lastId) continue;
+    const task = input.task(lastId);
+    if (!(task && task.codingMode && task.state === "blocked" && Boolean(task.recovery))) continue;
+    const worktree = input.worktree(card.id);
+    if (!worktree) continue;
+    try {
+      if (directoryMissing(worktree.path)) continue;
+    } catch {
+      continue;
+    }
+    const project = projectName("local", path.basename(worktree.repoPath));
+    if (!project || !autopickFor(input.policy, project)) continue;
+    const entries = input.entries(card.id);
+    if (!entries || !wasAutopickTask(entries, lastId) || autoResumeCount(entries) >= max) continue;
+    return { card, project, repoPath: worktree.repoPath, level: levelFor(input.policy, project), fromTaskId: lastId };
+  }
+  return undefined;
+}
+
+export interface AutoResumeIo {
+  recordAutoResumed(job: AutoResumeJob): boolean;
+  resume(job: AutoResumeJob): Promise<unknown>;
+  steps: AutopickSteps;
+}
+
+/** 先記錄 `auto_resumed`（記錄失敗就不接續，避免無上限重試），再接續並沿用 autopick 的後續流程。 */
+export async function runAutoResume(job: AutoResumeJob, io: AutoResumeIo): Promise<AutopickReport> {
+  const failed = (reason: string): AutopickReport => ({
+    cardId: job.card.id,
+    project: job.project,
+    level: job.level,
+    outcome: "failed",
+    lastStep: "assign",
+    reason,
+    log: [],
+  });
+  let recorded = false;
+  try {
+    recorded = io.recordAutoResumed(job);
+  } catch {
+    recorded = false;
+  }
+  if (!recorded) return failed("自動接續紀錄寫入失敗，沒有接續");
+  const log: string[] = [];
+  try {
+    await io.resume(job);
+  } catch (error) {
+    return failed(`自動接續失敗：${error instanceof Error ? error.message : String(error)}`);
+  }
+  log.push("resume");
+  return continueAfterCodingTask(job, io.steps, undefined, log);
 }
