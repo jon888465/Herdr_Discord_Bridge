@@ -1,5 +1,34 @@
 # Known Issues
 
+## ISSUE-283：人工修好的 review finding 沒有正式方法標成已修正，之後重審 pass 也不會結案，`card merge` 一直被擋
+
+更新日期：2026-12-16。狀態：**待調查**（觀察到一次；原因已讀程式確認，未修正）。
+
+**使用者可見症狀：**`REQ-20261216-local-merge-flow-design`（PR #518）review 留下 F3～F6（medium 以上）為 open。主控 session 手動修改文件處理了 F3、F4 等問題、推上新 commit，再請另一位 reviewer 在新 head 重審並判 pass。`card merge` 仍以「有 open 的 medium 以上 finding」拒絕。卡片上沒有指令能把這些 finding 改成 fixed 或 dismissed；直接改卡片內容會繞過審查守門，不應這樣做。最後由使用者在 GitHub 網頁上手動 merge，卡片上的 F3～F6 仍標 open。
+
+**預期行為：**人工（使用者或主控 session）在 bridge 的 `card fix` 之外修好的 finding，要有正式、留下紀錄的方法標成 fixed（交給下一輪 review 確認），或由使用者明確 dismiss（附理由）；之後在新 head 重審 pass 時，這些 finding 照一般流程轉成 resolved，`card merge` 就能放行。
+
+**重現方式／環境：**2026-12-16，本機 macOS，bridge main `d1a965f` 之後。卡片 PR 的 review 留下 medium 以上 open finding，在 `card fix`／`card loop` 之外手動推 commit 修正，再 `card review` 判 pass，最後 `card merge`。
+
+**已確認原因（讀 `src/card-command.ts` 與 `src/card-findings.ts`）：**
+- finding 狀態只能 open → fixed → resolved，或改成 dismissed（`src/card-findings.ts` 約第 101–107 行）。
+- 唯一把 finding 標成 fixed 的地方是 `card fix` 那一圈修正完成後（`src/card-command.ts` 約第 1158 行）；沒有使用者指令可以標 fixed 或 dismissed。
+- `card review` 判 pass 時只把 **fixed** 轉成 resolved（約第 1014–1030 行），不處理仍是 open 的舊 finding；重審 pass 不代表舊 finding 結案。
+- `card merge` 以 `blockingOpenFindings`（medium 以上的 open 數）擋下（`src/card-findings.ts` 約第 391 行）。
+
+守門本身沒有失效：人工修正沒有經過任何記錄，擋下是合理的；缺的是讓人工修正或使用者判斷留下紀錄的正式管道。
+
+**當次處理：**未改卡片 finding 狀態；使用者在 GitHub 網頁上手動 merge（`b11fea3`）。卡片上 F3～F6 仍為 open。
+
+**修正範圍：**無。可能方向：
+- 新增使用者指令，例如 `card finding <id> <F 編號> fixed|dismissed [理由]`，只限使用者（console 或 Discord 授權者）下，寫入流程紀錄；dismissed 必須附理由。
+- Agent 不能用這個指令替自己的 finding 結案，避免繞過審查。
+- 補單元測試：人工標 fixed 後重審 pass 會轉成 resolved、`card merge` 放行；dismissed 不擋 merge；不合法的狀態轉換被拒。
+
+**下一步：**開修正卡。
+
+
+
 ## ISSUE-282：人工同步分支後重跑 `card loop --merge`，loop 沿用舊 head 的 pass 跳過 review，停在 merge
 
 更新日期：2026-12-16。狀態：**待調查**（觀察到一次；原因已讀程式確認，未修正）。
