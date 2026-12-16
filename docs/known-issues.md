@@ -1,5 +1,26 @@
 # Known Issues
 
+## ISSUE-279：task 內 reviewer 判 pass 但附 nit，bridge 降成 inconclusive，卡片完成卻不能 commit；Lead 收尾報告仍寫 pass
+
+更新日期：2026-12-16。狀態：**待調查**（觀察到一次；降級規則已讀程式確認，修正方向未決定）。
+
+**使用者可見症狀：**`REQ-20261216-quota-gate` 的 task 完成、卡片標成 done，autopick 接著 commit 時失敗：「task … 還沒通過 review 與驗證（狀態 completed，階段 review）；只有 ready-to-integrate 的任務可以 commit」，通知標題是「review 條件、版本條件、狀態條件未滿足」。同一個版本第 3 輪 review 是 pass，第 4 輪 reviewer 在報告與 JSON 都寫 `"verdict":"pass"`，但附了兩條自己標為「nit，不阻擋」的 findings。Lead 的收尾報告寫「第 3、4 輪都給 pass」，與 bridge 記錄不一致。
+
+**預期行為：**reviewer 知道「pass 時 findings 必須是空的」；或不阻擋的備註有地方放、不會讓判定作廢；Lead 收尾時看得到 bridge 實際記錄的判定，不會誤報。
+
+**重現方式／環境：**2026-12-16，本機 macOS，bridge main `d630cff`。卡片 autopick L2，task 內 review 由本機 claude 擔任。
+
+**已確認原因（讀 `src/coding-workflow.ts`）：**
+- 約第 402 行：`verdict === "pass"` 且 `findings` 非空時，判定改成 `inconclusive`（`changes_requested` 沒有 findings 也改成 `inconclusive`）。task 記錄的 `reportedVerdict` 是降級後的值。
+- 約第 301 行給 reviewer 的回覆格式只有一個範例 `{"verdict":"pass|changes_requested|inconclusive","findings":[{"id":"f1","summary":"..."}]}`，沒有說明 pass 必須搭配空的 findings，也沒有 finding 的嚴重度可以標示「不阻擋」。
+- 最新一輪 review 是 inconclusive，task 的 coding 階段停在 review，不是 ready-to-integrate；但 Lead 仍收尾完成，卡片標成 done。Lead 依 reviewer 報告文字寫成 pass（根因未確認：是否看得到 bridge 降級後的判定）。
+
+**當次處理：**使用者決定在原 worktree 開第二輪 task，程式不改，只重跑 review 與 verify，並在描述寫明 pass 時 findings 要是空的、nit 寫在報告文字。
+
+**修正範圍：**無。可能方向（未決定）：(a) reviewer 提示寫明 pass 時 findings 必須是空陣列、nit 寫在報告文字；(b) finding 加嚴重度，low／nit 不讓 pass 降級（與 PR review 的規則一致）；(c) Lead 收尾前，bridge 提供最新判定與 coding 階段，最新 review 不是 pass 時不能把 task 收成完成。
+
+**下一步：**由使用者決定方向後開卡。
+
 ## ISSUE-278：task 刪掉開始前就留在 worktree 的未追蹤檔後，PR 預檢 `git add` 失敗，diff 上限沒有檢查
 
 更新日期：2026-12-16。狀態：**待調查**（觀察到一次；根因已讀程式確認，未修正）。
