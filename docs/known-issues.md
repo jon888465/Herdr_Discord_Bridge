@@ -1,6 +1,6 @@
 # Known Issues
 
-## ISSUE-279：task 內 reviewer 判 pass 但附 nit，bridge 降成 inconclusive，卡片完成卻不能 commit；Lead 收尾報告仍寫 pass
+## ISSUE-279：task 內 reviewer 判 pass 但附 nit，bridge 降成 inconclusive，卡片完成卻不能 commit；Lead 收尾報告仍寫 pass；只想重跑 review 時必須多派一個 implement
 
 更新日期：2026-12-16。狀態：**待調查**（觀察到一次；降級規則已讀程式確認，修正方向未決定）。
 
@@ -17,7 +17,9 @@
 
 **當次處理：**使用者決定在原 worktree 開第二輪 task，程式不改，只重跑 review 與 verify，並在描述寫明 pass 時 findings 要是空的、nit 寫在報告文字。
 
-**修正範圍：**無。可能方向（未決定）：(a) reviewer 提示寫明 pass 時 findings 必須是空陣列、nit 寫在報告文字；(b) finding 加嚴重度，low／nit 不讓 pass 降級（與 PR review 的規則一致）；(c) Lead 收尾前，bridge 提供最新判定與 coding 階段，最新 review 不是 pass 時不能把 task 收成完成。
+**第二個缺口：只想重跑 review 時必須多派一個 implement（2026-12-16，使用者決定併入本 issue）：**第二輪 task 照卡片只派 review 與 verify，review assignment 開始約 6 秒就失敗，原因 `coding review has no implementation artifact`；task 以「no passing review for the current version」失敗。已確認原因（讀 `src/team-task-engine.ts` 約第 405–436 行、`src/coding-workflow.ts` 約第 134 行）：review 的獨立性檢查要從**同一個 task** 的 implement artifact 取得作者的 pane 與 session，前一個 task 留下的 implement 不算。結果是拆卡、人工接手或本 issue 這類「程式已完成、只差 review」的情況，Lead 必須多派一個不改檔案的 implement assignment 才能接 review。當次第三輪 task 照這個做法重派（結果待補）。
+
+**修正範圍：**無。可能方向（未決定）：(a) reviewer 提示寫明 pass 時 findings 必須是空陣列、nit 寫在報告文字；(b) finding 加嚴重度，low／nit 不讓 pass 降級（與 PR review 的規則一致）；(c) Lead 收尾前，bridge 提供最新判定與 coding 階段，最新 review 不是 pass 時不能把 task 收成完成；(d) 同一個 worktree 的接續 task 可以沿用前一個 task 的 implement artifact 當作者紀錄（需確認版本指紋相同與作者 session 可查），或在 Lead 規劃提示寫明只重跑 review 時要先派不改檔案的 implement。
 
 **下一步：**由使用者決定方向後開卡。
 
