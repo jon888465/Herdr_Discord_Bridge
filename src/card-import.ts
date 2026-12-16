@@ -53,6 +53,10 @@ export function importCard(text: string, options: ImportOptions): ImportResult {
   const card = { ...built.card };
   delete card.autopick_workspace_id;
   delete card.autopick_workspace_label;
+  if (card.quota !== undefined) {
+    delete card.quota;
+    notes.push("quota override cleared");
+  }
   // Imported destinations are untrusted; the command records its own Discord thread.
   if (card.notify !== undefined) {
     delete card.notify;

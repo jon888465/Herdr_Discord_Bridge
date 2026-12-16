@@ -1089,4 +1089,19 @@ After a build, `scripts/herdr-agent-quota` prints one JSON object. It reads loca
 - Local Claude and agy read optional 0600 regular cache files up to 64 KiB (paths and opt-in snippets in both READMEs). Linked quota files/directories are skipped. Claude maps five_hour and seven_day to 300 and 10,080 minutes. agy accepts up to eight enabled bucket IDs matching `^[A-Za-z0-9._-]{1,32}$` ending in `-5h` or `-weekly`. Fraction gives a percentage, reset seconds are relative to capture time. Future capture/event times are ignored. Only quota fields and configured candidate IDs enter the report.
 - `unknown` has an empty window list, null data time and a fixed reason: `no rollout quota`, `no quota cache`, `invalid quota cache`, `no passive quota source` or `remote reading not implemented`. Local pi with an explicit LM Studio provider or lmstudio/ model has status `not-applicable` and reason `local model, no quota`. Remote Claude, agy and other kinds show `no remote passive quota source`. Remote Codex uses the same traversal and tail caps, skips symlinks, and returns only the event timestamp and numeric `primary`/`secondary` quota fields. The command writes at most 4 KiB to stdout and reads no credential files. Missing quota events produce `no rollout quota`. SSH failure, nonzero exit, malformed JSON, any field outside the output allowlist or oversized output produces `remote quota read failed`. The synchronous collector and the async collector without an SSH executor keep `remote reading not implemented`.
 - Coding task start captures an optional summary once for the Lead, including replanning. Each candidate line gives live remaining percentages and data time where available, or a status. Stale windows show no percentage. At most 40 lines and 4,000 characters include an omission notice when truncated and the advice to avoid large assignments on low remaining quota; unknown does not mean insufficient. Read failures allow planning to proceed.
-- The async report adds `possiblySharedWith` only when another entry of the same kind has a live window with the same name and duration and known use and reset, resets within five seconds, and usage within three percentage points. The summary labels this as possible sharing. The window name keeps agy model families separate. The hint is advisory for planning. Dispatch, role constraints and acceptance follow their existing rules. Pre-start quota checks are tracked in `REQ-20261216-quota-gate`.
+- The async report flags `possiblySharedWith` for same-kind entries whose live windows match name and duration, reset within five seconds and differ in usage by at most three percentage points. The summary flags possible sharing and keeps agy family names separate.
+
+<a name="pre-start-quota-gate"></a>
+
+### 卡片開始前的額度守門（ISSUE-246，REQ-20261216-quota-gate）
+
+- `card assign --coding` 與 coding autopick 在建 worktree 或啟動前檢查 Lead 與合併 `cardDefaults.roles` 後的有效角色。無角色約束時沿用既有 Worker 選擇規則，仍檢查 Lead。有效的 5h 或 weekly 任一剩餘 **低於 20%** 才觸發，剛好 20% 不觸發。原 Agent 額度為 `unknown` 時照常開始，亦不換人。過期或無百分比的視窗不判不足。
+- 替代者須符合原角色的 machine、profile 允許清單與能力，兩個視窗均有有效百分比且至少 20%（`unknown` 不算足夠），且不與原 Agent 共用額度（排除同 machine 同種類及判定可能共用者）。自動 Lead 仍受 `autopickLead` 限制。手動指派若沿用 workspace，僅從同 Team 的閒置 Agent 中選。`quota_swap` 記錄並通知本次換派的角色、原與新 Agent、原因及百分比。
+- 找不到替代者時不開始，卡片維持 `ready`。記錄 `failed` 並通知角色、Agent、剩餘百分比、重置時間（或未知）及放行方式。同角色、Agent、視窗重置去重。Autopick 同程序內失敗不重試，補上 `quota: ignore` 可重新挑選一次。
+- 手動用 `card assign <id> --coding --ignore-quota` 放行一次。營運卡片 frontmatter 的 `quota: ignore` 適用手動與 autopick，匯入會清除此欄。放行保留原選擇，以 `quota_override` 記錄已知不足的角色、Agent 與百分比。額度正常時沿用既有紀錄格式。任務中途換派由 `REQ-20261111-quota-handoff` 追蹤。
+
+**限制**
+
+- Coding 的 `autopick_picked` 移至 `validateJob` 通過額度守門後記錄，提前失敗會缺少此事件。唯讀卡仍由 `onPicked` 記錄。
+- 手動與 autopick 未傳 `authorSessions` 給 `evaluateQuotaGate`。Reviewer 與作者的 session 獨立性仍由派工與驗收守門執行。中途換派沿用 `pickQuotaReplacement` 時須傳入此參數。
+- agy 每台 machine 合併各模型家族的有效視窗，任一家族的低額度都可觸發守門。agy 的 `3p` 與 Claude／Codex 的額度各自獨立。家族拆分由 `REQ-20261216-agy-quota-per-family` 追蹤。

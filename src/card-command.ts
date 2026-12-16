@@ -10,7 +10,7 @@ import {
 // 只有 assign 會啟動 Team 任務，且只接受 ready 的卡片。
 
 import fs from "node:fs";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { notificationReason } from "./card-notify.js";
 import {
   CARD_STATUSES,
@@ -26,6 +26,8 @@ import { describeRemoval, recordCleanupOnCard } from "./card-cleanup.js";
 import { levelFor, type LoadedPolicy } from "./policy.js";
 import { isResumeActive, tryBeginResume, endResume, type ResumeOutcome } from "./card-resume.js";
 import type { Card } from "./card.js";
+import { sameCardRoles } from "./card-defaults.js";
+import { CARD_MODEL } from "./card-role-assignment.js";
 import type { CommitOutcome } from "./card-commit.js";
 import type { CleanupResult, PreparedWorktree } from "./card-worktree-flow.js";
 import type { PrOutcome } from "./card-pr-flow.js";
@@ -53,7 +55,32 @@ import { CardStore } from "./card-store.js";
 import { redactSecrets } from "./redact.js";
 import { redactOutbound } from "./redact-secrets.js";
 
+import { QuotaBlockedError, quotaBlockedReason, type QuotaPlan } from "./quota-gate.js";
+import type { QuotaReport } from "./agent-quota.js";
+import type { AgentRecord } from "./types.js";
+
+export interface CardQuotaSelection {
+  plan: QuotaPlan;
+  report: QuotaReport;
+  replacementLead?: AgentRecord;
+  originalLead?: AgentRecord;
+  worktree?: boolean;
+}
+
+export function rejectQuotaBlock(store: CardStore, id: string, plan: QuotaPlan, time: string): void {
+  if (!plan.blocked) return;
+  const reason = quotaBlockedReason(plan.blocked);
+  const block = plan.blocked;
+  const key = JSON.stringify([block.role, block.original.machine, block.original.agent, block.window.name, block.window.resetsAt]);
+  recordRoleSafely(() => store.recordEvent(id, {
+    event: "failed", code: "quota_blocked", reason, time,
+    eventId: `quota-blocked-${createHash("sha256").update(key).digest("hex").slice(0, 40)}`,
+  }));
+  throw new QuotaBlockedError(reason.replace("card assign <id>", `card assign ${id}`));
+}
+
 export interface CardCommandDeps {
+  checkQuota?: (card: Card, options: { ignore: boolean; worktree: boolean }) => Promise<CardQuotaSelection | undefined>;
   validateRoleCard?: (card: Card) => void;
   /** `<stateDirectory>/cards`。 */
   rootDir: string;
@@ -77,6 +104,8 @@ export interface CardCommandDeps {
       coding: boolean;
       cardId?: string;
       expectedRoles?: Card["roles"];
+      quota?: CardQuotaSelection;
+      expectedQuota?: { field: Card["quota"]; mode: Card["mode"] };
     },
   ) => Promise<{
     taskId: string;
@@ -177,7 +206,7 @@ export interface CardCommandDeps {
   /** 專案政策（唯讀）：`<config dir>/policy.yml` 的載入結果。 */
   policy: () => LoadedPolicy;
   /** `card assign --worktree`：建立 worktree、啟動同種 Agent、切換路由；失敗要丟出說明原因的錯誤。 */
-  prepareWorktree: (card: Card) => Promise<PreparedWorktree>;
+  prepareWorktree: (card: Card, quota?: CardQuotaSelection) => Promise<PreparedWorktree>;
   /** `card cleanup`：移除卡片的 worktree（永不強制）；髒檢出回報保留。 */
   cleanupWorktree: (cardId: string) => Promise<CleanupResult>;
   /** `card cleanup --stale`：整理目錄已不存在的索引項目（只改索引）。 */
@@ -489,9 +518,10 @@ async function assignCard(
 ): Promise<string> {
   const coding = args.includes("--coding");
   const useWorktree = args.includes("--worktree");
-  const rest = args.filter((arg) => arg !== "--coding" && arg !== "--worktree");
+  const ignoreQuota = args.includes("--ignore-quota");
+  const rest = args.filter((arg) => arg !== "--coding" && arg !== "--worktree" && arg !== "--ignore-quota");
   if (rest.length !== 1 || rest[0].startsWith("--"))
-    throw new Error("usage: card assign <id> [--coding] [--worktree]");
+    throw new Error("usage: card assign <id> [--coding] [--worktree] [--ignore-quota]");
   const id = rest[0];
   if (!isCardId(id)) throw new Error(`${id} 不是合法的卡片 id`);
   if (assigning.has(id)) throw new Error(`卡片 ${id} 正在指派中`);
@@ -518,11 +548,23 @@ async function assignCard(
     const built = buildAssignmentPrompt(card);
     if (!built.ok) throw new Error(built.error);
 
+    const quota = coding
+      ? await deps.checkQuota?.(card, { ignore: ignoreQuota || card.quota === "ignore", worktree: useWorktree })
+      : undefined;
+    if (quota) {
+      const fresh = store.read(id);
+      if (!fresh.ok || fresh.card.status !== "ready" || fresh.card.mode !== card.mode ||
+          fresh.card.quota !== card.quota ||
+          !sameCardRoles(fresh.card.roles, card.roles))
+        throw new Error("卡片狀態或角色宣告在額度檢查後改變，未開始");
+      rejectQuotaBlock(store, id, quota.plan, deps.now());
+    }
+
     // worktree 先於任務：失敗時卡片完全不動；成功後即使任務沒啟動，worktree 也已記在索引與卡片上。
     let prepared: PreparedWorktree | undefined;
     const worktreeWarnings: string[] = [];
     if (useWorktree) {
-      prepared = await deps.prepareWorktree(card);
+      prepared = await (quota ? deps.prepareWorktree(card, quota) : deps.prepareWorktree(card));
       recordWorktreeOnCard(store, id, prepared, deps, worktreeWarnings);
       // Agent 還沒準備好（例如 Claude Code 在等你確認「信任這個資料夾」）：不替你確認，也不啟動任務。
       if (!prepared.agentReady)
@@ -539,6 +581,7 @@ async function assignCard(
         coding,
         cardId: id,
         ...(card.roles ? { expectedRoles: structuredClone(card.roles) } : {}),
+        ...(quota ? { quota, expectedQuota: { field: card.quota, mode: card.mode } } : {}),
       });
     } catch (error) {
       if (!prepared) throw error;
@@ -560,6 +603,35 @@ async function assignCard(
     // 任務已經啟動：之後的卡片更新失敗只警告，不丟錯誤，否則使用者會以為沒指派而重複指派。
     const today = deps.now().slice(0, 10);
     const warnings: string[] = [...worktreeWarnings];
+    const quotaNotices: string[] = [];
+    for (const action of quota?.plan.actions ?? []) {
+      const { event, role, original, window } = action;
+      const entry = {
+        event, role, machine: original.machine, agent: original.agent,
+        window: window.windowMinutes === 300 ? "5h" : "weekly",
+        remainingPercent: window.remainingPercent,
+        time: assignedAt,
+        eventId: `quota-${createHash("sha256").update(`${task.taskId}:${event}:${role}:${original.machine}:${original.agent}`).digest("hex").slice(0, 40)}`,
+        ...(original.model && CARD_MODEL.test(original.model) ? { model: original.model } : {}),
+        ...(event === "quota_swap" ? {
+          replacementMachine: action.replacement.machine,
+          replacementAgent: action.replacement.agent,
+          replacementModel: action.replacement.model,
+          replacementRemainingPercent: action.remaining,
+        } : {}),
+      };
+      let recorded = false;
+      recordRoleSafely(() => {
+        const result = store.recordEvent(id, entry);
+        recorded = result.ok;
+        return result;
+      });
+      if (!recorded) warnings.push(`額度紀錄 ${event}（${role}）寫入失敗`);
+      if (event === "quota_swap")
+        quotaNotices.push(
+          `額度低於門檻，改派 ${role}：${original.machine}/${original.agent} ${entry.window} 剩 ${entry.remainingPercent}% → ${action.replacement.machine}/${action.replacement.agent}（最低剩 ${action.remaining}%）`,
+        );
+    }
     const note = (what: string, error: string): void => {
       warnings.push(`${what}：${error}`);
     };
@@ -599,6 +671,7 @@ async function assignCard(
     const lines = [
       `已指派 ${id} 給 ${task.lead.agent}（${task.lead.machine}），task ${task.taskId}${coding ? "（--coding）" : ""}`,
     ];
+    lines.push(...quotaNotices);
     if (prepared)
       lines.push(
         `worktree：${prepared.path}（分支 ${prepared.branch}，workspace ${prepared.workspaceId}）；這個 thread 的路由已切到該 workspace，Agent 在那裡工作。`,

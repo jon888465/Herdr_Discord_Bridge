@@ -45,6 +45,8 @@
 
 選填：`source`、`project`、`links`（`{ related_docs: [...], related_issues: [...], parent: <id> }`）、`external`（`{ notion: ..., github: ..., mantis: ... }`，值為字串或 `null`）。
 
+`quota` 為營運卡片選填欄位，唯一合法值是 `ignore`。它允許 coding autopick 或手動 coding 指派略過開始前的額度守門；若已知額度低於門檻，bridge 會寫入強制放行紀錄。匯入會清除此欄；本機營運卡片可由使用者明確加回。
+
 內文第一個 `#` 為標題（應與 `title` 相同），其後章節慣例為：描述、驗收條件（`- [ ]` 清單）、非目標、風險、待確認、執行結果。
 
 ### 5. 狀態與寫入權
