@@ -1,5 +1,23 @@
 # Known Issues
 
+## ISSUE-282：人工同步分支後重跑 `card loop --merge`，loop 沿用舊 head 的 pass 跳過 review，停在 merge
+
+更新日期：2026-12-16。狀態：**待調查**（觀察到一次；原因已讀程式確認，未修正）。
+
+**使用者可見症狀：**PR #516 第一次 loop 在舊 head `6c5d625` review pass 後因 CI 偶發失敗停下（ISSUE-281）。主控 session 用 `gh pr update-branch` 同步分支（新 head `bdb58be`）後重跑 `card loop --merge`；loop 沒有 review，直接等 CI，CI 通過後 `card merge` 拒絕：「review 通過的是 head 6c5d625…，但 PR 現在的 head 是 bdb58be…（review 之後有新的 commit）；請重新 review」，通知標題「review 條件、版本條件未滿足」。
+
+**預期行為：**loop 開始時若最新一輪 pass 的 head 不是 PR 目前的 head，應先在目前 head 重新 review，再等 CI、merge。
+
+**重現方式／環境：**2026-12-16，本機 macOS，bridge main `d630cff`。PR 已有某個 head 的 review pass，之後在 loop 之外改變 PR head（人工 `update-branch`、人工推 commit），再下 `card loop --merge`。
+
+**已確認原因（讀 `src/card-loop.ts` 約第 184–187 行與 `src/card-command.ts` 約第 1258 行）：**loop 每一步讀卡片的 `latestVerdict`，只要最新一輪是 `pass` 且 loop 本身沒有標記需要重審（`needsReview`）就直接進入等 CI 與 merge；`latestVerdict` 不帶這一輪 review 的 head，也沒有和 PR 目前的 head 比對。`needsReview` 只在 loop 自己 push 或自動同步（ISSUE-274）後才設定，loop 外部造成的 head 改變不會觸發重審。守門沒有失效：`card merge` 仍以 head 不一致拒絕，只是多走一趟 CI 等待、停下要人處理。
+
+**當次處理：**手動 `card review` 在新 head 判 pass，再 `card merge`（`d1a965f`）。
+
+**修正範圍：**無。可能方向：loop 取得 `latestVerdict` 時一併帶 review 的 head，開始時（或每一步）與 PR 目前的 head 比對，不同就先 review；補單元測試（外部改變 head 後重跑 loop 會先 review）。
+
+**下一步：**開修正卡。
+
 ## ISSUE-281：GitHub CI 的 ubuntu 偶發測試失敗，與 PR 改動無關，重跑後通過
 
 更新日期：2026-12-16。狀態：**待調查**（同日觀察到 2 次、不同測試；根因未確認）。
