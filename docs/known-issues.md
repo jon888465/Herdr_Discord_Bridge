@@ -1,5 +1,21 @@
 # Known Issues
 
+## ISSUE-276：bridge 重啟後 console 選取的 Agent 已不在，console 手動 `card assign` 失敗
+
+更新日期：2026-12-16。狀態：**待調查**（觀察到一次；根因未完全確認）。
+
+**使用者可見症狀：**bridge 以 `scripts/run.sh -r` 重啟後，console 啟動訊息有「⚠️ Console Agent: selected Agent exited; use agent use <pane> again」。之後在 console 下 `card assign REQ-20261216-s274-loop-b --coding --worktree`（卡片已 ready、有 `lead:` 欄位），回覆「❌ Lead pane <pane id> is stale or unavailable」（pane 為 console 先前選取、已結束的 Agent），任務沒有啟動。
+
+**預期行為：**卡片有 `lead:` 且帶 `--worktree` 時，應依卡片的 Lead 設定在新 worktree 啟動，不依賴 console 先前選取的 pane；或至少在錯誤訊息說明要先 `agent use <pane>`。
+
+**重現方式／環境：**2026-12-16，本機 macOS，bridge main `a40fda1`，重啟後未執行 `agent use`。卡片專案為沙盒 repo（L2）。autopick 撿同一類卡片不受影響（同日 `REQ-20261216-s274-loop-a` 正常執行）。
+
+**初步判斷（讀 `src/main.ts` 約第 2626–2641 行，未以測試確認）：**啟動任務時 Lead 取自 console 路由的 active target（`runtime.routing.workspaceActiveTarget`），該 pane 在 Herdr 的 agent 清單中找不到就丟出這個錯誤。尚未確認 `--worktree` 的手動 assign 是否本來就應改用卡片 `lead:` 的設定，或這是預期限制。
+
+**當次處理：**卡片改回 draft 後取消；ISSUE-274 驗收改用手動開的 PR 讓 main 前進。
+
+**修正範圍：**無。**下一步：**確認手動 `card assign --worktree` 的 Lead 選擇規則（console 路由或卡片 `lead:`），再決定修程式或改錯誤訊息與文件。
+
 ## ISSUE-275：bridge 自動接續時取消舊 task，流程紀錄把取消來源記成 `user`
 
 更新日期：2026-12-16。狀態：**待調查**（觀察到一次；不影響接續結果，根因未確認）。
@@ -14,7 +30,7 @@
 
 ## ISSUE-274：卡片 PR 跑 `card loop --merge` 期間 main 有新 commit，loop 停在 merge，同步後又要重跑 review
 
-更新日期：2026-12-16。狀態：**已修正、待驗收**（原始碼、build 與本機測試）。
+更新日期：2026-12-16。狀態：**已驗收**（核心路徑：自動同步、新 head 重跑 review 與 CI、自動 merge；「通知標題寫分支落後」與「同一次 loop 最多同步 2 次」尚未實機驗收，見下方）。
 
 **使用者可見症狀：**PR #502 第 3 輪 review pass、CI 全綠，`card loop` 卻停在 merge，通知「CI 條件未滿足」；console 原因是「PR 的分支落後目標分支，要先同步（Update branch）並讓 CI 在最新的 head 上重跑」。
 
@@ -32,11 +48,33 @@
 
 **本機驗證（2026-12-16，macOS）：**正式接線後跑 `npm test` 共 2867 項，2866 通過、0 失敗、1 跳過（Linux 專用測試）。整理接線後重跑 `npm run build`、`npm run typecheck`、`npm run lint` 與 `git diff --check`，均通過；`node --test dist/test/card-command.test.js dist/test/card-loop.test.js dist/test/card-merge-wiring.test.js dist/test/card-merge.test.js dist/test/card-notify.test.js` 211 項全數通過。假服務測試涵蓋唯一落後條件、其他拒絕條件、上限、同步失敗、通知分類，以及正式指令入口的同步紀錄與新 head review／CI／merge 順序。
 
-**未驗證／下一步：**尚未部署或重啟 bridge，也未對真實 PR 執行 Update branch。下一步是在授權部署並重啟後，用受保護的 PR 驗收舊、新 head 紀錄、新 head 的 review 與 CI、通知及合併守門。Discord／Herdr／CLI 實機驗收待完成。
+**合併與部署（2026-12-16）：**PR #507 由 `card loop --merge` 自動 squash merge 進 main（`a40fda1`）；merge 後在 main 跑本機完整 `npm test` 2,867 項：2,866 通過、0 失敗、1 略過；同日以 `scripts/run.sh -r` 部署並重啟 bridge。
+
+**實機驗收（2026-12-16，本機 macOS，bridge main `a40fda1`，沙盒 repo `hdb-write-sandbox`）：**
+- 驗收前準備：沙盒 repo 新增最小 CI（`check`：Markdown 檔不可為空），`main` 設 ruleset（必須走 PR、必過檢查 `check`、要求分支與 main 同步）；專案政策中沙盒改為 L2（使用者決定驗收後維持 L2，方便之後重複驗收）。
+- 驗收卡 `REQ-20261216-s274-loop-a`（新增 `notes/loop-a.md`）由 autopick 執行到 loop。A 的 PR 開出 5 秒後，另一個只新增 `notes/loop-b.md` 的 PR 先 merge 進沙盒 main，使 A 的 PR 落後 main。原計畫第二張卡 `REQ-20261216-s274-loop-b` 由 console 手動 `card assign`，因 ISSUE-276 失敗，改為手動開 PR（卡片已取消）；對 A 的 loop 而言條件相同。
+
+| 時間（UTC） | 事件 |
+|---|---|
+| 06:54:26 | A 開出 PR（head `854207e`） |
+| 06:54:31 | 另一個 PR merge，main 前進，A 的 PR 落後 |
+| 06:54:50 | 第 1 輪 review 在舊 head 判 pass |
+| 06:55:01 | 流程紀錄 `branch_synced`：`854207e` → `8a93141` |
+| 06:55:19 | 新 head 的 CI success |
+| 06:55:27 | 第 2 輪 review 在新 head 判 pass |
+| 06:55:34 | 自動 squash merge |
+| 06:56:20 | worktree 清理完成 |
+
+- 結果：只因落後被拒時自動同步；舊 head 的 pass 沒有拿來 merge，新 head 重跑 review 與 CI 後才 merge；沒有人工介入。
+- 未實機驗收：這次直接成功、沒有停下，所以「分支落後的停止通知標題不再歸成 CI」沒有觸發；「同一次 loop 最多同步 2 次」「同步失敗即停」也沒有觸發。這三項只有單元測試覆蓋。
+
+**下一步：**之後遇到 main 連續前進或同步失敗的情況時，確認通知標題與停止原因，再補紀錄。
 
 ## ISSUE-273：PR reviewer 的 finding summary 超過 200 字，整輪 review 判 inconclusive，判定被丟棄
 
-更新日期：2026-12-16。狀態：**已修正、待驗收**（原始碼、build 與單元測試層級；尚未部署、尚未重啟 bridge、尚未實機驗收）。
+更新日期：2026-12-16。狀態：**已修正、待驗收**（已部署；尚未實機驗收）。
+
+**合併與部署（2026-12-16）：**PR #506 squash merge 進 main（`c1ebf29`）。loop 期間另一個 docs PR 先 merge，#506 停在 merge（ISSUE-274，當時尚未修正），由使用者決定同步分支、CI 重跑通過後人工 merge。merge 後在 main 跑本機完整 `npm test` 2,856 項：2,855 通過、0 失敗、1 略過；同日以 `scripts/run.sh -r` 部署並重啟 bridge。
 
 **使用者可見症狀：**PR #502 第 1 輪 PR review（reviewer 本機 agy）判 inconclusive，原因只有 `finding 2: invalid summary (1 to 200 characters)`；reviewer 實際有看完 diff 並給出判定，但整份回覆被丟棄，多用掉一輪 loop。
 
@@ -55,7 +93,7 @@
 
 **測試（2026-12-16，本機 macOS）：**`npm run typecheck` 通過；`npm run lint` 通過（334 個 TypeScript 檔）；`npm test`（含 build）2,856 項：2,855 通過、0 失敗、1 略過。新增單元測試涵蓋 400／401 字邊界（summary、note、fixer reason）、混合錯誤不重送、重寫採用／仍超長／blocked／逾時、session 與工作樹指紋變動不採用。既有測試只改與 200 數字直接相關的斷言（`card-findings`、`card-fix`）。已做去識別化審核（新增行無 IP、主機名、帳號、家目錄路徑、Discord id）。
 
-**未驗證／下一步：**尚未部署、尚未重啟 bridge；尚未以真實 reviewer（含超長回覆）做 `card review`／`card loop` 實機驗收，build 與單元測試通過不等同端到端通過。下一步：合併後重啟 bridge，找一張卡讓 reviewer 產生超長 summary（或在提示中要求長 summary）驗證只重送一次並採用重寫後的判定，通過後改「已驗收」。
+**未驗證／下一步：**尚未以真實 reviewer（含超長回覆）做 `card review`／`card loop` 實機驗收，build 與單元測試通過不等同端到端通過；部署後到 2026-12-16 為止的 PR review 都沒有出現超長 summary。下一步：找一張卡讓 reviewer 產生超長 summary（或在提示中要求長 summary）驗證只重送一次並採用重寫後的判定，通過後改「已驗收」。
 
 ## ISSUE-272：Herdr 重複使用 workspace id 後，舊卡的 autopick Lead 清理每分鐘印一次「workspace label mismatch」
 
