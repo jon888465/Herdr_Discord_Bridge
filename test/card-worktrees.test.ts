@@ -1,3 +1,5 @@
+import { matchesWorkspaceIdentity, workspaceIdentityOf } from "../src/card-worktrees.js";
+
 import { directoryMissing } from "../src/card-worktrees.js";
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -362,4 +364,44 @@ test("startup restoration logs index errors without listing workspaces", async (
     formatError: () => "formatted index error",
   }), []);
   assert.deepEqual(logs, ["Card worktree index unavailable: formatted index error"]);
+});
+
+test("workspace identity uses checkout path and canonical local paths", () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "hdb-workspace-identity-"));
+  try {
+    const original = path.join(directory, "checkout");
+    const alias = path.join(directory, "alias");
+    fs.mkdirSync(original);
+    fs.symlinkSync(original, alias);
+    const workspace = { workspace_id: "w1", name: "review", path: directory, worktree: { checkout_path: alias } };
+    assert.deepEqual(workspaceIdentityOf(workspace), { label: "review", path: alias });
+    assert.ok(matchesWorkspaceIdentity(workspace, { workspaceId: "w1", path: original, label: "review" }));
+    assert.equal(matchesWorkspaceIdentity(workspace, { workspaceId: "w1", path: directory }), false);
+    assert.equal(matchesWorkspaceIdentity(workspace, { workspaceId: "w2" }), false);
+    assert.ok(matchesWorkspaceIdentity(workspace, { workspaceId: "w1" }));
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("remote workspace identity uses POSIX paths and a matching label", (t) => {
+  t.mock.method(fs, "realpathSync", () => assert.fail("remote lookup must not use local realpath"));
+  const expected = { workspaceId: "pod:w1", remote: true, machine: "pod", label: "review", path: "/checkout/review" };
+  const workspace = { workspace_id: "pod:w1", label: "pod:review" };
+  assert.ok(matchesWorkspaceIdentity({ ...workspace, cwd: "/checkout/old/../review/" }, expected));
+  assert.ok(matchesWorkspaceIdentity(workspace, expected));
+  assert.ok(matchesWorkspaceIdentity({ ...workspace, label: "review" }, expected));
+  assert.equal(matchesWorkspaceIdentity({ ...workspace, label: "other" }, expected), false);
+  assert.equal(matchesWorkspaceIdentity({ ...workspace, path: "/checkout/other" }, expected), false);
+  assert.equal(matchesWorkspaceIdentity({ ...workspace, path: "checkout/review" }, expected), false);
+});
+
+test("terminal or pane evidence must match when workspace agents are listed", () => {
+  const workspace: WorkspaceRecord = { workspace_id: "w1", agents: [{
+    terminal_id: "term1", pane_id: "w1:p1", workspace_id: "w1", tab_id: "w1:t1", agent_status: "idle",
+  }] };
+  const expected = { workspaceId: "w1", terminalIds: ["term2"], paneIds: ["w1:p1"] };
+  assert.ok(matchesWorkspaceIdentity(workspace, expected));
+  assert.equal(matchesWorkspaceIdentity({ ...workspace, agents: [] }, expected), false);
+  assert.ok(matchesWorkspaceIdentity({ workspace_id: "w1" }, expected));
 });

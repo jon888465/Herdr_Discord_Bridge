@@ -1,3 +1,5 @@
+import type { WorkspaceIdentity } from "./card-worktrees.js";
+
 export type AgentStatus =
   "idle" | "working" | "blocked" | "done" | "unknown" | (string & {});
 
@@ -89,6 +91,7 @@ export interface ThreadRoute {
 }
 
 export interface WorkspaceTeam {
+  workspaceIdentity?: WorkspaceIdentity;
   activeAgentKey?: string;
   agents: Record<string, TargetMapping>;
 }

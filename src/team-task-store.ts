@@ -1,3 +1,4 @@
+import type { WorkspaceIdentity } from "./card-worktrees.js";
 import {
   teamMember,
   validateRoleSnapshot,
@@ -74,6 +75,7 @@ export interface TeamQuestion {
   state: "pending" | "sending" | "answered" | "stale" | "unknown" | "cancelled";
 }
 export interface DurableTeamTask {
+  readonly workspaceIdentity?: WorkspaceIdentity;
   roleSnapshot?: RoleSnapshot;
   planRejections?: Array<{
     round: number;
@@ -325,6 +327,7 @@ export class TeamTaskStore {
         : {}),
       ...(input.origin ? { origin: structuredClone(input.origin) } : {}),
       workspaceId: input.lead.workspace_id,
+      ...(input.workspaceIdentity ? { workspaceIdentity: structuredClone(input.workspaceIdentity) } : {}),
       lead: structuredClone(input.lead),
       originalPrompt: input.prompt,
       roster: structuredClone(input.workers),
@@ -615,6 +618,7 @@ function validateUpdate(old: DurableTeamTask, next: DurableTeamTask): void {
     "taskId",
     "origin",
     "workspaceId",
+    "workspaceIdentity",
     "lead",
     "originalPrompt",
     "roster",

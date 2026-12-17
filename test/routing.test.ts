@@ -176,3 +176,56 @@ test("approval tokens are scoped to the minted Discord context", () => {
   store.flush();
   fs.rmSync(directory, { recursive: true, force: true });
 });
+
+test("a reused workspace id clears the previous Team on lookup or bind", () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-team-reuse-"));
+  const store = new RoutingStore(path.join(directory, "state.json"));
+  const old = { workspace_id: "w1", label: "old", path: "/checkout/old" };
+  const current = { workspace_id: "w1", label: "new", path: "/checkout/new" };
+  const previous = { workspaceId: "w1", paneId: "w1:p1", agentName: "old" };
+  const next = { workspaceId: "w1", paneId: "w1:p2", agentName: "new" };
+  const seed = () => store.bindWorkspace("w1", previous, { workspace: old });
+  try {
+    seed();
+    assert.equal(store.workspaceTargets("w1").length, 1);
+    const targets = store.workspaceTargets("w1", current);
+    store.flush();
+    assert.deepEqual(new RoutingStore(path.join(directory, "state.json")).workspaceTeamIds(), []);
+    seed();
+    const active = store.workspaceActiveTarget("w1", current);
+    seed();
+    const team = store.workspaceTeam("w1", current);
+    seed();
+    store.bindWorkspace("w1", next, { workspace: current });
+    assert.deepEqual({ targets, active, team, bound: store.workspaceTargets("w1").map((target) => target.agentName) }, {
+      targets: [], active: undefined, team: { agents: {} }, bound: ["new"],
+    });
+  } finally {
+    store.flush();
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("matching workspace identity and legacy entries preserve workspace Teams", () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-team-identity-"));
+  const store = new RoutingStore(path.join(directory, "state.json"));
+  try {
+    for (const workspaceId of ["w1", "pod:w1", "w2"]) {
+      const old = { workspace_id: workspaceId, label: "old", path: "/checkout/old" };
+      const current = workspaceId === "pod:w1" ? { ...old, label: "pod:old" } : old;
+      const target = store.bindWorkspace(workspaceId, {
+        workspaceId, paneId: `${workspaceId}:p1`, agentName: "builder",
+      }, workspaceId === "w2" ? {} : { workspace: old });
+      assert.deepEqual(store.workspaceTargets(workspaceId, current), [target]);
+      assert.deepEqual(store.workspaceActiveTarget(workspaceId, current), target);
+      const team = store.workspaceTeam(workspaceId, current);
+      assert.deepEqual(Object.values(team.agents), [target]);
+      assert.deepEqual(team.workspaceIdentity, workspaceId === "w2" ? undefined : {
+        label: old.label, path: old.path,
+      });
+    }
+  } finally {
+    store.flush();
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});

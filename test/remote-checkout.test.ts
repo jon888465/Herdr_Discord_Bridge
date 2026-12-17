@@ -449,3 +449,74 @@ test("remoteReviewDeps：手動斷線的 machine 不開 SSH，exec 直接拒絕"
   const exec = rc.remoteReviewDeps(hub as never).exec(machine);
   await rejects(exec(["true"], 1000), /machine 已斷線/);
 });
+
+test("remote review cleanup closes only the original workspace when its id is reused", async (t) => {
+  for (const identity of ["different label", "different path", "match"]) {
+    await t.test(identity, async (subtest) => {
+      const h = reviewHarness({ exec: existsAfterClone(fake({ marker: MARKER1 }).exec, DIR1) });
+      const closes: unknown[] = [];
+      const hub = {
+        request: async () => ({}),
+        requestOn: async (_machine: string, method: string, params?: Record<string, unknown>) => {
+          if (method === "workspace.close") {
+            closes.push(params?.workspace_id);
+            return {};
+          }
+          equal(method, "workspace.list");
+          return { workspaces: [{
+            workspace_id: "pod:w3",
+            label: identity === "different label" ? "SECRET-label" : `pod:${h.created[0]}`,
+            path: identity === "different path" ? "/checkout/SECRET-path" : DIR1,
+          }] };
+        },
+        freshAgentsOn: async () => [],
+        machineConfig: () => undefined,
+        isDisconnected: () => false,
+      };
+      let result: unknown;
+      const { lines, error } = await captured(subtest, async () => {
+        result = await h.run({ ...h.remote, closeWorkspace: rc.remoteReviewDeps(hub as never).closeWorkspace });
+      });
+      eq(closes, identity === "match" ? ["pod:w3"] : []);
+      const visible = JSON.stringify({ result, error });
+      if (identity === "match") {
+        ok(!visible.includes("cleanup_pending：workspace"));
+      } else {
+        match(visible, /cleanup_pending：workspace/);
+        match(lines, /cleanup_pending workspace/);
+      }
+      for (const hidden of ["SECRET", "pod:w3", h.created[0]!, DIR1]) ok(!visible.includes(hidden), hidden);
+    });
+  }
+});
+
+test("remote review cleanup leaves the workspace pending when lookup fails", async (t) => {
+  for (const failure of ["request error", "malformed response"]) {
+    await t.test(failure, async (subtest) => {
+      const h = reviewHarness({ exec: existsAfterClone(fake({ marker: MARKER1 }).exec, DIR1) });
+      const methods: string[] = [];
+      const hub = {
+        request: async () => ({}),
+        requestOn: async (_machine: string, method: string) => {
+          methods.push(method);
+          if (method !== "workspace.list") return {};
+          if (failure === "request error") throw new Error("synthetic lookup detail");
+          return { workspaces: "synthetic lookup detail" };
+        },
+        freshAgentsOn: async () => [],
+        machineConfig: () => undefined,
+        isDisconnected: () => false,
+      };
+      let result: unknown;
+      const { lines, error } = await captured(subtest, async () => {
+        result = await h.run({ ...h.remote, closeWorkspace: rc.remoteReviewDeps(hub as never).closeWorkspace });
+      });
+      eq(methods, ["workspace.list"]);
+      const visible = JSON.stringify({ result, error });
+      match(visible, /cleanup_pending：workspace/);
+      match(lines, /cleanup_pending workspace/);
+      for (const hidden of ["synthetic lookup detail", "pod:w3", h.created[0]!, DIR1])
+        ok(!visible.includes(hidden), hidden);
+    });
+  }
+});

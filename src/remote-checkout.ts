@@ -9,6 +9,8 @@ import { BLOCKED_AT_START } from "./agent-ready.js";
 import { defaultExec } from "./github.js";
 import { sshTargetArgs, shellQuote, unsafeRemoteValue, type HerdrHub, type MachineConfig } from "./machines.js";
 import { remoteTrustEditor, type RemoteTrustEditor } from "./remote-agy-trust.js";
+import { matchesWorkspaceIdentity } from "./card-worktrees.js";
+import type { WorkspaceRecord } from "./types.js";
 
 export type RemoteExec = (
   argv: string[],
@@ -248,6 +250,11 @@ export async function removeRemoteCheckout(exec: RemoteExec, root: string, dir: 
   if (code !== 0) throw new RemoteFailure(REMOVE_REFUSED[code] ?? "清理失敗", `exit ${code}`);
 }
 
+export interface RemoteWorkspaceIdentity {
+  label?: string;
+  path?: string;
+}
+
 /** 任何失敗都不改在本機開 pane 或啟動 Agent。 */
 export interface RemoteReviewDeps {
   /** pod 端 agy 信任的寫入／移除結果，供卡片紀錄留痕（ISSUE-149）；丟錯誤不影響 review。 */
@@ -256,7 +263,7 @@ export interface RemoteReviewDeps {
   exec(machine: MachineConfig): RemoteExec;
   originUrl(worktreePath: string): Promise<string>;
   createWorkspace(machine: string, cwd: string, label: string): Promise<{ workspaceId: string; paneId: string }>;
-  closeWorkspace(machine: string, workspaceId: string): Promise<void>;
+  closeWorkspace(machine: string, workspaceId: string, expected?: RemoteWorkspaceIdentity): Promise<void>;
   closeWorkspaceLabeled(machine: string, label: string): Promise<number>;
   sleep?(ms: number): Promise<void>;
   panePort(machine: string): AgentStartPort;
@@ -315,7 +322,7 @@ export async function reviewOnRemote(
   };
   const cleanup = async (workspace?: string, uncertain = false): Promise<string> => {
     const pending: string[] = [];
-    const close = workspace === label ? closeByLabel() : workspace && remote.closeWorkspace(machineId, workspace);
+    const close = workspace === label ? closeByLabel() : workspace && remote.closeWorkspace(machineId, workspace, { label, path: dir });
     await (close || undefined)?.catch((e) => {
       pending.push("workspace");
       console.error(`remote review ${machineId}: cleanup_pending workspace ${workspace} label ${label}: ${String(e)}`);
@@ -435,7 +442,17 @@ export function remoteReviewDeps(hub: Pick<HerdrHub, "request" | "requestOn" | "
       if (typeof workspaceId !== "string" || typeof paneId !== "string") throw new Error("workspace.create 的回應缺少 workspace 或 pane id");
       return { workspaceId, paneId };
     },
-    closeWorkspace: async (machine, workspace_id) => void (await hub.requestOn(machine, "workspace.close", { workspace_id })),
+    closeWorkspace: async (machine, workspace_id, expected) => {
+      if (expected?.label || expected?.path) {
+        const result = await hub.requestOn<{ workspaces?: WorkspaceRecord[] }>(machine, "workspace.list");
+        if (!Array.isArray(result?.workspaces)) throw new Error("workspace.list 沒有 workspaces");
+        const workspace = result.workspaces.find((w) => w?.workspace_id === workspace_id);
+        if (!workspace) return;
+        if (!matchesWorkspaceIdentity(workspace, { ...expected, workspaceId: workspace_id, machine, remote: true }))
+          throw new Error("workspace 身分不符");
+      }
+      await hub.requestOn(machine, "workspace.close", { workspace_id });
+    },
     closeWorkspaceLabeled: async (machine, label) => {
       let closed = 0;
       const { workspaces } = (await hub.requestOn(machine, "workspace.list")) as { workspaces?: { workspace_id?: unknown; label?: unknown }[] };

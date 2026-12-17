@@ -88,7 +88,7 @@ import {
 import { agentOrigin, recordAgentOrigin } from "./agent-origin.js";
 import { readLocalCardFile, rejectQuotaBlock, runCardCommand, type CardQuotaSelection } from "./card-command.js";
 import { sharedCardAssignments } from "./card-assignments.js";
-import { restoreCardWorktreeAuthorization, sharedCardWorktrees, type CardWorktreeStore } from "./card-worktrees.js";
+import { restoreCardWorktreeAuthorization, sharedCardWorktrees, workspaceIdentityOf, type CardWorktreeStore } from "./card-worktrees.js";
 import {
   cleanupCardWorktree,
   prepareCardWorktree,
@@ -255,7 +255,7 @@ import { HerdrHub, type MachineConfig } from "./machines.js";
 import { machinesWithoutHook } from "./hook-install.js";
 import type { OrchestrationEvent } from "./team-orchestration.js";
 import { TeamTaskEngine } from "./team-task-engine.js";
-import { mayCancelFromWorkspace } from "./team-cancel-scope.js";
+import { listCancelWorkspaces, mayCancelFromWorkspace, taskWorkspaceIdentity } from "./team-cancel-scope.js";
 import { SessionHandoffRuntime } from "./session-handoff.js";
 import { HandoffStore, renderHandoff } from "./handoff-store.js";
 import {
@@ -755,7 +755,7 @@ async function startBridge(
           routing,
           config,
         );
-        return context ? effectiveTarget(context, routing) : undefined;
+        return context ? effectiveTarget(context, routing, herdr) : undefined;
       },
       config.allowedWorkspaceIds,
       consoleControl.print,
@@ -1440,7 +1440,8 @@ export async function handleCommand(
           };
           const original = live(lead);
           const gate = leadGateFor(ctx.profiles);
-          const roster = new Set(runtime.routing.workspaceTargets(lead.workspace_id).map((target) => target.paneId));
+          const workspace = await liveWorkspaceFor(runtime.herdr, lead.workspace_id);
+          const roster = new Set(runtime.routing.workspaceTargets(lead.workspace_id, workspace).map((target) => target.paneId));
           const candidateActors = new Map<QuotaAgent, AgentRecord>();
           if (!options.worktree) {
             for (const candidate of agents) {
@@ -1499,7 +1500,7 @@ export async function handleCommand(
               ctx,
             );
           })();
-          return prepareCardWorktree(
+          const prepared = await prepareCardWorktree(
             {
               port: runtime.herdr,
               lead,
@@ -1528,23 +1529,19 @@ export async function handleCommand(
                   workspaceId ?? "",
                   id,
                 ),
-              switchRoute: (_workspaceId, agent) => {
-                // 與 `use` 相同：選取新 workspace 的 Agent 當這個 thread 的對話目標。
-                if (context.routing.guildId === "local-console") {
-                  runtime.routing.bindWorkspace(
-                    agent.workspace_id,
-                    agentTarget(agent),
-                  );
-                  runtime.routing.bind(context.routing, {
-                    workspaceId: agent.workspace_id,
-                  });
-                } else
-                  runtime.routing.bind(context.routing, agentTarget(agent));
-              },
+              switchRoute: () => {},
               now: nowSeconds,
             },
             card.id,
           );
+          // Route even when the Lead is waiting for manual confirmation.
+          const agent = prepared.agent;
+          if (context.routing.guildId === "local-console") {
+            const workspace = await liveWorkspaceFor(runtime.herdr, agent.workspace_id);
+            runtime.routing.bindWorkspace(agent.workspace_id, agentTarget(agent), { workspace });
+            runtime.routing.bind(context.routing, { workspaceId: agent.workspace_id });
+          } else runtime.routing.bind(context.routing, agentTarget(agent));
+          return prepared;
         },
         cleanupWorktree: async (cardId) => {
           const result = await cleanupCardWorktree(
@@ -1788,7 +1785,8 @@ async function bindActiveAgent(
 ): Promise<void> {
   validateAgentTarget(agent, undefined, runtime.config.allowedWorkspaceIds);
   if (context.routing.guildId === "local-console") {
-    runtime.routing.bindWorkspace(agent.workspace_id, agentTarget(agent));
+    const workspace = await liveWorkspaceFor(runtime.herdr, agent.workspace_id);
+    runtime.routing.bindWorkspace(agent.workspace_id, agentTarget(agent), { workspace });
     runtime.routing.bind(context.routing, { workspaceId: agent.workspace_id });
   } else runtime.routing.bind(context.routing, agentTarget(agent));
   if (context.source === "console") {
@@ -1826,7 +1824,7 @@ async function startAgentCommand(
   runtime: Runtime,
 ): Promise<void> {
   const input = parseAgentStartArgs(args);
-  const mapping = effectiveTarget(context, runtime.routing);
+  const mapping = await effectiveTarget(context, runtime.routing, runtime.herdr);
   const selected = mapping?.paneId
     ? (await runtime.herdr.listAgentsWithWorkspaceNames()).find(
         (item) => item.pane_id === mapping.paneId,
@@ -1865,7 +1863,7 @@ async function currentTarget(
   context: CommandContext,
   runtime: Runtime,
 ): Promise<void> {
-  const mapping = effectiveTarget(context, runtime.routing);
+  const mapping = await effectiveTarget(context, runtime.routing, runtime.herdr);
   if (!mapping) {
     await runtime.discord.reply(
       context.message,
@@ -2040,7 +2038,7 @@ async function assignAgent(
     context.routing.guildId === "local-console" &&
     mapping?.workspaceId &&
     !mapping.paneId
-      ? runtime.routing.workspaceActiveTarget(mapping.workspaceId)
+      ? runtime.routing.workspaceActiveTarget(mapping.workspaceId, await liveWorkspaceFor(runtime.herdr, mapping.workspaceId))
       : mapping;
   const agent = findAgent(
     await runtime.herdr.listAgentsWithWorkspaceNames(),
@@ -2112,7 +2110,7 @@ async function askAgent(
           "Agent belongs to a Team Task; use team questions/reply/status/cancel",
         );
       if (explicit.agent_status === "blocked") {
-        const selected = effectiveTarget(context, runtime.routing);
+        const selected = await effectiveTarget(context, runtime.routing, runtime.herdr);
         if (!runtime.consoleAgent || selected?.paneId !== explicit.pane_id)
           throw new Error(
             "select this Agent and read its question before answering",
@@ -2262,17 +2260,18 @@ async function teamCommand(
       if (args.length > 1 || (action === "cancel" && args.length !== 1))
         throw new Error("usage: team status [task-id] | team cancel <task-id>");
       const task = args[0] ? runtime.tasks.store.get(args[0]) : undefined;
-      if (
-        task &&
-        task.workspaceId !== workspace &&
-        !(
-          action === "cancel" &&
-          (await mayCancelFromWorkspace(task.workspaceId, workspace, async () =>
-            (await runtime.herdr.listWorkspaces()).map((w) => w.workspace_id),
-          ))
-        )
-      )
-        throw new Error("task belongs to another workspace");
+      if (task) {
+        const taskIdentity = taskWorkspaceIdentity(task);
+        const allowed = action === "cancel"
+          ? await mayCancelFromWorkspace(
+              task.workspaceId,
+              workspace,
+              () => listCancelWorkspaces(runtime.herdr, task.workspaceId),
+              { taskIdentity },
+            )
+          : task.workspaceId === workspace;
+        if (!allowed) throw new Error("task belongs to another workspace");
+      }
       const rows =
         action === "cancel"
           ? [await runtime.tasks.cancel(task!.taskId)]
@@ -2396,7 +2395,8 @@ async function teamDiscuss(
     runtime,
     "team discuss",
   );
-  const existing = runtime.routing.workspaceTargets(workspaceId).flatMap(
+  const workspace = await liveWorkspaceFor(runtime.herdr, workspaceId);
+  const existing = runtime.routing.workspaceTargets(workspaceId, workspace).flatMap(
     (target): AgentRecord[] => {
       if (!target.paneId) return [];
       return [
@@ -2459,15 +2459,32 @@ async function teamWorkspaceId(
   throw new Error("select a workspace first with /herdr wk use <workspace>");
 }
 
+function liveWorkspaceMap(herdr: HerdrClient, workspaces: WorkspaceRecord[]): Map<string, WorkspaceRecord> {
+  // The hub may return cached records when a remote is unreachable.
+  const offline = new Set(herdr instanceof HerdrHub
+    ? herdr.machineObservations().filter((machine) => machine.disconnected || !machine.reachable).map((machine) => machine.id)
+    : []);
+  return new Map(workspaces
+    .filter((workspace) => !workspace.workspace_id.includes(":") || !offline.has(workspace.workspace_id.split(":")[0]!))
+    .map((workspace) => [workspace.workspace_id, workspace]));
+}
+
+async function liveWorkspaceFor(herdr: HerdrClient, workspaceId: string): Promise<WorkspaceRecord | undefined> {
+  if (typeof herdr?.listWorkspaces !== "function") return undefined;
+  try {
+    return liveWorkspaceMap(herdr, await herdr.listWorkspaces()).get(workspaceId);
+  } catch {
+    return undefined;
+  }
+}
+
 async function teamList(
   context: CommandContext,
   runtime: Runtime,
 ): Promise<void> {
   const agents = await runtime.herdr.listAgentsWithWorkspaceNames();
   const active = runtime.routing.resolve(context.routing)?.paneId;
-  const liveWorkspaces = new Set(
-    (await runtime.herdr.listWorkspaces()).map((workspace) => workspace.workspace_id),
-  );
+  const liveMap = liveWorkspaceMap(runtime.herdr, await runtime.herdr.listWorkspaces());
   const workspaceIds = [
     ...new Set([
       ...runtime.routing.workspaceTeamIds(),
@@ -2479,36 +2496,37 @@ async function teamList(
     (id) =>
       // Remote snapshots may be cached or absent while disconnected. Only
       // local workspace absence is authoritative; never delete saved mappings.
-      (id.includes(":") || liveWorkspaces.has(id)) &&
+      (id.includes(":") || liveMap.has(id)) &&
       (!runtime.config.allowedWorkspaceIds.length ||
         runtime.config.allowedWorkspaceIds.includes(id)),
   );
-  if (workspaceIds.length === 0) {
+  const sections = await Promise.all(
+    workspaceIds.map(async (workspaceId) => {
+      const targets = runtime.routing.workspaceTargets(workspaceId, liveMap.get(workspaceId));
+      if (!targets.length) return undefined;
+      const members = targets.map((target) => {
+        const agent = agents.find((item) => item.pane_id === target.paneId);
+        const status = agent?.agent_status || "stale";
+        const label = agent
+          ? agentLabel(agent)
+          : target.agentName || "unknown Agent";
+        const workspace = agent?.workspace_name || workspaceId;
+        return `${target.paneId === active ? "▶" : "•"} **${label}** · ${workspace} · pane ${target.paneId || "unavailable"} · ${status}`;
+      });
+      return `**Workspace ${workspaceId}**\n${members.join("\n")}${runtime.pool ? "\n" + (await runtime.pool.describe(workspaceId)) : ""}`;
+    }),
+  );
+  const populated = sections.filter((section) => section !== undefined);
+  if (populated.length === 0) {
     await runtime.discord.reply(
       context.message,
       "👥 No workspace Teams configured. Use /herdr team add <agent> after selecting a workspace.",
     );
     return;
   }
-  const sections = await Promise.all(
-    workspaceIds.map(async (workspaceId) => {
-      const members = runtime.routing
-        .workspaceTargets(workspaceId)
-        .map((target) => {
-          const agent = agents.find((item) => item.pane_id === target.paneId);
-          const status = agent?.agent_status || "stale";
-          const label = agent
-            ? agentLabel(agent)
-            : target.agentName || "unknown Agent";
-          const workspace = agent?.workspace_name || workspaceId;
-          return `${target.paneId === active ? "▶" : "•"} **${label}** · ${workspace} · pane ${target.paneId || "unavailable"} · ${status}`;
-        });
-      return `**Workspace ${workspaceId}**\n${members.join("\n")}${runtime.pool ? "\n" + (await runtime.pool.describe(workspaceId)) : ""}`;
-    }),
-  );
   await runtime.discord.reply(
     context.message,
-    "👥 **Workspace Teams**\n\n" + sections.join("\n\n"),
+    "👥 **Workspace Teams**\n\n" + populated.join("\n\n"),
   );
 }
 
@@ -2536,7 +2554,8 @@ async function teamAdd(
   validateAgentTarget(agent, undefined, runtime.config.allowedWorkspaceIds);
   if (agent.workspace_id !== workspaceId)
     throw new Error("all Team members must belong to the same workspace");
-  const existingTargets = runtime.routing.workspaceTargets(workspaceId);
+  const workspace = await liveWorkspaceFor(runtime.herdr, workspaceId);
+  const existingTargets = runtime.routing.workspaceTargets(workspaceId, workspace);
   const existingWorkspaces = new Set(
     existingTargets.map((target) => target.workspaceId),
   );
@@ -2549,6 +2568,7 @@ async function teamAdd(
     );
   runtime.routing.bindWorkspace(workspaceId, agentTarget(agent), {
     activate: false,
+    workspace,
   });
   await runtime.discord.reply(
     context.message,
@@ -2574,15 +2594,16 @@ async function teamRemove(
     );
     return;
   }
+  const workspace = await liveWorkspaceFor(runtime.herdr, workspaceId);
   const target = runtime.routing
-    .workspaceTargets(workspaceId)
+    .workspaceTargets(workspaceId, workspace)
     .find(
       (item) =>
         item.paneId?.toLowerCase() === query ||
         item.agentName?.toLowerCase() === query,
     );
   if (!target) throw new Error(`workspace agent '${query}' was not found`);
-  runtime.routing.removeWorkspaceTarget(workspaceId, target);
+  runtime.routing.removeWorkspaceTarget(workspaceId, target, workspace);
   await runtime.discord.reply(
     context.message,
     `${agentHeader(target.agentName || "unknown Agent", target.workspaceId, target.paneId || "unknown pane")}\n👋 Removed **${target.agentName || target.paneId}** from this workspace Team.`,
@@ -2769,17 +2790,18 @@ async function startTeamTask(
   const workspaceId = target
     ? target.workspaceId
     : await teamWorkspaceId(context, runtime);
+  const workspace = await liveWorkspaceFor(runtime.herdr, workspaceId);
   if (target) {
     if (
       runtime.config.allowedWorkspaceIds.length &&
       !runtime.config.allowedWorkspaceIds.includes(target.workspaceId)
     )
       throw new Error("workspace is not authorized");
-    runtime.routing.bindWorkspace(target.workspaceId, agentTarget(target.lead));
+    runtime.routing.bindWorkspace(target.workspaceId, agentTarget(target.lead), { workspace });
   }
   if (coding && !prompt) throw new Error("usage: team ask --coding <prompt>");
   validatePrompt(prompt);
-  const targets = runtime.routing.workspaceTargets(workspaceId);
+  const targets = runtime.routing.workspaceTargets(workspaceId, workspace);
   const agents = await runtime.herdr.listAgentsWithWorkspaceNames();
   const activeRoute = target ? undefined : runtime.routing.resolve(context.routing);
   const replacement = quota?.replacementLead;
@@ -2787,7 +2809,7 @@ async function startTeamTask(
     ? targets.find((member) => member.paneId === replacement.pane_id)
     : activeRoute?.workspaceId === workspaceId && activeRoute.paneId
       ? activeRoute
-      : runtime.routing.workspaceActiveTarget(workspaceId);
+      : runtime.routing.workspaceActiveTarget(workspaceId, workspace);
   if (!leadTarget?.paneId)
     throw new Error("select the workspace Team's active Agent before team ask");
   if (target && leadTarget.paneId !== target.lead.pane_id)
@@ -2867,8 +2889,13 @@ async function startTeamTask(
       quotaSummary = formatQuotaSummary(quota?.report ?? await quotaSnapshot(runtime));
     } catch { /* Optional planning context must never block task start. */ }
   }
+  const taskWorkspace = readyLead.workspace_id === workspaceId
+    ? workspace
+    : await liveWorkspaceFor(runtime.herdr, readyLead.workspace_id);
+  const workspaceIdentity = taskWorkspace ? workspaceIdentityOf(taskWorkspace) : undefined;
   const running = runtime.tasks.run(
     {
+      ...(workspaceIdentity ? { workspaceIdentity } : {}),
       taskId,
       origin: {
         guildId: context.routing.guildId,
@@ -3809,12 +3836,13 @@ async function activeLeadFor(
   command = "--worktree",
 ): Promise<{ workspaceId: string; lead: AgentRecord; agents: AgentRecord[] }> {
   const workspaceId = await teamWorkspaceId(context, runtime);
+  const workspace = await liveWorkspaceFor(runtime.herdr, workspaceId);
   const agents = await runtime.herdr.listAgentsWithWorkspaceNames();
   const activeRoute = runtime.routing.resolve(context.routing);
   const leadTarget =
     activeRoute?.workspaceId === workspaceId && activeRoute.paneId
       ? activeRoute
-      : runtime.routing.workspaceActiveTarget(workspaceId);
+      : runtime.routing.workspaceActiveTarget(workspaceId, workspace);
   if (!leadTarget?.paneId)
     throw new Error(
       `請先選好目前 workspace 的 active Agent，再使用 ${command}`,
@@ -4742,7 +4770,7 @@ async function resolveContextAgent(
   context: CommandContext,
   runtime: Runtime,
 ): Promise<AgentRecord> {
-  const effectiveMapping = effectiveTarget(context, runtime.routing);
+  const effectiveMapping = await effectiveTarget(context, runtime.routing, runtime.herdr);
   const agents = await runtime.herdr.listAgentsWithWorkspaceNames();
   const agent = query
     ? findAgent(agents, query)
@@ -4761,13 +4789,15 @@ async function resolveContextAgent(
   return agent;
 }
 
-function effectiveTarget(
+async function effectiveTarget(
   context: CommandContext,
   routing: RoutingStore,
-): TargetMapping | undefined {
+  herdr: HerdrClient,
+): Promise<TargetMapping | undefined> {
   const mapping = routing.resolve(context.routing);
   if (context.routing.guildId !== "local-console" || !mapping) return mapping;
-  return routing.workspaceActiveTarget(mapping.workspaceId) || mapping;
+  const workspace = await liveWorkspaceFor(herdr, mapping.workspaceId);
+  return routing.workspaceActiveTarget(mapping.workspaceId, workspace) || mapping;
 }
 
 const IDLE_FORCE_COMPLETE_MS = 30000;
