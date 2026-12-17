@@ -212,3 +212,117 @@ for (const kind of ["claude", "codex", "agy", "pi"] as const) {
     });
   }
 }
+
+const leadWorkspaceId = "wLead";
+const leadLabel = `autopick-claude-${ID}`;
+
+function leadCleanupFixture(currentLabel?: string) {
+  const cards = store();
+  assert.ok(cards.recordAutopickWorkspace(ID, leadWorkspaceId, leadLabel).ok);
+  const warnings: string[] = [];
+  const infos: string[] = [];
+  const listWorkspaces = test.mock.fn(async () =>
+    currentLabel === undefined
+      ? []
+      : [{ workspace_id: leadWorkspaceId, label: currentLabel }],
+  );
+  const request = test.mock.fn<
+    Parameters<typeof closeAutopickLead>[2]["request"]
+  >(async () => {});
+  return {
+    cards,
+    warnings,
+    infos,
+    listWorkspaces,
+    request,
+    persisted: () => new CardStore(roots.get(cards)!).read(ID),
+    cleanup: () =>
+      closeAutopickLead(
+        cards,
+        ID,
+        { listWorkspaces, request },
+        false,
+        (message) => warnings.push(message),
+        (message) => infos.push(message),
+      ),
+  };
+}
+
+test("a reused Lead workspace id is left open and cleanup clears only the stale fields once", async () => {
+  const fixture = leadCleanupFixture("personal");
+  await fixture.cleanup();
+
+  const after = fixture.persisted();
+  assert.ok(after.ok);
+  assert.deepEqual(after.card, card);
+  assert.equal(fixture.request.mock.callCount(), 0);
+  assert.equal(fixture.listWorkspaces.mock.callCount(), 1);
+  assert.deepEqual(fixture.warnings, []);
+  assert.equal(fixture.infos.length, 1);
+  assert.match(fixture.infos[0], /wLead label mismatch.*cleared stale/);
+
+  fixture.infos.length = 0;
+  await fixture.cleanup();
+  assert.deepEqual(fixture.infos, []);
+  assert.deepEqual(fixture.warnings, []);
+  assert.equal(fixture.request.mock.callCount(), 0);
+  assert.equal(fixture.listWorkspaces.mock.callCount(), 1);
+});
+
+for (const failure of ["returned error", "exception"] as const) {
+  test(`a clear ${failure} warns and leaves the reused workspace and card intact`, async () => {
+    const fixture = leadCleanupFixture("personal");
+    const before = fixture.persisted();
+    assert.ok(before.ok);
+    fixture.cards.clearAutopickWorkspace = () => {
+      if (failure === "exception") throw new Error("write failed");
+      return { ok: false, code: "conflict", error: "write failed" };
+    };
+
+    await fixture.cleanup();
+    assert.deepEqual(fixture.persisted(), before);
+    assert.equal(fixture.request.mock.callCount(), 0);
+    assert.deepEqual(fixture.infos, []);
+    assert.equal(fixture.warnings.length, 1);
+    assert.match(fixture.warnings[0], /label mismatch.*failed to clear/);
+    if (failure === "returned error")
+      assert.match(fixture.warnings[0], /write failed/);
+  });
+}
+
+test("clearing a stale Lead record compares both fields before changing the card", () => {
+  const fixture = leadCleanupFixture();
+  const before = fixture.persisted();
+  assert.ok(before.ok);
+  for (const expected of [
+    { workspaceId: "wOld", label: leadLabel },
+    { workspaceId: leadWorkspaceId, label: `autopick-codex-${ID}` },
+  ]) {
+    assert.deepEqual(
+      fixture.cards.clearAutopickWorkspace(ID, expected),
+      before,
+    );
+    assert.deepEqual(fixture.persisted(), before);
+  }
+});
+
+for (const currentLabel of [leadLabel, undefined]) {
+  test(`Lead cleanup is silent when the workspace is ${currentLabel ? "matching" : "missing"}`, async () => {
+    const fixture = leadCleanupFixture(currentLabel);
+    await fixture.cleanup();
+    assert.deepEqual(
+      fixture.request.mock.calls.map((call) => call.arguments),
+      currentLabel
+        ? [
+            [
+              "workspace.close",
+              { workspace_id: leadWorkspaceId },
+              { retries: 0 },
+            ],
+          ]
+        : [],
+    );
+    assert.deepEqual(fixture.warnings, []);
+    assert.deepEqual(fixture.infos, []);
+  });
+}
