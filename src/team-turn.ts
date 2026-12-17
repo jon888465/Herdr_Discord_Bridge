@@ -988,7 +988,12 @@ async function reconnectRemoteTurn(
       );
       return live;
     } catch (error) {
-      if (signal?.aborted || !isRemoteDisconnectError(error)) throw error;
+      const probeSocketTimedOut =
+        error instanceof Error &&
+        !(error instanceof HerdrError) &&
+        error.name !== "AbortError" &&
+        error.message === "herdr agent.wait timed out";
+      if (signal?.aborted || (!probeSocketTimedOut && !isRemoteDisconnectError(error))) throw error;
       lastDisconnectError = error;
     }
     backoff = Math.min(maxInterval, backoff * 2);

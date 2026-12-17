@@ -2190,6 +2190,17 @@ test("ISSUE-287: reconnect resumes a working turn or reads an already settled re
   }
 });
 
+test("ISSUE-287: reconnect retries a bridge socket timeout before retrieving the report", async () => {
+  const h = remoteTurnFixture((index) => {
+    if (index === 0) throw turnSocketClosed();
+    if (index === 1) throw new Error("herdr agent.wait timed out");
+    return { ...remoteTurnAgent, agent_status: "done" };
+  });
+  assert.equal((await h.run()).text, "verified report");
+  assert.deepEqual(h.dispatches(), [1, 0]);
+  assert.deepEqual(h.sleeps, [2_000, 4_000]);
+});
+
 test("ISSUE-287: disconnect budget and earlier turn deadline bound retries", async () => {
   const { REMOTE_DISCONNECT_RETRY_MS, RemoteTurnDisconnectError } =
     await import("../src/team-turn.js");
