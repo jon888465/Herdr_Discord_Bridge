@@ -41,7 +41,7 @@
 
 ## ISSUE-285：重啟還原 worktree 授權可能沿用已被重用的 workspace id
 
-更新日期：2026-12-17。狀態：**待調查**（讀碼盤點發現，尚未於實機重現、未修正）。
+更新日期：2026-12-17。狀態：**已修正、待驗收**（原始碼及本機 build 已更新，尚未部署或重啟 bridge，尚未實機驗收）。
 
 **使用者可見症狀（推測）：**重啟後，接手舊 id 的其他 workspace 可能沿用舊卡的授權，並在 `card resume` 的白名單檢查中被視為已授權。
 
@@ -49,15 +49,17 @@
 
 **重現方式／環境：**待在隔離的 Herdr 環境保留作用中的 worktree 索引，讓其他 workspace 取得原 id，再重啟 bridge 並檢查授權及接續命令的結果。
 
-**已確認的程式行為：**`src/main.ts:3749–3764` 的 `restoreWorktreeAuthorization` 依索引記錄的 id 還原授權，`src/card-resume.ts:155–160` 依 id 檢查白名單，兩處均未核對目前 worktree 路徑。實際影響待驗證。
+**已確認根因（修正前）：**啟動還原授權與 `card resume` 查核白名單時均直接使用索引記錄的 id，未核對目前 workspace 的 checkout 路徑。
 
-**修正範圍／測試：**2026-12-17 僅讀碼，未修改授權流程，未執行針對此問題的測試。
+**修正範圍：**啟動時在 `reconcile()` 前核對作用中索引項目的 workspace id 與正規化絕對 checkout 路徑，再由既有來源白名單規則恢復授權。白名單空白或沒有作用中索引時略過 Herdr 查詢。Herdr 清單查詢拋錯或 helper 收到非陣列時，略過所有還原並記錄一行原因。接續時在取消舊任務前核對身分，原 workspace 相符須授權其 id，原 workspace 已關閉或 id 被重用則須授權來源 workspace。清單查詢拋錯或流程收到非陣列時，在取消舊任務前停止。
 
-**未驗證／下一步：**用同一 id、不同 checkout 路徑的測試資料確認重啟還原及接續時的授權結果。
+**自動化驗證（2026-12-17，本機 macOS）：**見 ISSUE-284 下方同輪的檢查命令與結果。啟動還原測試覆蓋 id／路徑相符且來源授權、來源未授權、路徑不符或缺失，以及索引或清單讀取失敗。
+
+**限制／下一步：**既有 Herdr client 會把部分格式不符的原始清單正規化成空陣列，helper 只能檢查 client 回傳的值。空清單下啟動不還原任何授權，接續依原 workspace 已關閉的規則檢查來源白名單。待在隔離 Herdr 環境載入新 build，驗收重啟時未把授權加到接手舊 id 的 workspace，並確認清單拋錯時的 console 訊息。
 
 ## ISSUE-284：card resume 可能把重用 workspace id 的其他 workspace 當作原 worktree
 
-更新日期：2026-12-17。狀態：**待調查**（讀碼盤點發現，尚未於實機重現、未修正）。
+更新日期：2026-12-17。狀態：**已修正、待驗收**（原始碼及本機 build 已更新，尚未部署或重啟 bridge，尚未實機驗收）。
 
 **使用者可見症狀（推測）：**接續任務可能在其他 workspace 開啟 Lead pane，或因其他 workspace 有忙碌的 Agent 而誤拒接續。
 
@@ -65,11 +67,18 @@
 
 **重現方式／環境：**待在隔離的 Herdr 環境保留中斷任務及原 worktree，關閉原 workspace，讓另一個 checkout 的 workspace 接手原 id，再執行 `card resume`。
 
-**已確認的程式行為：**`src/card-resume.ts:206–253` 的 busy 與 workspace 存在檢查依 workspace id 判斷，開新 tab 前未核對 workspace 的 checkout 路徑。實際影響待驗證。
+**已確認根因（修正前）：**`card resume` 的 busy、Lead 沿用與 workspace 存在檢查只比對 workspace id，開新 tab 前未核對 checkout 路徑。
 
-**修正範圍／測試：**2026-12-17 僅讀碼，未修改接續流程，未執行針對此問題的測試。
+**修正範圍：**`card resume` 在取消舊 task 前查詢 Herdr 清單，比對 workspace id 與絕對 checkout 路徑。優先採用 `worktree.checkout_path`，其次用 `workspacePath()`。共用的路徑比對會正規化尾端斜線、父目錄片段與符號連結。路徑不同、缺失或為相對路徑時視為原 workspace 已關閉，略過舊 id 的 busy 與 Lead 沿用判斷，從原 checkout 重開 workspace、更新索引及授權，並在新 workspace 啟動 Lead。身分相符時保留 busy 拒絕、沿用 Lead 及在原 workspace 開 tab 的行為。
 
-**未驗證／下一步：**以不同 checkout 路徑模擬 id 重用，檢查 busy 判斷及 Lead pane 的開啟目標。
+**自動化驗證（2026-12-17，本機 macOS）：**
+
+- `npm run typecheck`、`npm run lint`（338 個 TypeScript 檔案）、`npm run build` 均通過（exit 0）。
+- `node --test dist/test/card-worktrees.test.js dist/test/card-resume.test.js dist/test/worktree.test.js` 通過（exit 0），83 項通過、0 失敗、0 跳過、0 取消。首輪指定測試及 `npm test` 均因這 2 項新增的 id 重用測試失敗而結束（exit 1），因測試替身也阻擋了新 Lead 啟動後的查詢，已修正為只驗證啟動前未查詢 Agent。
+- 修正測試替身後重跑 `npm test` 通過（exit 0），2930 項共 2929 通過、1 跳過、0 失敗、0 取消。
+- `test/card-resume.test.ts` 的既有 fixture 補上 checkout 路徑，並將受查詢順序影響的 4 處斷言更新為只允許一次唯讀 `workspace.list`。既有零變更、零派工等斷言保留，其餘既有測試未修改。
+
+**未驗證／下一步：**待在隔離 Herdr 環境載入新 build，以 id 已重用且其他 workspace 有忙碌 Agent 的中斷卡執行 `card resume`，比對新 Lead 的 pane、checkout 與索引。Discord／Herdr／CLI 端到端尚未驗收。
 
 ## ISSUE-283：人工修好的 review finding 沒有正式方法標成已修正，之後重審 pass 也不會結案，`card merge` 一直被擋
 

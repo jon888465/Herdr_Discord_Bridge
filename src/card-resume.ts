@@ -3,14 +3,14 @@
 
 import { createHash } from "node:crypto";
 import path from "node:path";
-import type { AgentRecord } from "./types.js";
+import type { AgentRecord, WorkspaceRecord } from "./types.js";
 import type { Card } from "./card.js";
 import { LEDGER_MAX_FILE_BYTES, isCardId } from "./card.js";
 import { ensureCardsDirectory } from "./card-directory.js";
 import { CardStore } from "./card-store.js";
 import { buildAssignmentPrompt } from "./card-handoff.js";
 import { projectName } from "./card-projects.js";
-import { directoryMissing, type CardWorktree, type CardWorktreeStore } from "./card-worktrees.js";
+import { directoryMissing, isCardWorktreeWorkspace, type CardWorktree, type CardWorktreeStore } from "./card-worktrees.js";
 import { agentNameForCard } from "./card-worktree-flow.js";
 import { roleEvent, recordRoleSafely } from "./card-events.js";
 import type { LogEntry } from "./card-ledger.js";
@@ -85,6 +85,7 @@ export interface ResumeDeps {
   task(taskId: string): ResumeTaskView | undefined;
   cancelTask(taskId: string): Promise<{ state: string; detail?: string }>;
   port: AgentStartPort & {
+    listWorkspaces?(): Promise<WorkspaceRecord[]>;
     request(method: string, params?: Record<string, unknown>, options?: { timeoutMs?: number; retries?: number }): Promise<unknown>;
   };
   assignments: { record(input: { taskId: string; cardId: string; type: string }, at: string): void; forCard?(cardId: string): CardAssignment[] };
@@ -123,7 +124,7 @@ function openCards(deps: Pick<ResumeDeps, "rootDir">): CardStore {
   return new CardStore(deps.rootDir, { maxFileBytes: LEDGER_MAX_FILE_BYTES });
 }
 
-/** 所有拒絕條件都在任何副作用之前檢查；通過回傳後續要用的資料，否則丟出說明原因的錯誤。 */
+/** 不依賴 Herdr 的拒絕條件都在任何副作用之前檢查；通過回傳後續要用的資料，否則丟出說明原因的錯誤。 */
 export function validateCardResume(deps: ResumeDeps, input: ResumeInput): ResumeContext {
   const id = input.cardId;
   if (!isCardId(id)) throw new Error(`${id} 不是合法的卡片 id`);
@@ -155,7 +156,8 @@ export function validateCardResume(deps: ResumeDeps, input: ResumeInput): Resume
   if (deps.allowedWorkspaceIds.length) {
     if (input.callerWorkspaceId && !deps.allowedWorkspaceIds.includes(input.callerWorkspaceId))
       refuse("下指令的 workspace 不在授權名單內");
-    if (!deps.allowedWorkspaceIds.includes(worktree!.workspaceId))
+    if (!deps.allowedWorkspaceIds.includes(worktree!.workspaceId) &&
+        !deps.allowedWorkspaceIds.includes(worktree!.sourceWorkspaceId))
       refuse("卡片 worktree 的 workspace 不在授權名單內");
   }
   const built = buildAssignmentPrompt(card, { resume: true });
@@ -178,7 +180,14 @@ export interface ResumeOutcome {
   warnings: string[];
 }
 
-interface WorkspaceList { workspaces?: Array<{ workspace_id?: string }> }
+async function fetchWorkspaces(port: ResumeDeps["port"]): Promise<WorkspaceRecord[]> {
+  const workspaces = port.listWorkspaces
+    ? await port.listWorkspaces()
+    : ((await port.request("workspace.list")) as { workspaces?: unknown } | undefined)?.workspaces;
+  if (!Array.isArray(workspaces)) throw new Error("workspace.list 的回應缺少 workspace 清單");
+  return workspaces;
+}
+
 interface PaneCreated {
   root_pane?: { pane_id?: string };
   pane?: { pane_id?: string };
@@ -188,9 +197,15 @@ interface PaneCreated {
 
 const BUSY = new Set(["working", "blocked"]);
 
-/** 沿用既有 worktree 接續：取消舊 task → 確認沒有忙碌 Agent → 沿用／重開 Lead → 派新 coding task。 */
+/** 沿用既有 worktree 接續：核對 workspace → 取消舊 task → 確認沒有忙碌 Agent → 沿用／重開 Lead → 派新 coding task。 */
 export async function resumeCardFlow(deps: ResumeDeps, input: ResumeInput): Promise<ResumeOutcome> {
   const { card, lastTask, worktree } = validateCardResume(deps, input);
+  const workspaces = await fetchWorkspaces(deps.port);
+  const sameWorkspace = workspaces.some((workspace) => isCardWorktreeWorkspace(workspace, worktree));
+  const requiredWorkspaceId = sameWorkspace ? worktree.workspaceId : worktree.sourceWorkspaceId;
+  if (deps.allowedWorkspaceIds.length && !deps.allowedWorkspaceIds.includes(requiredWorkspaceId))
+    throw new Error(`卡片 ${card.id} 不能接續：卡片 worktree 的 workspace 不在授權名單內`);
+
   const warnings: string[] = [];
   let cancelledPrevious = false;
   if (lastTask.state !== "cancelled") {
@@ -203,7 +218,7 @@ export async function resumeCardFlow(deps: ResumeDeps, input: ResumeInput): Prom
   }
 
   // 同一個 worktree 不能有兩個 Agent 同時寫。
-  const live = await deps.port.listAgentsWithWorkspaceNames();
+  const live = sameWorkspace ? await deps.port.listAgentsWithWorkspaceNames() : [];
   const busy = live.filter((agent) => agent.workspace_id === worktree.workspaceId && BUSY.has(agent.agent_status));
   if (busy.length)
     throw new Error(
@@ -226,11 +241,8 @@ export async function resumeCardFlow(deps: ResumeDeps, input: ResumeInput): Prom
     leadMode = "reused";
   } else {
     const resolved = deps.resolveLead(card);
-    const exists = ((await deps.port.request("workspace.list")) as WorkspaceList | undefined)?.workspaces?.some(
-      (workspace) => workspace.workspace_id === worktree.workspaceId,
-    );
     let paneId: string | undefined;
-    if (exists) {
+    if (sameWorkspace) {
       const created = (await deps.port.request("tab.create", {
         workspace_id: worktree.workspaceId,
         cwd: worktree.path,

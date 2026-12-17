@@ -7,10 +7,9 @@
 // - 所有輸入在送出前驗證；回應缺欄位就拒絕，不猜測。
 
 import { execFile } from "node:child_process";
-import fs from "node:fs";
 import path from "node:path";
 import { promisify } from "node:util";
-import { directoryMissing } from "./card-worktrees.js";
+import { directoryMissing, samePath } from "./card-worktrees.js";
 import { HerdrError } from "./herdr.js";
 import { isCardId } from "./card.js";
 
@@ -315,23 +314,6 @@ async function runGit(directory: string, args: string[]): Promise<string> {
     maxBuffer: 16 * 1024 * 1024,
   });
   return stdout;
-}
-
-/** 解開符號連結後的路徑；路徑已不存在時解開仍存在的上層。 */
-function canonicalPath(target: string): string {
-  const resolved = path.resolve(target);
-  try {
-    return fs.realpathSync(resolved);
-  } catch {
-    const parent = path.dirname(resolved);
-    return parent === resolved
-      ? resolved
-      : path.join(canonicalPath(parent), path.basename(resolved));
-  }
-}
-
-function samePath(a: string, b: string): boolean {
-  return canonicalPath(a) === canonicalPath(b);
 }
 
 export const gitWorktreePort: GitWorktreePort = {

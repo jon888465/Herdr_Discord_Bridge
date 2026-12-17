@@ -4,7 +4,9 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { CardWorktreeStore } from "../src/card-worktrees.js";
+import { CardWorktreeStore, isCardWorktreeWorkspace, restoreCardWorktreeAuthorization } from "../src/card-worktrees.js";
+
+import type { WorkspaceRecord } from "../src/types.js";
 
 function file(): string {
   return path.join(
@@ -259,4 +261,105 @@ test("stale confirmation can retry after an index write fails", (t) => {
     { cardId: entry.cardId, path: missing },
   ]);
   assert.equal(new CardWorktreeStore(index).latest(entry.cardId)?.removedAt, T2);
+});
+
+test("workspace identity requires the matching id and absolute checkout, preferring checkout_path", () => {
+  const worktree = { workspaceId: "w9", path: "/example/checkout" };
+  const match = (fields: Partial<WorkspaceRecord>) => isCardWorktreeWorkspace({ workspace_id: "w9", ...fields }, worktree);
+  assert.equal(match({ worktree: { checkout_path: worktree.path }, cwd: "/example/other" }), true);
+  assert.equal(match({ path: worktree.path }), true);
+  assert.equal(match({ cwd: worktree.path, worktree: { checkout_path: "" } }), true);
+  assert.equal(match({ cwd: worktree.path, worktree: { checkout_path: "/example/other" } }), false);
+  assert.equal(match({}), false);
+  assert.equal(match({ path: "" }), false);
+  assert.equal(match({ path: path.relative(process.cwd(), worktree.path) }), false);
+  assert.equal(match({ workspace_id: "w10", path: worktree.path }), false);
+  assert.equal(isCardWorktreeWorkspace(undefined, worktree), false);
+  assert.equal(isCardWorktreeWorkspace({ workspace_id: "w9", path: worktree.path }, {
+    ...worktree, path: path.relative(process.cwd(), worktree.path),
+  }), false);
+});
+
+test("workspace identity normalizes trailing slashes, parent segments and real symlinks", (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "card-worktree-identity-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const checkout = path.join(dir, "checkout");
+  const link = path.join(dir, "alias");
+  fs.mkdirSync(checkout);
+  fs.symlinkSync(checkout, link, "junction");
+
+  const worktree = { workspaceId: "w9", path: checkout };
+  for (const checkoutPath of [`${checkout}/`, `${checkout}/../checkout`, link]) {
+    assert.equal(isCardWorktreeWorkspace({
+      workspace_id: "w9",
+      worktree: { checkout_path: checkoutPath },
+    }, worktree), true);
+  }
+});
+
+const restoreEntry = { ...entry, createdAt: T1 };
+const restoreDefaults = {
+  listEntries: () => [restoreEntry],
+  authorize(allowed: string[], sourceId: string, workspaceId: string) {
+    if (allowed.includes(sourceId) && !allowed.includes(workspaceId)) allowed.push(workspaceId);
+  },
+};
+
+test("startup restoration authorizes only a matching checkout with an allowed source and tracks new ids", async () => {
+  for (const [workspace, sourceAllowed, expected] of [
+    [{ workspace_id: "w9", path: "/example/other" }, true, []],
+    [{ workspace_id: "w9" }, true, []],
+    [{ workspace_id: "w9", path: entry.path }, false, []],
+    [{ workspace_id: "w9", path: entry.path }, true, ["w9"]],
+  ] as const) {
+    const allowed = [sourceAllowed ? entry.sourceWorkspaceId : "w1"];
+    const before = [...allowed];
+    const options = { ...restoreDefaults, allowed, listWorkspaces: async () => [workspace] };
+    assert.deepEqual(await restoreCardWorktreeAuthorization(options), expected);
+    assert.deepEqual(allowed, [...before, ...expected]);
+    assert.deepEqual(await restoreCardWorktreeAuthorization(options), []);
+  }
+});
+
+test("startup restoration logs once and authorizes nothing when the Herdr list throws or is malformed", async () => {
+  for (const [listWorkspaces, reason] of [
+    [async () => { throw new Error("Herdr unavailable"); }, "Herdr unavailable"],
+    [async () => ({}) as unknown as WorkspaceRecord[], "expected an array of workspaces"],
+  ] as const) {
+    const logs: string[] = [];
+    const allowed = [entry.sourceWorkspaceId];
+    assert.deepEqual(await restoreCardWorktreeAuthorization({
+      ...restoreDefaults, allowed, listWorkspaces, authorize: () => assert.fail("must not authorize"),
+      logError: (message) => logs.push(message),
+    }), []);
+    assert.deepEqual(allowed, [entry.sourceWorkspaceId]);
+    assert.deepEqual(logs, [`Card worktree authorization not restored (Herdr workspace list unavailable): ${reason}`]);
+  }
+});
+
+test("startup restoration skips Herdr with an empty allowlist or no active worktrees", async () => {
+  const listWorkspaces = async (): Promise<WorkspaceRecord[]> => assert.fail("must not list workspaces");
+  const authorize = () => assert.fail("must not authorize");
+  assert.deepEqual(await restoreCardWorktreeAuthorization({
+    allowed: [], listEntries: () => assert.fail("must not read the index"), listWorkspaces, authorize,
+  }), []);
+  for (const entries of [[], [{ ...restoreEntry, removedAt: T2 }]]) {
+    assert.deepEqual(await restoreCardWorktreeAuthorization({
+      allowed: [entry.sourceWorkspaceId], listEntries: () => entries, listWorkspaces, authorize,
+    }), []);
+  }
+});
+
+test("startup restoration logs index errors without listing workspaces", async () => {
+  const logs: string[] = [];
+  assert.deepEqual(await restoreCardWorktreeAuthorization({
+    ...restoreDefaults,
+    allowed: [entry.sourceWorkspaceId],
+    listEntries: () => { throw new Error("index unavailable"); },
+    listWorkspaces: async () => assert.fail("must not list workspaces"),
+    authorize: () => assert.fail("must not authorize"),
+    logError: (message) => logs.push(message),
+    formatError: () => "formatted index error",
+  }), []);
+  assert.deepEqual(logs, ["Card worktree index unavailable: formatted index error"]);
 });

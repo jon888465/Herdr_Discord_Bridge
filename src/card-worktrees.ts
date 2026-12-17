@@ -8,6 +8,7 @@ import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { isCardId } from "./card.js";
+import { workspacePath, type WorkspaceRecord } from "./types.js";
 
 export interface CardWorktree {
   cardId: string;
@@ -23,6 +24,77 @@ export interface CardWorktree {
   /** UTC，`YYYY-MM-DDTHH:MM:SSZ`。 */
   createdAt: string;
   removedAt?: string;
+}
+
+/** 解開符號連結後的路徑；路徑已不存在時解開仍存在的上層。 */
+function canonicalPath(target: string): string {
+  const resolved = path.resolve(target);
+  try {
+    return fs.realpathSync(resolved);
+  } catch {
+    const parent = path.dirname(resolved);
+    return parent === resolved
+      ? resolved
+      : path.join(canonicalPath(parent), path.basename(resolved));
+  }
+}
+
+export function samePath(a: string, b: string): boolean {
+  return canonicalPath(a) === canonicalPath(b);
+}
+
+export function isCardWorktreeWorkspace(
+  workspace: WorkspaceRecord | undefined,
+  worktree: Pick<CardWorktree, "workspaceId" | "path">,
+): boolean {
+  if (!workspace || typeof workspace !== "object" || workspace.workspace_id !== worktree.workspaceId)
+    return false;
+  const checkoutPath = workspace.worktree?.checkout_path;
+  const actualPath = typeof checkoutPath === "string" && checkoutPath ? checkoutPath : workspacePath(workspace);
+  return typeof actualPath === "string" && path.isAbsolute(actualPath) &&
+    path.isAbsolute(worktree.path) && samePath(actualPath, worktree.path);
+}
+
+export async function restoreCardWorktreeAuthorization(options: {
+  allowed: string[];
+  listEntries: () => readonly CardWorktree[];
+  listWorkspaces: () => Promise<readonly WorkspaceRecord[]>;
+  authorize: (allowed: string[], sourceWorkspaceId: string, workspaceId: string) => void;
+  logError?: (message: string) => void;
+  formatError?: (error: unknown) => string;
+}): Promise<string[]> {
+  if (options.allowed.length === 0) return [];
+  const log = options.logError ?? console.error;
+  const fmt = options.formatError ?? ((error) => error instanceof Error ? error.message : "unknown error");
+
+  let entries: readonly CardWorktree[];
+  try {
+    entries = options.listEntries();
+  } catch (error) {
+    log(`Card worktree index unavailable: ${fmt(error)}`);
+    return [];
+  }
+  const active = entries.filter((entry) => !entry.removedAt);
+  if (active.length === 0) return [];
+
+  let workspaces: readonly WorkspaceRecord[];
+  try {
+    workspaces = await options.listWorkspaces();
+    if (!Array.isArray(workspaces)) throw new Error("expected an array of workspaces");
+  } catch (error) {
+    const reason = fmt(error).replace(/[\r\n]+/g, " ");
+    log(`Card worktree authorization not restored (Herdr workspace list unavailable): ${reason}`);
+    return [];
+  }
+
+  const added: string[] = [];
+  for (const entry of active) {
+    if (!workspaces.some((workspace) => isCardWorktreeWorkspace(workspace, entry))) continue;
+    const alreadyAllowed = options.allowed.includes(entry.workspaceId);
+    options.authorize(options.allowed, entry.sourceWorkspaceId, entry.workspaceId);
+    if (!alreadyAllowed && options.allowed.includes(entry.workspaceId)) added.push(entry.workspaceId);
+  }
+  return added;
 }
 
 interface FileShape {
