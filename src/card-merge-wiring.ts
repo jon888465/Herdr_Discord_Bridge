@@ -21,6 +21,7 @@ import {
   type Exec,
   type MergeMethod,
   type PullRequestMergeState,
+  type PullRequestState,
 } from "./github.js";
 import { levelFor, type LoadedPolicy } from "./policy.js";
 import { sensitivePathsIn } from "./sensitive-paths.js";
@@ -86,6 +87,32 @@ export async function readCardChecks(
     );
   const [owner, name] = tracked.repo.split("/");
   return deps.github.checks({ owner, repo: name }, tracked.number);
+}
+
+/** 唯讀：取得卡片最新開著的 PR 目前的 head。 */
+export async function readCardPrHead(
+  deps: Pick<MergeWiringDeps, "prs"> & {
+    github: { prState(repo: Repo, number: number): Promise<PullRequestState> };
+  },
+  card: Card,
+): Promise<string> {
+  const tracked = deps.prs
+    .forCard(card.id)
+    .filter((item) => item.state === "OPEN")
+    .at(-1);
+  if (!tracked)
+    throw new Error(
+      `卡片 ${card.id} 沒有開著的 PR；請先 \`card pr ${card.id}\``,
+    );
+  const [owner, name, extra] = tracked.repo.split("/");
+  if (!owner || !name || extra !== undefined)
+    throw new Error(`PR #${tracked.number} 的 repo 格式無效，應為 owner/repo`);
+  const state = await deps.github.prState({ owner, repo: name }, tracked.number);
+  if (state.state !== "OPEN")
+    throw new Error(`PR #${tracked.number} 已關閉或合併（${state.state}）`);
+  if (!/^[0-9a-f]{12,40}$/i.test(state.headSha))
+    throw new Error(`PR #${tracked.number} 的 head 格式無效`);
+  return state.headSha.toLowerCase();
 }
 
 export async function mergeCardPullRequest(

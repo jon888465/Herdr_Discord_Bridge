@@ -31,21 +31,23 @@
 
 ## ISSUE-282：人工同步分支後重跑 `card loop --merge`，loop 沿用舊 head 的 pass 跳過 review，停在 merge
 
-更新日期：2026-12-16。狀態：**待調查**（觀察到一次；原因已讀程式確認，未修正）。
+更新日期：2026-12-17。狀態：**已修正、待驗收**。
 
 **使用者可見症狀：**PR #516 第一次 loop 在舊 head `6c5d625` review pass 後因 CI 偶發失敗停下（ISSUE-281）。主控 session 用 `gh pr update-branch` 同步分支（新 head `bdb58be`）後重跑 `card loop --merge`；loop 沒有 review，直接等 CI，CI 通過後 `card merge` 拒絕：「review 通過的是 head 6c5d625…，但 PR 現在的 head 是 bdb58be…（review 之後有新的 commit）；請重新 review」，通知標題「review 條件、版本條件未滿足」。
 
-**預期行為：**loop 開始時若最新一輪 pass 的 head 不是 PR 目前的 head，應先在目前 head 重新 review，再等 CI、merge。
+**預期行為：**loop 在採用 pass 或進入下一個合併步驟前，確認 review 的 head 仍符合 PR 目前的 head。head 不同時，在目前 head 重新 review，再等 CI、merge。PR head 無法取得時，通知原因並停止。
 
 **重現方式／環境：**2026-12-16，本機 macOS，bridge main `d630cff`。PR 已有某個 head 的 review pass，之後在 loop 之外改變 PR head（人工 `update-branch`、人工推 commit），再下 `card loop --merge`。
 
-**已確認原因（讀 `src/card-loop.ts` 約第 184–187 行與 `src/card-command.ts` 約第 1258 行）：**loop 每一步讀卡片的 `latestVerdict`，只要最新一輪是 `pass` 且 loop 本身沒有標記需要重審（`needsReview`）就直接進入等 CI 與 merge；`latestVerdict` 不帶這一輪 review 的 head，也沒有和 PR 目前的 head 比對。`needsReview` 只在 loop 自己 push 或自動同步（ISSUE-274）後才設定，loop 外部造成的 head 改變不會觸發重審。守門沒有失效：`card merge` 仍以 head 不一致拒絕，只是多走一趟 CI 等待、停下要人處理。
+**已確認原因（修正前的 `src/card-loop.ts` 與 `src/card-command.ts`）：**loop 每一步讀卡片的 `latestVerdict`，只要最新一輪是 `pass` 且 loop 本身沒有標記需要重審（`needsReview`）就直接進入等 CI 與 merge；`latestVerdict` 不帶這一輪 review 的 head，也沒有和 PR 目前的 head 比對。`needsReview` 只在 loop 自己 push 或自動同步（ISSUE-274）後才設定，loop 外部造成的 head 改變不會觸發重審。守門沒有失效：`card merge` 仍以 head 不一致拒絕，只是多走一趟 CI 等待、停下要人處理。
 
 **當次處理：**手動 `card review` 在新 head 判 pass，再 `card merge`（`d1a965f`）。
 
-**修正範圍：**無。可能方向：loop 取得 `latestVerdict` 時一併帶 review 的 head，開始時（或每一步）與 PR 目前的 head 比對，不同就先 review；補單元測試（外部改變 head 後重跑 loop 會先 review）。
+**修正範圍：**`src/card-command.ts` 從最新的整體 review 批次取得 head，並把唯讀查詢注入 loop。`src/card-loop.ts` 在採用既有 pass、review 回傳 pass、CI 通過準備 merge 時比對 12 碼前綴。head 不一致時通知並在輪次上限內重審，取不到 PR head 時通知原因、停在 `head`。`src/card-merge-wiring.ts` 讀取最新登記為 OPEN 的 PR 的即時狀態，由 `src/main.ts` 接線。ISSUE-239 的同 head inconclusive 重試、ISSUE-274 的 BEHIND 同步與 `card merge` 守門沿用原規則。新增 `test/card-loop.test.ts`、`test/card-command.test.ts`、`test/card-merge-wiring.test.ts` 的案例，並同步 `SPEC.md` 與 `docs/known-issues.md`。
 
-**下一步：**開修正卡。
+**本機驗證（2026-12-17，macOS）：**第一輪 `npm test` 共 2,901 項，2,900 通過、0 失敗、1 略過。第二輪補上 loop 對完整 PR head 格式的檢查與回歸測試，`npm run typecheck`、`npm run build`、`npm run lint`（338 個 TypeScript 檔案）通過。`node --test dist/test/card-loop.test.js dist/test/card-command.test.js dist/test/card-merge-wiring.test.js` 共 188 項全數通過，第二輪完整測試待 verify。
+
+**待實機驗收：**原始碼與本機 build 已完成，執行中的 bridge 尚未部署或重啟。部署並重啟後，用有舊 head pass 的真實測試 PR，在執行 `card loop --merge` 前及進行中分別從外部執行 `gh pr update-branch` 或推 commit，確認 loop 在新 head 重審、重新等 CI，並在取得 head 失敗時通知且停止合併。
 
 ## ISSUE-281：GitHub CI 的 ubuntu 偶發測試失敗，與 PR 改動無關，重跑後通過
 

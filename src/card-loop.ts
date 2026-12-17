@@ -24,12 +24,14 @@ export interface LoopView {
   /** 最新一輪整體 review 的輪次；還沒 review 過是 0。 */
   latestRound: number;
   latestVerdict?: LoopVerdict;
+  latestHeadSha?: string;
   /** 目前 open 的 finding 數。 */
   openFindings: number;
 }
 
 export interface LoopSteps {
   view(): LoopView;
+  prHead?(): Promise<string | undefined>;
   /**
    * 做一次 review 並寫進卡片；前提不符等問題以丟錯誤表示。推送或同步後，
    * review 的材料必須來自 `expectedHead`（ISSUE-239、ISSUE-274）。
@@ -66,6 +68,7 @@ export type LoopStopStep =
   | "fix"
   | "sensitive"
   | "push"
+  | "head"
   | "ci"
   | "merge"
   | "behind";
@@ -76,6 +79,12 @@ export type LoopResult =
 
 function message(error: unknown): string {
   return error instanceof Error ? error.message : "unknown error";
+}
+
+function headPrefix(sha: string | undefined): string | undefined {
+  return sha && /^[0-9a-f]{12}/i.test(sha)
+    ? sha.slice(0, 12).toLowerCase()
+    : undefined;
 }
 
 export async function runLoop(
@@ -119,7 +128,49 @@ export async function runLoop(
     );
   const cancelled = (note = ""): LoopResult =>
     stop("cancel", `使用者要求停止（在步驟之間生效）${note}`);
-  // 回傳 undefined 表示已同步，回到 loop 審查新 head。
+  async function checkPassHead(view: LoopView): Promise<
+    | { kind: "match" }
+    | { kind: "error"; reason: string }
+    | { kind: "mismatch"; reviewedHead: string | undefined; prHead: string }
+  > {
+    if (!steps.prHead) return { kind: "match" };
+    const failure = (detail: string) => ({
+      kind: "error" as const,
+      reason: `無法取得 PR 目前的 head：${detail}；loop 已停止，沒有 merge`,
+    });
+    let sha: string | undefined;
+    try {
+      sha = await steps.prHead();
+    } catch (error) {
+      return failure(message(error));
+    }
+    if (!sha) return failure("PR head 為空");
+    if (!/^[0-9a-f]{12,40}$/i.test(sha))
+      return failure("PR head 格式無效，需要 12 至 40 碼十六進位字元");
+    const prHead = sha.slice(0, 12).toLowerCase();
+    const reviewedHead = headPrefix(view.latestHeadSha);
+    return reviewedHead === prHead
+      ? { kind: "match" }
+      : { kind: "mismatch", reviewedHead, prHead };
+  }
+
+  const requireReview = async (
+    head: { reviewedHead: string | undefined; prHead: string },
+    context = "",
+  ): Promise<void> => {
+    const reviewed = head.reviewedHead ?? "缺少有效的 review head";
+    await say(`${context}最新 pass 的 head（${reviewed}）與目前 PR head（${head.prHead}）不符；先重新 review，沒有 merge。`);
+    needsReview = true;
+    expectedHead = undefined;
+    inconclusiveStreak = 0;
+  };
+
+  const stopForHead = async (reason: string): Promise<LoopResult> => {
+    await say(reason);
+    return stop("head", reason);
+  };
+
+  // 回傳 undefined 表示回到 loop 審查新 head。
   const passed = async (): Promise<LoopResult | undefined> => {
     if (!options.merge) return { status: "passed", steps: count };
     if (steps.stopRequested()) return cancelled("；review 已通過，沒有 merge");
@@ -141,6 +192,15 @@ export async function runLoop(
           : "等 CI 逾時，沒有 merge；review 已通過，CI 好了之後可以手動 `card merge`",
       );
     if (steps.stopRequested()) return cancelled("；CI 已通過，沒有 merge");
+    if (steps.prHead) {
+      const head = await checkPassHead(steps.view());
+      if (head.kind === "error") return stopForHead(head.reason);
+      if (head.kind === "mismatch") {
+        await requireReview(head, "等待 CI 期間，");
+        return undefined;
+      }
+      if (steps.stopRequested()) return cancelled("；CI 已通過，沒有 merge");
+    }
     try {
       const merged = await steps.merge!();
       count++;
@@ -182,9 +242,15 @@ export async function runLoop(
     if (steps.stopRequested()) return cancelled();
     const view = steps.view();
     if (!needsReview && view.latestVerdict === "pass") {
-      const result = await passed();
-      if (result) return result;
-      continue;
+      const head = await checkPassHead(view);
+      if (head.kind === "error") return stopForHead(head.reason);
+      if (head.kind === "match") {
+        const result = await passed();
+        if (result) return result;
+        continue;
+      }
+      await requireReview(head);
+      if (steps.stopRequested()) return cancelled();
     }
 
     const fixNext =
@@ -241,6 +307,15 @@ export async function runLoop(
     await say(reviewed.text);
     needsReview = false;
     if (reviewed.verdict === "pass") {
+      expectedHead = undefined;
+      if (steps.prHead) {
+        const head = await checkPassHead(steps.view());
+        if (head.kind === "error") return stopForHead(head.reason);
+        if (head.kind === "mismatch") {
+          await requireReview(head, "review 期間，");
+          continue;
+        }
+      }
       const result = await passed();
       if (result) return result;
       continue;

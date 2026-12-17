@@ -182,6 +182,7 @@ export interface CardCommandDeps {
     card: Card,
     control: { stopRequested: () => boolean },
   ) => Promise<CiWait>;
+  readPrHead?: (card: Card) => Promise<string>;
   /** 長時間指令（`card loop`）的進度回報：每一步完成就送一則；失敗不影響指令。沒有提供就不回報。 */
   notify?: (text: string) => Promise<void>;
   /** `card pr`：push 卡片分支並開 PR（或更新已開著的 PR）；不符合前提要丟出說明原因的錯誤。 */
@@ -1255,7 +1256,9 @@ async function loopCardCommand(
             : undefined;
           return {
             latestRound: latest?.round ?? 0,
-            ...(latest ? { latestVerdict: latest.verdict } : {}),
+            ...(latest
+              ? { latestVerdict: latest.verdict, latestHeadSha: latest.headSha }
+              : {}),
             openFindings: summarizeFindings(current.card.body, 0).counts.open,
           };
         },
@@ -1269,6 +1272,15 @@ async function loopCardCommand(
         notify: async (text) => {
           await deps.notify?.(text);
         },
+        ...(deps.readPrHead
+          ? {
+              prHead: () => {
+                const current = store.read(id);
+                if (!current.ok) throw new Error(current.error);
+                return deps.readPrHead!(current.card);
+              },
+            }
+          : {}),
         ...(merge
           ? {
               waitCi: () => {
