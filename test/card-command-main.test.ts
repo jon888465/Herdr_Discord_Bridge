@@ -121,3 +121,84 @@ test("ISSUE-142: update prompt skipped before assign starts the task", async (t)
   assert.doesNotMatch(reply, /任務沒有啟動/);
   assert.match(reply, new RegExp(`已指派 ${id}`));
 });
+
+import { AUTOPICK_USER } from "../src/autopick-wiring.js";
+import { parseConsoleCommand } from "../src/console.js";
+import { DiscordAdapter, type CommandContext } from "../src/discord.js";
+import type { DiscordConfig } from "../src/config.js";
+import type { RoutingStore } from "../src/routing.js";
+
+test("handleCommand restricts finding transitions to interactive console and allowlisted Discord users", async () => {
+  await withState(async (state, run) => {
+    const id = "REQ-20261102-from-console";
+    const file = path.join(state, "incoming.md");
+    fs.writeFileSync(file, card);
+    await run("import", file);
+    const store = new CardStore(path.join(state, "cards"));
+    assert.ok(store.recordFindings(id, {
+      round: 1, scope: "whole", headSha: "a".repeat(40), verdict: "changes_requested",
+      findings: ["console", "discord", "rejection"].map((summary) => ({
+        severity: "medium", path: "src/example.ts", summary,
+      })),
+    }, "2026-11-02").ok);
+    assert.match(await run("finding", id, "F1", "fixed"), /F1：open → fixed/);
+
+    const config: DiscordConfig = {
+      enabled: true, botToken: "", allowedGuildIds: ["test-guild"],
+      allowedChannelIds: ["test-channel"], allowedUserIds: ["test-user"],
+      messageContent: true, commandPrefix: "herdr", requireMention: false,
+    };
+    const output: string[] = [];
+    const discord = new DiscordAdapter(config, {} as RoutingStore);
+    const runtime = (discordConfig: DiscordConfig) => ({
+      config: { discord: discordConfig },
+      discord: { reply: async (_: unknown, text: string) => { output.push(text); } },
+    }) as unknown as Parameters<typeof handleCommand>[3];
+    const message = (content: string, id = "test-user", bot = false) => ({
+      ...createConsoleContext(() => {}).message,
+      author: { id, bot },
+      channelId: "test-thread",
+      guildId: "test-guild",
+      channel: { id: "test-thread", parentId: "test-channel", isThread: () => true },
+      content,
+    }) as CommandContext["message"];
+    const parseDiscord = (content: string, user?: string, bot?: boolean) => {
+      const parsed = discord["parseCommand"](message(content, user, bot));
+      assert.ok(parsed);
+      return parsed;
+    };
+    const allowed = parseDiscord(`herdr card finding ${id} F2 dismissed 整理  完成`);
+    await handleCommand(allowed.name, allowed.args, allowed.context, runtime(config));
+    assert.match(output.join("\n"), /F2：open → dismissed.*discord/);
+    assert.match(output.join("\n"), /整理  完成/);
+
+    const saved = path.join(state, "cards", `${id}.md`);
+    const before = fs.readFileSync(saved);
+    const args = ["finding", id, "F3", "fixed"];
+    const parsed = parseDiscord(`herdr card ${args.join(" ")}`);
+    const refusals: Array<[CommandContext, DiscordConfig]> = [
+      [createConsoleContext(() => {}, AUTOPICK_USER), config],
+      [createConsoleContext(() => {}, "synthetic"), config],
+      [parseDiscord(`herdr card ${args.join(" ")}`, "other-user").context, config],
+      [parseDiscord(`herdr card ${args.join(" ")}`, "test-user", true).context, config],
+      [{ ...parsed.context, routing: { ...parsed.context.routing, userId: "other-user" } }, config],
+      [parsed.context, { ...config, allowedUserIds: [] }],
+      [parsed.context, { ...config, allowedGuildIds: [] }],
+      [parsed.context, { ...config, allowedChannelIds: [] }],
+    ];
+    for (const [context, discordConfig] of refusals)
+      await assert.rejects(handleCommand("card", args, context, runtime(discordConfig)), /只有互動 console/);
+
+    for (const reason of ["多\n行", "尾端\n", "\n", "尾端\t", "尾端\r", "控制\u0000字元", "a | b"]) {
+      const line = `herdr card finding ${id} F3 fixed ${reason}`;
+      const console = parseConsoleCommand(line, config.commandPrefix);
+      assert.ok(console);
+      assert.equal(console.args[4], reason);
+      await assert.rejects(run(...console.args), /控制字元/);
+      const parsed = parseDiscord(line);
+      assert.equal(parsed.args[4], reason);
+      await assert.rejects(handleCommand(parsed.name, parsed.args, parsed.context, runtime(config)), /控制字元/);
+    }
+    assert.deepEqual(fs.readFileSync(saved), before);
+  });
+});

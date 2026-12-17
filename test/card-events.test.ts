@@ -605,3 +605,35 @@ test("Lead role event id ignores leadSelection so the main callback and assignCa
   for (const leadSelection of ["card", "policy"] as const)
     assert.equal(roleEvent({ ...identity, leadSelection }, base.time).eventId, bare);
 });
+
+test("finding status events preserve transition details and validate the reason before redaction", () => {
+  const event = {
+    ...base,
+    event: "finding_status",
+    findingId: "F1234567890",
+    from: "open",
+    to: "fixed",
+    source: "console",
+  } as const;
+  assert.deepEqual(buildLogEntry(event), {
+    ok: true,
+    omitted: false,
+    entry: { ...base, event: "finding_status", text: "F1234567890 open → fixed（來源：console）" },
+  });
+  const dismissed = { ...event, from: "fixed", to: "dismissed", source: "discord" } as const;
+  const reason = "修".repeat(200);
+  const valid = buildLogEntry({ ...dismissed, reason });
+  assert.ok(valid.ok);
+  assert.equal(valid.entry.text, `F1234567890 fixed → dismissed（來源：discord）；理由：${reason}`);
+  for (const patch of [
+    { findingId: "F12345678901" }, { findingId: "F３" }, { from: "fixed" },
+    { to: "resolved" }, { source: "agent" }, { reason: 3 }, { reason: " " },
+    { reason: "\n內容" }, { reason: "尾端\t" }, { reason: "甲 | 乙" }, { reason: "😀".repeat(201) },
+    { to: "dismissed" },
+  ]) {
+    assert.equal(buildLogEntry({ ...event, ...patch } as CardEvent).ok, false);
+  }
+  const sensitive = buildLogEntry({ ...dismissed, reason: cat("ghp_", "a".repeat(36)) });
+  assert.ok(sensitive.ok && sensitive.omitted);
+  assert.equal(sensitive.entry.text, OMITTED_TEXT);
+});

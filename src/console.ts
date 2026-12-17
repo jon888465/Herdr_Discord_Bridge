@@ -3,7 +3,7 @@ import type { Config } from "./config.js";
 import readline from "node:readline";
 import type { Message } from "discord.js";
 import type { CommandContext } from "./discord.js";
-import { SHORT_COMMANDS } from "./discord.js";
+import { parseCardFindingArgs, SHORT_COMMANDS } from "./discord.js";
 import { inAllowlist } from "./allowlist.js";
 
 type ConsoleCommand = {
@@ -15,6 +15,11 @@ export function parseConsoleCommand(
   line: string,
   commandPrefix: string,
 ): ConsoleCommand | null {
+  const raw = line.trimStart();
+  const findingArgs = parseCardFindingArgs(
+    raw.startsWith(commandPrefix) ? raw.slice(commandPrefix.length).trimStart() : raw,
+  );
+  if (findingArgs) return { command: "card", args: findingArgs };
   const text = line.trim();
   if (!text) return null;
   const rest = text.startsWith(commandPrefix)

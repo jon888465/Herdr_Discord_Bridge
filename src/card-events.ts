@@ -4,14 +4,15 @@ import { agentDisplayName } from "./cli-adapter.js";
 import type { AgentRecord } from "./types.js";
 // 營運卡片「流程紀錄」的事件模板（ADR-0002 決定 11，方案 C）。
 //
-// 紀錄預設只含 bridge 自己產生、有型別的事實，說明文字由固定模板組出。唯一的自由文字是
-// failed 事件的短原因。任何欄位疑似含機敏內容時，整筆說明改成固定訊息，事件本身仍照常記錄。
+// 紀錄預設只含 bridge 自己產生、有型別的事實，說明文字由固定模板組出。
+// 允許自由文字的事件會限制理由長度。任何欄位疑似含機敏內容時，整筆說明改成固定訊息，事件本身仍照常記錄。
 
 import {
   validateLogEntry,
   MAX_LOG_TEXT_CHARS,
   type LogEntry,
 } from "./card-ledger.js";
+import { CONTROL } from "./card-findings.js";
 import { screenSensitive } from "./redact-secrets.js";
 import {
   absolutePath,
@@ -57,6 +58,14 @@ export const REMOTE_CLEANUP_ITEMS = ["workspace", "trust", "directory"] as const
 
 export type CardEvent = { time: string; eventId: string } & (
   | ({ event: "role_assigned" } & RoleIdentity)
+  | {
+      event: "finding_status";
+      findingId: string;
+      from: "open" | "fixed";
+      to: "fixed" | "dismissed";
+      source: "console" | "discord";
+      reason?: string;
+    }
   | { event: "assigned"; machine: string; agent: string }
   | {
       event: "worktree_created";
@@ -292,6 +301,29 @@ function failureReason(fields: Fields): { text: string; suspicious: boolean } {
 
 function render(fields: Fields): { text: string; suspicious: boolean } {
   switch (fields.event) {
+    case "finding_status": {
+      const findingId = text(fields, "findingId", /^F[0-9]{1,10}$/, "F followed by 1 to 10 digits");
+      const from = oneOf(fields, "from", ["open", "fixed"]);
+      const to = oneOf(fields, "to", ["fixed", "dismissed"]);
+      if (to === "fixed" && from !== "open") bad("from", "open when marking fixed");
+      const source = oneOf(fields, "source", ["console", "discord"]);
+      const reason = fields.reason;
+      const summary = `${findingId} ${from} → ${to}（來源：${source}）`;
+      if (reason === undefined && to === "fixed")
+        return { text: summary, suspicious: false };
+      if (
+        typeof reason !== "string" ||
+        CONTROL.test(reason) ||
+        reason.includes(" | ") ||
+        !reason.trim() ||
+        Array.from(reason).length > MAX_REASON_CHARS
+      )
+        bad("reason", `1 to ${MAX_REASON_CHARS} characters, no control characters or " | "`);
+      return {
+        text: `${summary}；理由：${reason}`,
+        suspicious: screenSensitive(reason, "card-ledger", "omitted"),
+      };
+    }
     case "role_assigned": {
       const role = text(fields, "role", ROLE, "assignment id or role, max 64");
       const agent = text(fields, "agent", AGENT, "agent kind");

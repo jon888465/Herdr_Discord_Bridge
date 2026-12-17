@@ -96,7 +96,7 @@ const BATCH_LINE =
 const FINDING_LINE =
   /^- (F\d+) \| (high|medium|low) \| (open|fixed|resolved|dismissed) \| ([A-Za-z0-9._/@+-]{1,120})(?::(\d+)(?:-(\d+))?)? \| (.*)$/;
 const PATH = /^[A-Za-z0-9._/@+-]{1,120}$/;
-const CONTROL = /[\u0000-\u001F\u007F]/;
+export const CONTROL = /[\u0000-\u001F\u007F]/;
 const MAX_LINE = 1_000_000;
 
 /** 狀態只能往前：open → fixed → resolved，或任何未結束的狀態 → dismissed。重審沒通過就在新一輪記新的 finding。 */

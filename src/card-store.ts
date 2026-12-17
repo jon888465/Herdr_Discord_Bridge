@@ -18,6 +18,8 @@ import { importCard } from "./card-import.js";
 import { buildLogEntry, type CardEvent } from "./card-events.js";
 import { upsertProjectSection, type ProjectInfo } from "./card-projects.js";
 import {
+  CONTROL,
+  parseFindings,
   recordFindingBatch,
   setFindingStatus as setFindingStatusInBody,
   type FindingBatch,
@@ -30,6 +32,7 @@ import {
   parseLogLine,
   POINTER_PREFIX,
   rotateLog,
+  validateLogEntry,
   type LogEntry,
 } from "./card-ledger.js";
 import { serializeCard } from "./card-serialize.js";
@@ -460,33 +463,109 @@ export class CardStore {
         return { ok: true, card, hash: current.hash, added: 0 };
 
       const lastDate = entries[entries.length - 1].time.slice(0, 10);
-      let next: Card = {
+      const updated = this.updateWithLogRotation(id, current.hash, {
         ...card,
         body: appended.body,
         updated: lastDate > card.updated ? lastDate : card.updated,
-      };
-
-      const plan = this.planRotation(id, next);
-      if (!plan.ok) return plan;
-      if (plan.rotation) next = { ...next, body: plan.rotation.body };
-
-      // 任何寫入之前先確認結果放得進上限；放不進（例如人寫的內容太大）就整個拒絕。
-      const serialized = serializeCard(next, this.options);
-      if (!serialized.ok) return failure(serialized.code, serialized.error);
-      if (plan.rotation && !plan.rotation.reuse) {
-        const wrote = this.writeSideFile(
-          id,
-          plan.rotation.number,
-          plan.rotation.text,
-        );
-        if (!wrote.ok) return wrote;
-      }
-
-      const updated = this.update(id, current.hash, () => next);
+      });
       if (updated.ok) return { ...updated, added: appended.added };
       if (updated.code !== "conflict") return updated;
     }
     return failure("conflict", `card ${id} kept changing`);
+  }
+
+  transitionFinding(
+    id: string,
+    input: {
+      findingId: string;
+      status: "fixed" | "dismissed";
+      source: "console" | "discord";
+      reason?: string;
+      time: string;
+    },
+  ):
+    | {
+        ok: true;
+        card: Card;
+        from: "open" | "fixed";
+        to: "fixed" | "dismissed";
+        omitted: boolean;
+      }
+    | StoreFailure {
+    const { findingId, status, source, reason, time } = input;
+    const timeProblem = validateLogEntry({
+      time,
+      event: "finding_status",
+      eventId: "finding",
+      text: "finding",
+    });
+    if (timeProblem) return failure("invalid", timeProblem);
+    const today = time.slice(0, 10);
+    if (!isCardDate(today)) return failure("invalid", "invalid transition date");
+    if (typeof reason === "string" && CONTROL.test(reason))
+      return failure("invalid", "finding reason contains control characters");
+
+    for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
+      const current = this.read(id);
+      if (!current.ok) return current;
+      const { card } = current;
+      const finding = parseFindings(card.body)
+        .flatMap((batch) => batch.findings)
+        .find((item) => item.id === findingId);
+      if (!finding) return failure("invalid", `找不到 finding ${findingId}`);
+      const from = finding.status;
+      if (from !== "open" && !(from === "fixed" && status === "dismissed"))
+        return failure("invalid", `finding ${findingId} 無法從 ${from} 轉為 ${status}`);
+
+      const changed = setFindingStatusInBody(card.body, findingId, status);
+      if (!changed.ok) return failure("invalid", changed.error);
+      const built = buildLogEntry({
+        event: "finding_status",
+        findingId,
+        from,
+        to: status,
+        source,
+        reason,
+        time,
+        eventId: `finding-${findingId}-${from}-${status}-${time.replace(/\D/g, "")}`,
+      });
+      if (!built.ok) return failure("invalid", built.error);
+      const seen = this.sideFileEventIds(id);
+      if (!seen.ok) return seen;
+      const appended = appendLogEntries(changed.body, [built.entry], seen.ids);
+      if (!appended.ok) return failure("invalid", appended.error);
+      if (!appended.added)
+        return failure("invalid", `finding ${findingId} 的狀態事件已存在`);
+
+      const updated = this.updateWithLogRotation(id, current.hash, {
+        ...card,
+        body: appended.body,
+        updated: today > card.updated ? today : card.updated,
+      });
+      if (updated.ok)
+        return { ok: true, card: updated.card, from, to: status, omitted: built.omitted };
+      if (updated.code !== "conflict") return updated;
+    }
+    return failure("conflict", `card ${id} kept changing`);
+  }
+
+  private updateWithLogRotation(id: string, hash: string, next: Card): ReadResult {
+    const plan = this.planRotation(id, next);
+    if (!plan.ok) return plan;
+    if (plan.rotation) next = { ...next, body: plan.rotation.body };
+
+    // 確認輪替後的卡片可寫入，再建立旁檔。
+    const serialized = serializeCard(next, this.options);
+    if (!serialized.ok) return failure(serialized.code, serialized.error);
+    if (plan.rotation && !plan.rotation.reuse) {
+      const wrote = this.writeSideFile(
+        id,
+        plan.rotation.number,
+        plan.rotation.text,
+      );
+      if (!wrote.ok) return wrote;
+    }
+    return this.update(id, hash, () => next);
   }
 
   /** 卡片與所有旁檔裡的全部紀錄，依序，事件 id 重複的只留第一筆（輪替崩潰後可能同時存在兩邊）。 */
