@@ -24,7 +24,7 @@ Run：https://github.com/jon888465/Herdr_Discord_Bridge/actions/runs/41019013179
 
 ## 執行內容
 
-`pull_request`、`main` 的 push、`workflow_dispatch` 觸發。Ubuntu 與 macOS matrix、Node 22，依 lockfile `npm ci`，依序 `npm run typecheck`、`npm run lint`、`npm test`（內含 build）。每個 job 最長 10 分鐘。兩個平台各自產生結果，不能把 Linux 通過當成 macOS 已通過。
+`pull_request`、`main` 的 push、`workflow_dispatch` 觸發。Ubuntu 與 macOS matrix、Node 26（2026-12-17 由 22 改為 26，與本機及遠端 machine 實際執行的版本一致；`@types/node` 同步為 `^26`），依 lockfile `npm ci`，依序 `npm run typecheck`、`npm run lint`、`npm test`（內含 build）。job 名稱為 `Full tests (ubuntu-latest)`、`Full tests (macos-latest)`，名稱不含 Node 版本，日後升級版本不必改 ruleset 的必要檢查名稱（2026-12-17 之前是 `Full tests (<os>, Node 22)`）。每個 job 最長 10 分鐘。兩個平台各自產生結果，不能把 Linux 通過當成 macOS 已通過。
 
 權限只有 `contents: read`，checkout 不保留 credentials，不使用 Discord token 或模型 credentials，不部署、不送 Agent prompt。
 

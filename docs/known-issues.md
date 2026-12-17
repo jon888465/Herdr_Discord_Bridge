@@ -1026,7 +1026,7 @@ PR B 單獨驗證（2026-12-10，本機 macOS，以 `5891983` 為基礎）：`sr
 
 **第三次觀察（2026-12-17，codex-pod，main `a260a30`，Node v26.13.1）：**評估本機 merge 流程（`docs/local-merge-flow.md`）能否用 codex-pod 當 Linux 測試機器，以 ssh 把 main 的 bundle 送進 pod 的暫時目錄（HEAD 與 main 相符），依序跑 CI 的 `npm ci`、`npm run typecheck`、`npm run lint`、`npm test`。前三項通過（約 1 分鐘）；`npm test` 1,778 項通過後，`ISSUE-240` 兩項失敗，`herdr-pty.test.js` 與 `instance-lock.test.js` 卡住超過 15 分鐘沒有輸出，與前兩次相同。同一個 ssh session 內 bash `kill -TERM` 自己的背景 `sleep`、python `os.kill` 自己的子行程都回 Permission denied，標籤仍是 `cri-containerd.apparmor.d//&unconfined`；同時在 agy-pod（`hdb-agy//&unconfined`）的同樣 bash 測試 `kill` 退出碼 0。卡住的 6 個行程無法從 ssh 結束，由使用者在節點端清除；暫時目錄已刪。
 
-**對本機 merge 流程的影響：**`docs/local-merge-flow.md` 第 4.3 節的前提「遠端機器要能跑完整測試」目前只有 agy-pod 成立；codex-pod 要先改用放行 `signal,` 的自訂 profile（同上方第 2 點），或改在 Herdr pane 內執行測試。另外兩個 pod 的 Node 是 v26，CI 是 Node 22，作為 Linux runner 前也要處理版本一致（第 4.3 節已列為前提）。
+**對本機 merge 流程的影響：**`docs/local-merge-flow.md` 第 4.3 節的前提「遠端機器要能跑完整測試」目前只有 agy-pod 成立；codex-pod 要先改用放行 `signal,` 的自訂 profile（同上方第 2 點），或改在 Herdr pane 內執行測試。兩個 pod 的 Node 是 v26；CI 已於 2026-12-17 改為 Node 26（`docs/ci.md`），版本一致。
 
 
 ## ISSUE-249：restart 測試的 create-local 案例會執行真的 hook 安裝程式
