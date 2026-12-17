@@ -270,3 +270,93 @@ test("the store changes a finding's status, and refuses invalid input without to
   assert.equal(store.recordFindings("REQ-20261104-missing", batch(), "2026-11-04").ok, false);
   assert.equal(fs.readFileSync(file, "utf8"), text);
 });
+
+test("finding transitions commit status and process log together and reject invalid changes byte-for-byte", (t) => {
+  const { store, id, root } = tempStore();
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  assert.ok(store.recordFindings(id, batch({
+    findings: ["first", "second", "third", "fourth"].map((summary) => finding({ summary })),
+  }), "2026-11-04").ok);
+  assert.ok(store.setFindingStatus(id, "F4", "resolved", "2026-11-04").ok);
+  const file = path.join(root, `${id}.md`);
+  const input = { findingId: "F1", status: "fixed", source: "console", time: "2026-12-17T03:04:05Z" } as const;
+  const rejected = (patch: Partial<Parameters<CardStore["transitionFinding"]>[1]>, cardId = id) => {
+    const before = fs.readFileSync(file);
+    const result = store.transitionFinding(cardId, { ...input, ...patch });
+    assert.equal(result.ok, false);
+    assert.deepEqual(fs.readFileSync(file), before);
+    return result;
+  };
+  rejected({ reason: "bad | reason" });
+  rejected({ reason: "bad\nreason" });
+  rejected({ time: "2026-12-17T25:00:00Z" });
+  rejected({ findingId: "F4" });
+  rejected({ findingId: "F4", status: "dismissed", reason: "obsolete" });
+  rejected({ findingId: "F99" });
+  const missing = rejected({}, "REQ-20261217-missing");
+  assert.ok(!missing.ok && missing.code === "not_found");
+
+  const update = store.update.bind(store);
+  let conflicts = 0;
+  store.update = (cardId, hash, transform) => {
+    if (conflicts++ === 0) return { ok: false, code: "conflict", error: "simulated conflict" };
+    return update(cardId, hash, transform);
+  };
+  const fixed = store.transitionFinding(id, input);
+  assert.ok(fixed.ok);
+  assert.equal(conflicts, 2);
+  assert.equal(fixed.card.updated, "2026-12-17");
+  assert.match(fixed.card.body, /F1 \| high \| fixed/);
+  rejected({});
+  const dismissed = store.transitionFinding(id, {
+    ...input, status: "dismissed", reason: "obsolete", time: "2026-12-16T03:04:05Z",
+  });
+  assert.ok(dismissed.ok);
+  assert.equal(dismissed.from, "fixed");
+  assert.equal(dismissed.card.updated, "2026-12-17");
+  assert.ok(store.transitionFinding(id, {
+    ...input, findingId: "F2", status: "dismissed", source: "discord", reason: "out of scope",
+  }).ok);
+  rejected({ findingId: "F2" });
+  rejected({ findingId: "F2", status: "dismissed", reason: "repeat" });
+
+  const log = store.readLog(id);
+  assert.ok(log.ok);
+  assert.deepEqual(log.entries.map(({ time, event, text, eventId }) => [time, event, text, eventId]), [
+    [input.time, "finding_status", "F1 open → fixed（來源：console）", "finding-F1-open-fixed-20261217030405"],
+    ["2026-12-16T03:04:05Z", "finding_status", "F1 fixed → dismissed（來源：console）；理由：obsolete", "finding-F1-fixed-dismissed-20261216030405"],
+    [input.time, "finding_status", "F2 open → dismissed（來源：discord）；理由：out of scope", "finding-F2-open-dismissed-20261217030405"],
+  ]);
+});
+
+test("finding transition leaves the card unchanged if log rotation cannot be planned", (t) => {
+  const { id, root } = tempStore();
+  const store = new CardStore(root, { maxFileBytes: 4096 });
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  assert.ok(store.recordFindings(id, batch(), "2026-11-04").ok);
+  const entries = Array.from({ length: 8 }, (_, i) => ({
+    time: "2026-11-04T00:00:00Z",
+    event: "started",
+    eventId: `prior-${i}`,
+    text: "x".repeat(260),
+  }));
+  assert.ok(store.appendLog(id, entries).ok);
+  const logs = path.join(root, "logs");
+  fs.writeFileSync(logs, "unavailable");
+  const file = path.join(root, `${id}.md`);
+  const before = fs.readFileSync(file);
+  const input = {
+    findingId: "F1", status: "fixed", source: "console",
+    reason: "修".repeat(200), time: "2026-12-17T03:04:05Z",
+  } as const;
+  const failed = store.transitionFinding(id, input);
+  assert.ok(!failed.ok && failed.code === "io");
+  assert.deepEqual(fs.readFileSync(file), before);
+  fs.rmSync(logs);
+  assert.ok(store.transitionFinding(id, input).ok);
+  assert.ok(fs.existsSync(path.join(logs, id, "0001.md")));
+  const log = store.readLog(id);
+  assert.ok(log.ok);
+  assert.deepEqual(log.entries.slice(0, -1), entries);
+  assert.equal(log.entries.at(-1)?.event, "finding_status");
+});

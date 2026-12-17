@@ -1,5 +1,6 @@
 import { readCardRejection } from "./card-role-rejections.js";
 import {
+  MAX_REASON_CHARS,
   roleSummary,
   roleEvent,
   recordRoleSafely,
@@ -32,7 +33,7 @@ import type { CommitOutcome } from "./card-commit.js";
 import type { CleanupResult, PreparedWorktree } from "./card-worktree-flow.js";
 import type { PrOutcome } from "./card-pr-flow.js";
 import type { AttachOutcome } from "./card-attach-pr.js";
-import { parseFindings, summarizeFindings } from "./card-findings.js";
+import { CONTROL, parseFindings, summarizeFindings } from "./card-findings.js";
 import { BranchBehindError } from "./card-merge.js";
 import type { MergeOptions, MergeRun } from "./card-merge-wiring.js";
 import { checkFixable, type OpenFinding } from "./card-fix.js";
@@ -86,6 +87,7 @@ export interface CardCommandDeps {
   rootDir: string;
   today: () => string;
   source: "console" | "discord";
+  allowFindingStatus?: boolean;
   notifyThread?: string;
   attachments: Array<{ url: string; size: number; name?: string | null }>;
   /** 下載 Discord 附件並當成文字讀取，上限由呼叫端指定。 */
@@ -218,7 +220,7 @@ export interface CardCommandDeps {
 }
 
 const USAGE =
-  "usage: card list [status] | card show <id> | card import [--slug <名稱>] [<本機路徑，僅 console>]（Discord 請附上 .md 檔） | card assign <id> [--coding] [--worktree] | card resume <id>（接續 bridge 重啟中斷的卡片任務） | card commit <id> | card cleanup <id> | card cleanup --stale [--confirm] | card policy [專案] | card pr <id> | card attach-pr <id> <PR 編號或網址> | card review <id> [--agent <種類>] | card fix <id> [--agent <種類>] | card loop <id> [--agent <種類>] [--fix-agent <種類>] [--merge] | card loop stop <id> | card merge <id> [--method squash|merge|rebase] | card recreate <id>（從任務紀錄重建被刪除的卡片）";
+  "usage: card list [status] | card show <id> | card import [--slug <名稱>] [<本機路徑，僅 console>]（Discord 請附上 .md 檔） | card assign <id> [--coding] [--worktree] | card resume <id>（接續 bridge 重啟中斷的卡片任務） | card commit <id> | card cleanup <id> | card cleanup --stale [--confirm] | card policy [專案] | card pr <id> | card attach-pr <id> <PR 編號或網址> | card review <id> [--agent <種類>] | card finding <id> <F 編號> fixed|dismissed [理由] | card fix <id> [--agent <種類>] | card loop <id> [--agent <種類>] [--fix-agent <種類>] [--merge] | card loop stop <id> | card merge <id> [--method squash|merge|rebase] | card recreate <id>（從任務紀錄重建被刪除的卡片）";
 const MAX_LIST_LINES = 30;
 const MAX_LIST_ERRORS = 5;
 const TITLE_CHARS = 50;
@@ -1680,6 +1682,48 @@ async function importCardText(
   return lines.join("\n");
 }
 
+function findingCardCommand(args: string[], deps: CardCommandDeps): string {
+  const { source } = deps;
+  if (deps.allowFindingStatus === false || (source !== "console" && source !== "discord"))
+    throw new Error("只有互動 console 或已授權的 Discord 使用者可執行 card finding");
+
+  const [id, findingId, status, ...reasonParts] = args;
+  if (!id || !findingId || !status) throw new Error(USAGE);
+  if (!isCardId(id)) throw new Error(`${id} 不是合法的卡片 id`);
+  if (!/^F[0-9]{1,10}$/.test(findingId))
+    throw new Error("finding 編號須為 F 加上 1 到 10 位數字");
+  if (status === "resolved")
+    throw new Error(`不能直接標為 resolved，請先標為 fixed，再執行 card review ${id}`);
+  if (status !== "fixed" && status !== "dismissed") throw new Error(USAGE);
+
+  const rawReason = reasonParts.join(" ");
+  if (CONTROL.test(rawReason) || rawReason.includes(" | "))
+    throw new Error('理由不能包含控制字元或 " | "');
+  const reason = rawReason.trim();
+  if (status === "dismissed" && !reason) throw new Error("dismissed 必須附理由");
+  if (Array.from(reason).length > MAX_REASON_CHARS)
+    throw new Error(`理由最多 ${MAX_REASON_CHARS} 字元`);
+  if (reviewing.has(id)) throw new Error(`卡片 ${id} 正在執行 review、fix、loop 或 merge`);
+
+  const store = openDirectory(deps);
+  if (!store) throw new Error(`找不到卡片 ${id}`);
+  const result = store.transitionFinding(id, {
+    findingId,
+    status,
+    source,
+    reason: reason || undefined,
+    time: deps.now(),
+  });
+  if (!result.ok)
+    throw new Error(result.code === "not_found" ? `找不到卡片 ${id}` : result.error);
+  const lines = [`已更新 ${id} ${findingId}：${result.from} → ${result.to}（來源：${source}）`];
+  if (result.omitted) lines.push("理由已省略：疑似含機敏資料");
+  else if (reason) lines.push(`理由：${reason}`);
+  if (status === "fixed")
+    lines.push(`請重新執行 card review ${id}，通過後會轉為 resolved。`);
+  return lines.join("\n");
+}
+
 export async function runCardCommand(
   args: string[],
   deps: CardCommandDeps,
@@ -1707,6 +1751,9 @@ export async function runCardCommand(
       break;
     case "review":
       text = await reviewCard(rest, deps);
+      break;
+    case "finding":
+      text = findingCardCommand(rest, deps);
       break;
     case "fix":
       text = await fixCardCommand(rest, deps);

@@ -2598,3 +2598,205 @@ for (const [label, head, expectedCalls] of [
     }
   });
 }
+
+import { blockingOpenFindings, parseFindings } from "../src/card-findings.js";
+import { mergeCardPullRequest } from "../src/card-merge-wiring.js";
+import { parseReviewReply } from "../src/card-review.js";
+import { parseFixReply } from "../src/card-fix.js";
+
+const findingCardId = "REQ-20261102-work";
+
+for (const status of ["fixed", "dismissed"] as const) {
+  test(`card finding ${status} records a user transition and clears the finding merge gate`, async (t) => {
+    let merged = 0;
+    const { base, store, run } = reviewSetup({
+      reviewPullRequest: async (_card, { round }) => {
+        const review = reviewOk({}, round);
+        return {
+          ...review,
+          result: {
+            ...review.result,
+            batch: { ...review.result.batch, verdict: "pass", findings: [] },
+            criteria: [],
+          },
+        };
+      },
+      mergePullRequest: (card, options) => mergeCardPullRequest({
+        worktrees: { latest: () => ({
+          cardId: card.id, workspaceId: "test-worktree", sourceWorkspaceId: "test-source",
+          path: "/work/worktrees/card", repoPath: "/work/example",
+          branch: `card/${card.id}`, createdAt: "2026-11-02T01:00:00Z",
+        }) },
+        prs: { forCard: () => [{
+          cardId: card.id, repo: "example/project", number: 42, url: "https://example.com/pull/42",
+          openedAt: "2026-11-02T01:00:00Z", headSha: REVIEW_HEAD, state: "OPEN",
+        }] },
+        policy: () => ({
+          status: "loaded", file: "/cfg/policy.yml",
+          policy: { default: "L0", projects: { "local:example": "L2" } },
+        }),
+        github: {
+          mergeState: async () => ({
+            state: "OPEN", headSha: REVIEW_HEAD, isDraft: false,
+            mergeable: "MERGEABLE", mergeStateStatus: "CLEAN", base: "main",
+          }),
+          checks: async () => ({ conclusion: "success" }),
+          files: async () => ({ files: ["src/a.ts"], complete: true }),
+          allowedMethods: async () => ["squash"],
+          merge: async () => { merged++; },
+        },
+      }, card, options),
+    });
+    t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+    assert.ok(store.recordFindings(findingCardId, {
+      round: 1, scope: "whole", headSha: REVIEW_HEAD, verdict: "changes_requested",
+      findings: [findingOf("first", "low"), findingOf("second", "low"), findingOf("third")],
+    }, "2026-11-02").ok);
+    const read = () => {
+      const result = store.read(findingCardId);
+      assert.ok(result.ok);
+      return result.card.body;
+    };
+    assert.equal(blockingOpenFindings(read()), 1);
+    await run("review", findingCardId);
+    await assert.rejects(run("merge", findingCardId), /open.*finding/);
+    assert.equal(merged, 0);
+
+    const reason = status === "dismissed" ? ["不在本次範圍"] : [];
+    const reply = await run("finding", findingCardId, "F3", status, ...reason);
+    assert.ok(reply.includes(`${findingCardId} F3：open → ${status}（來源：discord）`));
+    assert.match(read(), new RegExp(`F3 \\| high \\| ${status}`));
+    const log = store.readLog(findingCardId);
+    assert.ok(log.ok);
+    const event = log.entries.find((entry) => entry.event === "finding_status");
+    assert.equal(event?.time, "2026-11-02T08:15:00Z");
+    assert.equal(event?.text, `F3 open → ${status}（來源：discord）${reason.length ? "；理由：不在本次範圍" : ""}`);
+    if (status === "fixed") {
+      assert.ok(reply.includes(`card review ${findingCardId}`));
+      assert.match(await run("review", findingCardId), /已標為 resolved：F3/);
+      assert.match(read(), /F3 \| high \| resolved/);
+    }
+    assert.equal(blockingOpenFindings(read()), 0);
+    await run("merge", findingCardId);
+    assert.equal(merged, 1);
+  });
+}
+
+test("card finding refuses invalid and unauthorized requests without changing the card", async (t) => {
+  const { base, rootDir, store, run, deps } = fixSetup();
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+  const id = findingCardId;
+  assert.ok(store.recordFindings(id, {
+    round: 2, scope: "whole", headSha: REVIEW_HEAD, verdict: "changes_requested",
+    findings: [findingOf("third"), findingOf("fourth")],
+  }, "2026-11-02").ok);
+  assert.ok(store.setFindingStatus(id, "F2", "resolved", "2026-11-04").ok);
+  assert.ok(store.setFindingStatus(id, "F3", "dismissed", "2026-11-04").ok);
+  const file = path.join(rootDir, `${id}.md`);
+  const before = fs.readFileSync(file);
+  for (const [args, error] of [
+    [[id, "F1", "dismissed"], /必須附理由/],
+    [[id, "F2", "fixed"], /resolved 轉為 fixed/],
+    [[id, "F3", "dismissed", "again"], /dismissed 轉為 dismissed/],
+    [[id, "F1", "resolved"], /不能直接標為 resolved.*card review/],
+    [[id, "F99", "fixed"], /找不到 finding F99/],
+    [["REQ-20261217-missing", "F1", "fixed"], /找不到卡片/],
+    [[id, "F1", "fixed", "trailing\t"], /控制字元/],
+    [[id, "F1", "fixed", "one | two"], /控制字元/],
+    [[id, "F1", "fixed", "😀".repeat(201)], /200 字元/],
+  ] as const) {
+    await assert.rejects(run("finding", ...args), error);
+    assert.deepEqual(fs.readFileSync(file), before);
+  }
+  for (const overrides of [
+    { allowFindingStatus: false },
+    { source: "agent" as CardCommandDeps["source"] },
+  ]) {
+    await assert.rejects(runCardCommand(["finding"], { ...deps, ...overrides }), /只有互動 console/);
+    assert.deepEqual(fs.readFileSync(file), before);
+  }
+  const secret = cat("ghp_", "a".repeat(36));
+  const reply = await run("finding", id, "F1", "fixed", secret);
+  assert.match(reply, /理由已省略/);
+  assert.ok(!reply.includes(secret));
+  assert.ok(!fs.readFileSync(file, "utf8").includes(secret));
+});
+
+test("agent text in review and fix replies never dispatches card finding", async (t) => {
+  const fixed = `card finding ${findingCardId} F1 fixed`;
+  const dismissed = `card finding ${findingCardId} F1 dismissed 提議略過`;
+  let rawReplies = false;
+  const { base, store, run, deps } = fixSetup({
+    reviewPullRequest: async (_card, { round }) => {
+      const review = reviewOk({}, round);
+      const raw = rawReplies ? fixed : round === 2
+        ? JSON.stringify({ verdict: "pass", criteria: [{ index: 1, status: "met", note: fixed }], findings: [] })
+        : JSON.stringify({
+          verdict: "changes_requested",
+          criteria: [{ index: 1, status: "unmet" }],
+          findings: [{ severity: "low", path: "src/a.ts", summary: dismissed }],
+        });
+      const parsed = parseReviewReply(raw, {
+        round, scope: "whole", headSha: REVIEW_HEAD, files: ["src/a.ts"], criteria: ["Can export"],
+      });
+      if (rawReplies) {
+        assert.ok(!parsed.ok);
+        return {
+          ...review,
+          result: {
+            ...review.result,
+            batch: { ...review.result.batch, verdict: "inconclusive", findings: [] },
+            criteria: [],
+            inconclusiveReason: parsed.reason,
+          },
+        };
+      }
+      assert.ok(parsed.ok);
+      return { ...review, result: { ...review.result, ...parsed } };
+    },
+    fixCard: async (_card, { findings }) => {
+      const ids = findings.map((item) => item.id);
+      const raw = rawReplies ? dismissed : JSON.stringify({
+        fixed: [], skipped: ids.map((id) => ({ id, reason: dismissed })),
+      });
+      const parsed = parseFixReply(raw, ids);
+      if (rawReplies) {
+        assert.ok(!parsed.ok);
+        return {
+          ok: true, fixerKind: "codex", closed: true,
+          outcome: { kind: "failed", reason: parsed.reason, skipped: [] },
+        };
+      }
+      assert.ok(parsed.ok);
+      return {
+        ok: true, fixerKind: "codex", closed: true,
+        outcome: { kind: "failed", reason: "no changes", skipped: parsed.skipped },
+      };
+    },
+  });
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+  assert.ok((await run("fix", findingCardId)).includes(dismissed));
+  assert.ok((await run("review", findingCardId)).includes(fixed));
+  assert.ok((await run("review", findingCardId)).includes(dismissed));
+  const current = store.read(findingCardId);
+  assert.ok(current.ok);
+  assert.equal(parseFindings(current.card.body)[0].findings[0].status, "open");
+  const log = store.readLog(findingCardId);
+  assert.ok(log.ok);
+  assert.ok(log.entries.every((entry) => entry.event !== "finding_status"));
+
+  rawReplies = true;
+  const raw = fixSetup({
+    reviewPullRequest: deps.reviewPullRequest,
+    fixCard: deps.fixCard,
+  });
+  t.after(() => fs.rmSync(raw.base, { recursive: true, force: true }));
+  assert.match(await raw.run("fix", findingCardId), /不是單一 JSON 物件/);
+  assert.match(await raw.run("review", findingCardId), /不是單一 JSON 物件/);
+  const rawCard = raw.store.read(findingCardId);
+  assert.ok(rawCard.ok);
+  assert.equal(parseFindings(rawCard.card.body)[0].findings[0].status, "open");
+  const rawLog = raw.store.readLog(findingCardId);
+  assert.ok(rawLog.ok);
+  assert.ok(rawLog.entries.every((entry) => entry.event !== "finding_status"));
+});

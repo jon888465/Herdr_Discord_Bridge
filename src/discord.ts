@@ -62,7 +62,7 @@ export const SHORT_COMMANDS = new Set([
 ]);
 
 export interface CommandContext {
-  source?: "console";
+  source?: "console" | "discord";
   selectProfiles?: (
     profiles: string[],
     selected: string[],
@@ -640,26 +640,47 @@ export class DiscordAdapter {
     message: Message,
     solo = false,
   ): { context: CommandContext; name: string; args: string[] } | null {
-    let content = message.content.trim();
+    const content = message.content.trimStart();
     const mention = this.client.user
       ? new RegExp(`<@!?${this.client.user.id}>`, "g")
       : null;
-    const mentioned = (mention ? mention.test(content) : false) || solo;
-    if (mention) content = content.replace(mention, "").trim();
+    const hasMention = mention?.test(content) ?? false;
+    const mentioned = hasMention || solo;
+    const withoutMention =
+      hasMention && mention ? content.replace(mention, "").trimStart() : content;
     const parsed = parseCommandText(
-      content,
+      withoutMention,
       this.config.commandPrefix,
       mentioned,
       this.config.requireMention,
     );
     if (!parsed) return null;
-    if (!parsed.rest)
+    // If possible, take the reason from the original message, including mentions inside it.
+    const original = hasMention
+      ? parseCommandText(
+          content,
+          this.config.commandPrefix,
+          mentioned,
+          this.config.requireMention,
+        )
+      : null;
+    const findingArgs =
+      (original && parseCardFindingArgs(original.rest)) ||
+      parseCardFindingArgs(parsed.rest);
+    if (findingArgs)
+      return {
+        context: { message, routing: this.contextFor(message) },
+        name: "card",
+        args: findingArgs,
+      };
+    const rest = parsed.rest.trimEnd();
+    if (!rest)
       return {
         context: { message, routing: this.contextFor(message) },
         name: "help",
         args: [],
       };
-    const reply = parsed.rest.match(
+    const reply = rest.match(
       /^team\s+reply\s+(\S+)\s+(\S+)\s+([\s\S]+)$/i,
     );
     if (reply)
@@ -668,7 +689,7 @@ export class DiscordAdapter {
         name: "team",
         args: ["reply", reply[1], reply[2], reply[3]],
       };
-    const parts = parsed.rest.split(/\s+/);
+    const parts = rest.split(/\s+/);
     return {
       context: { message, routing: this.contextFor(message) },
       name: parts[0].toLowerCase(),
@@ -749,6 +770,14 @@ export class DiscordAdapter {
   }
 }
 
+/** Keep everything after the status so the command can validate the original reason. */
+export function parseCardFindingArgs(text: string): string[] | undefined {
+  const match = /^card\s+finding\s+(\S+)\s+(\S+)\s+(\S+)([\s\S]*)$/i.exec(text);
+  if (!match) return undefined;
+  const [, id, findingId, status, tail] = match;
+  return ["finding", id, findingId, status, tail.replace(/^[ \t]+/, "")];
+}
+
 export function parseCommandText(
   content: string,
   commandPrefix: string,
@@ -760,9 +789,8 @@ export function parseCommandText(
   const shortCommand = content.split(/\s+/, 1)[0]?.toLowerCase();
   if (!hasPrefix && (!mentioned || !SHORT_COMMANDS.has(shortCommand)))
     return null;
-  return {
-    rest: hasPrefix ? content.slice(commandPrefix.length).trim() : content,
-  };
+  const rest = hasPrefix ? content.slice(commandPrefix.length).trimStart() : content;
+  return { rest: hasPrefix && !parseCardFindingArgs(rest) ? rest.trimEnd() : rest };
 }
 
 function safeError(error: unknown): string {
