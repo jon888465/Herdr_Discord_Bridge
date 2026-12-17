@@ -2544,3 +2544,57 @@ test("ISSUE-237: card cleanup --stale 只列出，--confirm 才寫入", async ()
   await assert.rejects(run("cleanup", "--stale", "x"), /usage/);
   await assert.rejects(run("cleanup", "--confirm"), /不是合法的卡片 id|usage/);
 });
+
+for (const [label, head, expectedCalls] of [
+  ["stale", "b".repeat(40), ["review", "waitCi", "merge"]],
+  ["matching", REVIEW_HEAD, ["waitCi", "merge"]],
+  ["unavailable", undefined, []],
+] as const) {
+  test(`ISSUE-282: card loop --merge handles a ${label} PR head`, async () => {
+    const id = "REQ-20261102-work";
+    const { deps, run, store, calls, notices } = loopMergeSetup(["pass"]);
+    assert.match(await run("loop", id), /review 已通過/);
+    assert.deepEqual(calls.splice(0), ["review"]);
+    deps.readPrHead = async (card) => {
+      assert.equal(card.id, id);
+      if (!head) throw new Error("read failed");
+      return head;
+    };
+    if (head && head !== REVIEW_HEAD) {
+      deps.reviewPullRequest = async (_card, { round }) => {
+        calls.push("review");
+        const base = reviewOk({}, round);
+        return {
+          ...base,
+          pr: { ...base.pr, headSha: head },
+          result: {
+            ...base.result,
+            batch: {
+              ...base.result.batch,
+              headSha: head,
+              verdict: "pass",
+              findings: [],
+            },
+            criteria: [],
+          },
+        };
+      };
+    }
+    const reply = await run("loop", id, "--merge");
+    assert.deepEqual(calls, expectedCalls);
+    if (!head) {
+      assert.match(reply, /停在 head/);
+      assert.ok(
+        notices.some((notice) => /read failed.*沒有 merge/.test(notice)),
+      );
+      const log = store.readLog(id);
+      assert.ok(log.ok);
+      assert.equal(
+        log.entries.filter((entry) => entry.event === "loop_stopped").length,
+        1,
+      );
+    } else {
+      assert.match(reply, /已 merge/);
+    }
+  });
+}

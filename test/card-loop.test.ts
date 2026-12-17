@@ -476,3 +476,142 @@ test("ISSUE-274: BEHIND with conflicting or sensitive changes stops without a sy
     assert.deepEqual(run.log, ["review", "waitCi", "merge"]);
   }
 });
+
+function setupPassHead(reviewedHead?: string) {
+  const oldHead = "a".repeat(40);
+  const newHead = "b".repeat(40);
+  let currentHead = oldHead;
+  let view: LoopView = reviewedHead
+    ? {
+        latestRound: 1,
+        latestVerdict: "pass",
+        latestHeadSha: reviewedHead,
+        openFindings: 0,
+      }
+    : { latestRound: 0, openFindings: 0 };
+  const run = withMerge(setup([]), "success");
+  run.steps.view = () => view;
+  run.steps.prHead = async () => currentHead;
+  run.steps.review = async (expectedHead) => {
+    assert.equal(expectedHead, undefined);
+    run.log.push(`review:${currentHead}`);
+    view = {
+      latestRound: view.latestRound + 1,
+      latestVerdict: "pass",
+      latestHeadSha: currentHead.slice(0, 12),
+      openFindings: 0,
+    };
+    return { text: "review passed", verdict: "pass" };
+  };
+  return {
+    ...run,
+    oldHead,
+    newHead,
+    moveHead: () => {
+      currentHead = newHead;
+    },
+  };
+}
+
+test("ISSUE-282: a stale pass at loop start requires review before CI", async () => {
+  const run = setupPassHead("a".repeat(12));
+  run.moveHead();
+  assert.deepEqual(await runLoop(run.steps, { merge: true }), {
+    status: "passed",
+    steps: 3,
+    merged: true,
+  });
+  assert.deepEqual(run.log, [`review:${run.newHead}`, "waitCi", "merge"]);
+});
+
+test("ISSUE-282: a stale pass still respects the review limit", async () => {
+  const run = setupPassHead("a".repeat(12));
+  run.moveHead();
+  const result = await runLoop(run.steps, { merge: true, maxRounds: 1 });
+  assert.equal(result.status, "stopped");
+  assert.equal(result.step, "limit");
+  assert.deepEqual(run.log, []);
+});
+
+test("ISSUE-282: a matching prefix can pass without another review", async () => {
+  const run = setupPassHead("A".repeat(12));
+  assert.deepEqual(await runLoop(run.steps), { status: "passed", steps: 0 });
+  assert.deepEqual(await runLoop(run.steps, { merge: true }), {
+    status: "passed",
+    steps: 2,
+    merged: true,
+  });
+  assert.deepEqual(run.log, ["waitCi", "merge"]);
+});
+
+test("ISSUE-282: a push during CI wait requires review and another CI wait", async () => {
+  const run = setupPassHead("a".repeat(12));
+  const wait = run.steps.waitCi!;
+  run.steps.waitCi = async () => {
+    run.moveHead();
+    return wait();
+  };
+  assert.deepEqual(await runLoop(run.steps, { merge: true }), {
+    status: "passed",
+    steps: 4,
+    merged: true,
+  });
+  assert.deepEqual(run.log, [
+    "waitCi",
+    `review:${run.newHead}`,
+    "waitCi",
+    "merge",
+  ]);
+  assert.ok(
+    run.notices.some((notice) => /等待 CI 期間.*重新 review/.test(notice)),
+  );
+});
+
+test("ISSUE-282: a push during review requires another review before CI", async () => {
+  const run = setupPassHead();
+  const review = run.steps.review;
+  run.steps.review = async (expectedHead) => {
+    const result = await review(expectedHead);
+    run.moveHead();
+    return result;
+  };
+  assert.deepEqual(await runLoop(run.steps, { merge: true }), {
+    status: "passed",
+    steps: 4,
+    merged: true,
+  });
+  assert.deepEqual(run.log, [
+    `review:${run.oldHead}`,
+    `review:${run.newHead}`,
+    "waitCi",
+    "merge",
+  ]);
+});
+
+for (const [label, prHead, expected] of [
+  [
+    "throwing",
+    async () => {
+      throw new Error("read failed");
+    },
+    /read failed/,
+  ],
+  ["missing", async () => undefined, /為空/],
+  ["empty", async () => "", /為空/],
+  ["short", async () => "a".repeat(11), /格式無效/],
+  ["non-hex", async () => "z".repeat(40), /格式無效/],
+  ["hex prefix with invalid suffix", async () => `${"a".repeat(12)}z`, /格式無效/],
+] as const) {
+  test(`ISSUE-282: a ${label} PR head stops before CI or merge`, async () => {
+    const run = setupPassHead("a".repeat(12));
+    run.steps.prHead = prHead;
+    const result = await runLoop(run.steps, { merge: true });
+    assert.equal(result.status, "stopped");
+    assert.equal(result.step, "head");
+    assert.equal(result.steps, 0);
+    assert.match(result.reason, expected);
+    assert.match(result.reason, /沒有 merge/);
+    assert.deepEqual(run.notices, [result.reason]);
+    assert.deepEqual(run.log, []);
+  });
+}

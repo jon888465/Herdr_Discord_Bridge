@@ -8,6 +8,7 @@ import type { CardWorktree } from "../src/card-worktrees.js";
 import {
   mergeCardPullRequest,
   readCardChecks,
+  readCardPrHead,
   type MergeWiringDeps,
 } from "../src/card-merge-wiring.js";
 import type { LoadedPolicy } from "../src/policy.js";
@@ -341,3 +342,68 @@ test("ISSUE-274: only loop can request an update after a BEHIND-only refusal", a
   assert.match(writes[0][3], /\/pulls\/42\/update-branch$/);
   assert.deepEqual(merges, []);
 });
+
+test("ISSUE-282: reads the normalized live head of the latest tracked open PR", async () => {
+  const result = await readCardPrHead(
+    {
+      prs: {
+        forCard: (id) => {
+          assert.equal(id, card().id);
+          return [
+            pr({ number: 41 }),
+            pr({ repo: "example/repo" }),
+            pr({ number: 43, state: "CLOSED" }),
+          ];
+        },
+      },
+      github: {
+        prState: async (repo, number) => {
+          assert.deepEqual(repo, { owner: "example", repo: "repo" });
+          assert.equal(number, 42);
+          return { state: "OPEN", headSha: HEAD.toUpperCase() };
+        },
+      },
+    },
+    card(),
+  );
+  assert.equal(result, HEAD);
+});
+
+test("ISSUE-282: rejects missing open PRs and malformed repo names before reading", async () => {
+  for (const [tracked, expected] of [
+    [pr({ state: "CLOSED" }), /沒有開著的 PR/],
+    [pr({ repo: "example/repo/extra" }), /repo 格式無效/],
+  ] as const) {
+    await assert.rejects(
+      readCardPrHead(
+        {
+          prs: { forCard: () => [tracked] },
+          github: {
+            prState: async () => assert.fail("unexpected PR state read"),
+          },
+        },
+        card(),
+      ),
+      expected,
+    );
+  }
+});
+
+for (const [state, headSha, expected] of [
+  ["CLOSED", HEAD, /已關閉或合併/],
+  ["MERGED", HEAD, /已關閉或合併/],
+  ["OPEN", "not-a-sha", /head 格式無效/],
+] as const) {
+  test(`ISSUE-282: rejects PR state ${state} with head ${headSha}`, async () => {
+    await assert.rejects(
+      readCardPrHead(
+        {
+          prs: { forCard: () => [pr()] },
+          github: { prState: async () => ({ state, headSha }) },
+        },
+        card(),
+      ),
+      expected,
+    );
+  });
+}

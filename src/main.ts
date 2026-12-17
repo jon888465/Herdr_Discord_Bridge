@@ -137,6 +137,7 @@ import {
   pullRequestChecks,
   pullRequestFiles,
   pullRequestMergeState,
+  pullRequestState,
 } from "./github.js";
 import { waitForChecks } from "./card-ci-wait.js";
 import {
@@ -145,7 +146,11 @@ import {
   leadGateFor,
   needsFreshCodingProfileSession,
 } from "./coding-roster.js";
-import { mergeCardPullRequest, readCardChecks } from "./card-merge-wiring.js";
+import {
+  mergeCardPullRequest,
+  readCardChecks,
+  readCardPrHead,
+} from "./card-merge-wiring.js";
 import { sharedCardPullRequests } from "./card-prs.js";
 import { openCardPullRequest } from "./card-pr-flow.js";
 import { attachCardPullRequest } from "./card-attach-pr.js";
@@ -1067,6 +1072,16 @@ export async function handleCommand(
             },
             card,
             options,
+          ),
+        readPrHead: (card) =>
+          readCardPrHead(
+            {
+              prs: lazyCardPullRequests(),
+              github: {
+                prState: (repo, number) => pullRequestState(defaultExec, repo, number),
+              },
+            },
+            card,
           ),
         // `card loop --merge` 等 CI：每 30 秒讀一次，最多等 30 分鐘（macOS runner 偶爾排隊數分鐘）。
         waitForCi: (card, control) =>
