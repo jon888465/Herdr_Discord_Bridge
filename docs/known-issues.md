@@ -1,5 +1,28 @@
 # Known Issues
 
+## ISSUE-287：遠端 machine 跑長時間 verify 時連線中斷，task 判失敗，遠端 Agent 仍繼續執行
+
+更新日期：2026-12-17。狀態：**待調查**（觀察到一次，另有 ISSUE-256 一次類似樣本；這次的斷線使用者確認是網路問題，bridge 斷線後的處理未調查）。
+
+**使用者可見症狀：**`REQ-20261217-issue282-loop-review-head` 第一輪 task 的 verify 派給另一台遠端 machine 的 codex。約 13 分鐘後 bridge 記下 verify assignment 失敗（`herdr agent.prompt socket closed before response`），task 以「one or more Assignments failed; synthesis is partial; no successful verification for the current version」結束，autopick 停下並通知。遠端的 verify Agent 沒有收到停止，仍在跑完整 `npm test`（第一次預設平行數有 16 項逾時失敗，Agent 自行把平行數降到 3 重跑），結果不會被採用。同時 autopick 改撿下一張 ready 卡，因同一台 machine 當下判定斷線，以「卡片角色指定無效：verify：machine 已斷線」拒絕；依「同一個 bridge 程序試過的卡不重試」，該卡要等重啟後才會再被撿。
+
+**預期行為：**遠端角色跑長時間指令時連線不中斷；若中斷，bridge 能重新連上並取回結果，或至少停止遠端 Agent，不留下繼續佔用資源的孤兒行程。
+
+**重現方式／環境：**2026-12-17，本機 macOS，bridge main `6467970`；遠端 machine 為 Ubuntu 24.04、8 核、Node 26，經 ssh 連線。verify 在遠端以預設平行數跑完整 `npm test` 時 load average 12～16。bridge console 同一時段反覆印出該 machine `connected`／`unreachable (using last known state)` 交替。
+
+**已確認事實：**
+- 斷線發生在遠端高負載期間；同一時段 machine 狀態在 connected 與 unreachable 之間切換。
+- 遠端 task workspace 與背景測試在 bridge 判失敗後仍在執行，由主控 session 手動關閉 workspace、結束背景 `npm test` 並刪除暫存目錄。
+- ISSUE-256（2026-12-11）有 agy-pod verify 回 `herdr agent.wait socket closed before response` 的樣本，現象相近。
+
+**根因：**這次的斷線由使用者確認是網路問題（2026-12-17），不是 bridge 造成。仍待調查的是 bridge 的處理：斷線後沒有重連取回結果，也沒有停止遠端 Agent，留下繼續執行的孤兒行程；未讀碼確認 `agent.prompt` 的連線逾時與重連行為。
+
+**當次處理：**282 與 283 的 verify 改為本機 codex；舊 task 停在 `cancelling`（有 recovery）後以 `card resume` 接續，第二輪通過並合併（PR #524）。暫時把 283 改回 draft，部署重啟後再設回 ready。
+
+**修正範圍：**無。
+
+**下一步：**讀 `agent.prompt` 遠端路徑的逾時與重連處理；決定斷線時是否主動停止遠端 Agent；長時間的 verify 是否限制在本機或要求較低平行數。
+
 ## ISSUE-286：workspace id 重用可能影響 team cancel、Team 路由與遠端 review 清理
 
 更新日期：2026-12-17。狀態：**待調查**（讀碼盤點發現，尚未於實機重現、未修正）。
@@ -50,7 +73,7 @@
 
 ## ISSUE-283：人工修好的 review finding 沒有正式方法標成已修正，之後重審 pass 也不會結案，`card merge` 一直被擋
 
-更新日期：2026-12-17。狀態：**已修正、待驗收**（待 Discord／Herdr 實機驗收）。
+更新日期：2026-12-17。狀態：**已修正、待驗收**（互動 console 的 dismissed 路徑與三種拒絕已實機驗收，見下方「實機驗收」；fixed → 重審 pass → resolved、Discord 與未授權來源未實機驗收）。
 
 **使用者可見症狀：**`REQ-20261216-local-merge-flow-design`（PR #518）review 留下 F3～F6（medium 以上）為 open。主控 session 手動修改文件處理了 F3、F4 等問題、推上新 commit，再請另一位 reviewer 在新 head 重審並判 pass。`card merge` 仍以「有 open 的 medium 以上 finding」拒絕。卡片上沒有指令能把這些 finding 改成 fixed 或 dismissed；直接改卡片內容會繞過審查守門，不應這樣做。最後由使用者在 GitHub 網頁上手動 merge，卡片上的 F3～F6 仍標 open。
 
@@ -72,7 +95,11 @@
 
 **本機驗證（2026-12-17）：**`npm run typecheck`、`npm run lint`、`npm run build` 均通過。`node --test dist/test/card-findings.test.js dist/test/card-events.test.js dist/test/card-command.test.js dist/test/card-command-main.test.js` 共 188 項通過、0 失敗，包含授權拒絕、拒絕後卡片逐位元組不變、流程紀錄輪替與衝突重試、假 PR 的合併守門，以及 Agent 回覆文字不會觸發指令。 同日 `npm test` 全套共 2,916 項，2,915 通過、0 失敗、1 略過（Linux 專用鎖測試）。
 
-**未驗收與下一步：**本輪未部署或重啟 bridge。部署後用沙盒卡經互動 console 與授權 Discord thread 各走一次，確認人工標 fixed、重審 pass 後 resolved、附理由 dismiss、流程紀錄的時間與來源，以及通過其他條件時可合併。另確認未授權使用者的指令與 Agent 回報沒有狀態變更。
+**部署（2026-12-17）：**以 main `9ef2989` 重啟 bridge（部署前本機 `npm test` 2,916 項：2,915 通過、0 失敗、1 略過；active-streams 為空、沒有進行中的 task）。
+
+**實機驗收（2026-12-17，本機 macOS，Herdr bridge console）：**使用者授權後，對 `REQ-20261216-local-merge-flow-design`（PR #518 已合併）的 F3～F6 各下一次 `card finding … dismissed <理由>`：四筆都回覆 `open → dismissed（來源：console）`，卡片 finding 行改為 `dismissed`，流程紀錄各有一筆 `finding_status`（含原狀態、新狀態、來源與理由）。拒絕路徑：`dismissed` 沒附理由回「dismissed 必須附理由」；已 dismissed 的 F3 改 fixed 回「無法從 dismissed 轉為 fixed」；不存在的 F99 回「找不到 finding F99」；三者卡片 finding 狀態不變。low 等級的 F7、F8 維持 open。
+
+**未驗收與下一步：**部署後用沙盒卡經互動 console 與授權 Discord thread 各走一次，確認人工標 fixed、重審 pass 後 resolved、附理由 dismiss、流程紀錄的時間與來源，以及通過其他條件時可合併。另確認未授權使用者的指令與 Agent 回報沒有狀態變更。
 
 ## ISSUE-282：人工同步分支後重跑 `card loop --merge`，loop 沿用舊 head 的 pass 跳過 review，停在 merge
 
@@ -92,7 +119,9 @@
 
 **本機驗證（2026-12-17，macOS）：**第一輪 `npm test` 共 2,901 項，2,900 通過、0 失敗、1 略過。第二輪補上 loop 對完整 PR head 格式的檢查與回歸測試，`npm run typecheck`、`npm run build`、`npm run lint`（338 個 TypeScript 檔案）通過。`node --test dist/test/card-loop.test.js dist/test/card-command.test.js dist/test/card-merge-wiring.test.js` 共 188 項全數通過，第二輪完整測試待 verify。
 
-**待實機驗收：**原始碼與本機 build 已完成，執行中的 bridge 尚未部署或重啟。部署並重啟後，用有舊 head pass 的真實測試 PR，在執行 `card loop --merge` 前及進行中分別從外部執行 `gh pr update-branch` 或推 commit，確認 loop 在新 head 重審、重新等 CI，並在取得 head 失敗時通知且停止合併。
+**部署（2026-12-17）：**以 main `3bf3536` 重啟 bridge（與 ISSUE-272 同一次；部署前本機 `npm test` 2,908 項：2,907 通過、0 失敗、1 略過）。
+
+**待實機驗收：**已部署，尚未遇到可驗收的情境。PR #524 本身的 loop 在 272 先合併後由 ISSUE-274 自動同步分支並在新 head 重審 pass，但那是 loop 自己的同步路徑，不是本修正處理的「loop 外部改變 head」。之後用有舊 head pass 的真實測試 PR，在執行 `card loop --merge` 前及進行中分別從外部執行 `gh pr update-branch` 或推 commit，確認 loop 在新 head 重審、重新等 CI，並在取得 head 失敗時通知且停止合併。
 
 ## ISSUE-281：GitHub CI 的 ubuntu 偶發測試失敗，與 PR 改動無關，重跑後通過
 
@@ -320,7 +349,9 @@
 
 **自動化驗證（2026-12-17，本機 macOS）：**`npm run typecheck`、`npm run lint`（338 個 TypeScript 檔案）通過。`npm test` 含 build，共 2889 項，2888 通過、1 跳過、0 失敗、0 取消。另執行 `node --test dist/test/card-cleanup.test.js`，30 項全通過（含 6 項新增測試）。
 
-**未驗證／下一步：**本輪未部署或重啟，執行中的 bridge 尚未載入本修正。待在隔離的 Herdr 環境載入新 build，用終態卡及已被重用的 workspace id 觀察兩輪掃描，確認第一次只記一則 info、卡片只移除兩欄、第二次靜默且目前的 workspace 保持開啟。Discord／Herdr／CLI 端到端尚未驗收。
+**部署（2026-12-17）：**以 main `3bf3536` 重啟 bridge（與 ISSUE-282 同一次）。重啟後 console 最近 300 行沒有 `label mismatch`，但這不算驗收：舊卡 `REQ-20261126-issue213-l1-remote` 記錄的 `w6N` 在重啟時已不存在（走 ISSUE-158 的靜默路徑），卡片上的 `autopick_workspace_id` 也沒有被清，表示本修正的路徑沒有被觸發。
+
+**未驗證／下一步：**待在隔離的 Herdr 環境載入新 build，用終態卡及已被重用的 workspace id 觀察兩輪掃描，確認第一次只記一則 info、卡片只移除兩欄、第二次靜默且目前的 workspace 保持開啟。Discord／Herdr／CLI 端到端尚未驗收。
 
 ## ISSUE-271：bridge 重啟後中斷的卡片任務要 5 個人工步驟才能接續，且沒有通知
 
