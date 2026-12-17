@@ -162,6 +162,10 @@ export function classifyRoleRejection(text: string): string {
 
 /** 通知只放分類過的一句原因，不放流程紀錄原文（可能含卡片內容或 finding 全文）。 */
 export function notificationReason(event: LogEntry): string {
+  if (event.event === "failed" && event.text.includes("遠端連線中斷"))
+    return event.text.includes("cleanup_pending")
+      ? "遠端連線中斷，遠端 workspace 請人工清理（cleanup_pending）"
+      : "遠端連線中斷";
   if (event.event === "failed") {
     const reason = quotaBlockNotification(event.text);
     if (reason) return reason;

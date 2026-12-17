@@ -28,6 +28,7 @@ import {
 } from "./coding-workflow.js";
 import { stripAnsi } from "./format.js";
 import {
+  isRemoteTurnDisconnectError,
   isTurnDeadlineError,
   isTurnStoppedError,
   runTeamTurn,
@@ -241,6 +242,16 @@ function timedOutPrefix(reports: TeamTaskResult["reports"]): string {
     .join("");
 }
 
+function remoteDisconnectPrefix(reports: TeamTaskResult["reports"]): string {
+  return reports
+    .filter(
+      (report) =>
+        report.state === "failed" && report.blocker?.startsWith("遠端連線中斷，已重試"),
+    )
+    .map((report) => `${report.blocker}；`)
+    .join("");
+}
+
 function timeoutDetail(
   who: string,
   error: Error,
@@ -388,7 +399,7 @@ export async function runTeamTask(
         emit({
           type: "task_blocked",
           taskId: input.taskId,
-          detail: "Lead became blocked while planning",
+          detail: `${remoteDisconnectPrefix(reports)}${timedOutPrefix(reports)}Lead became blocked while planning`,
         });
         return {
           taskId: input.taskId,
@@ -576,7 +587,7 @@ export async function runTeamTask(
       emit({
         type: "task_blocked",
         taskId: input.taskId,
-        detail: `${timedOutPrefix(reports)}Lead is blocked during synthesis`,
+        detail: `${remoteDisconnectPrefix(reports)}${timedOutPrefix(reports)}Lead is blocked during synthesis`,
       });
       return { taskId: input.taskId, state: "blocked", plan, reports };
     }
@@ -604,7 +615,7 @@ export async function runTeamTask(
       paneId: input.lead.pane_id,
       detail: failed
         ? // 卡片的失敗原因只保留前 200 字元：逾時資訊放最前面，才不會被後面很長的 gate 原因截掉（review F4）。
-          `${timedOutPrefix(reports)}one or more Assignments failed; synthesis is partial${gate?.reasons.length ? `; ${gate.reasons.join("; ")}` : ""}`
+          `${remoteDisconnectPrefix(reports)}${timedOutPrefix(reports)}one or more Assignments failed; synthesis is partial${gate?.reasons.length ? `; ${gate.reasons.join("; ")}` : ""}`
         : blocked
           ? "one or more Assignments require input"
           : gateFailed
@@ -620,7 +631,7 @@ export async function runTeamTask(
     };
   } catch (error) {
     // 已經有 Worker 逾時時，之後不論哪個步驟失敗，原因都要保留逾時摘要（review F6）。
-    const prefix = timedOutPrefix(reports);
+    const prefix = remoteDisconnectPrefix(reports) + timedOutPrefix(reports);
     const detail = `${prefix}${
       error instanceof Error ? error.message : "orchestration failed"
     }`;
@@ -834,8 +845,20 @@ async function runAssignment(
       cleanupReason = "timeout";
     // ISSUE-242：CLI 已回報回合結束，不是送達與否不明；依 `failed` 規則清理。
     if (inTurn && isTurnStoppedError(error)) cleanupReason = "failed";
+    const disconnected = isRemoteTurnDisconnectError(error);
+    if (inTurn && disconnected) cleanupReason = "failed";
     if (input.signal?.aborted) throw error;
-    const detail =
+    let cleanupNote: unknown;
+    if (cleanup) {
+      const clean = cleanup;
+      cleanup = undefined;
+      try {
+        cleanupNote = await clean(cleanupReason);
+      } catch {
+        // Preserve the assignment error if cleanup fails unexpectedly.
+      }
+    }
+    let detail =
       error instanceof Error
         ? inTurn && isTurnDeadlineError(error)
           ? timeoutDetail(
@@ -846,6 +869,28 @@ async function runAssignment(
             )
           : error.message
         : "Worker failed";
+    if (disconnected) {
+      // Load lazily because remote-checkout also uses runTeamTask.
+      const { remoteCleanupPendingItems } = await import("./remote-snapshot.js");
+      const pending = remoteCleanupPendingItems(cleanupNote);
+      if (cleanupNote === "" || (pending.length > 0 && !pending.includes("workspace"))) {
+        // The owned workspace is gone, so durable recovery no longer needs this turn.
+        emit({
+          type: "turn_settled",
+          taskId: input.taskId,
+          agent: worker,
+          phase: "assignment",
+          assignmentId: assignment.id,
+          turnState: "done",
+        });
+      }
+      if (pending.length) {
+        const workspace = worker.workspace_id ? ` ${worker.workspace_id}` : "";
+        const machine = worker.machine ? `（${worker.machine}）` : "";
+        const unresolved = pending.includes("workspace") ? "未能自動關閉" : "仍有清理項目";
+        detail += `；遠端 workspace${workspace}${machine}${unresolved}，請人工清理（cleanup_pending：${pending.join("、")}）`;
+      }
+    }
     emit({
       type: "assignment_failed",
       taskId: input.taskId,

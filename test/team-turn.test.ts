@@ -2065,3 +2065,298 @@ test("ISSUE-242 a hook message without its opening marker is not a report when t
   );
   assert.ok(isTurnStoppedError(error), String(error));
 });
+
+test("ISSUE-287: classifies transient socket errors and excludes explicit stops", async () => {
+  const { isRemoteDisconnectError } = await import("../src/team-turn.js");
+  for (const code of [
+    "ECONNREFUSED",
+    "ENOENT",
+    "EPIPE",
+    "ECONNRESET",
+    "ETIMEDOUT",
+    "EHOSTUNREACH",
+    "ENOTFOUND",
+    "ECONNABORTED",
+    "ENETUNREACH",
+    "ENETDOWN",
+    "EAI_AGAIN",
+  ]) {
+    assert.equal(
+      isRemoteDisconnectError(Object.assign(new Error("transport"), { code })),
+      true,
+    );
+  }
+  assert.equal(
+    isRemoteDisconnectError(
+      new Error("herdr agent.wait socket closed before response"),
+    ),
+    true,
+  );
+  assert.equal(isRemoteDisconnectError(new Error("socket hang up")), true);
+  for (const error of [
+    undefined,
+    "socket closed",
+    { code: "ECONNRESET" },
+    new HerdrError("agent.wait", "timeout", "socket closed"),
+    new Error("machine 已斷線（pod）：socket closed"),
+    Object.assign(new Error("socket closed"), { name: "AbortError" }),
+  ]) {
+    assert.equal(isRemoteDisconnectError(error), false);
+  }
+});
+
+const remoteTurnAgent = { ...base, machine: "pod" };
+const turnSocketClosed = () =>
+  new Error("herdr agent.wait socket closed before response");
+const turnReset = () =>
+  Object.assign(new Error("read ECONNRESET"), { code: "ECONNRESET" });
+
+function remoteTurnFixture(
+  wait: (index: number) => AgentRecord | Promise<AgentRecord>,
+  options: {
+    dispatchError?: Error;
+    agent?: AgentRecord;
+    showReport?: boolean;
+  } = {},
+) {
+  const agent = options.agent ?? remoteTurnAgent;
+  const sleeps: number[] = [];
+  const calls: { until?: string[]; timeout?: number }[] = [];
+  let now = 0;
+  let prompt = "";
+  let sent = 0;
+  let atomic = 0;
+  const port: OrchestrationPort = {
+    async promptAgent(_pane, text) {
+      sent++;
+      prompt = text;
+      if (options.dispatchError) throw options.dispatchError;
+    },
+    async promptAgentAndWait() {
+      atomic++;
+      if (options.dispatchError) throw options.dispatchError;
+      return undefined;
+    },
+    async waitAgent(_pane, until, timeout) {
+      calls.push({
+        ...(until ? { until } : {}),
+        ...(timeout === undefined ? {} : { timeout }),
+      });
+      return wait(calls.length - 1);
+    },
+    async readAgent() {
+      if (!prompt || options.showReport === false) return "";
+      return `${prompt.match(/BRIDGE_BEGIN_[a-f0-9]+/)![0]}\nverified report\n${prompt.match(/BRIDGE_END_[a-f0-9]+/)![0]}`;
+    },
+  };
+  return {
+    calls,
+    sleeps,
+    dispatches: () => [sent, atomic],
+    run: (timeout = 240_000, signal?: AbortSignal) =>
+      runTeamTurn(agent, "verify", port, timeout, 20, {
+        ...(signal ? { signal } : {}),
+        promptRetry: {
+          clock: {
+            now: () => now,
+            sleep: async (ms) => {
+              sleeps.push(ms);
+              now += ms;
+            },
+          },
+        },
+      }),
+  };
+}
+
+test("ISSUE-287: reconnect resumes a working turn or reads an already settled report", async () => {
+  for (const status of ["working", "idle", "done"] as const) {
+    const h = remoteTurnFixture((index) => {
+      if (index === 0)
+        throw status === "working" ? turnSocketClosed() : turnReset();
+      return {
+        ...remoteTurnAgent,
+        agent_status: index === 1 ? status : "done",
+      };
+    });
+    assert.equal((await h.run()).text, "verified report");
+    assert.deepEqual(h.dispatches(), [1, 0]);
+    assert.equal(h.calls.length, status === "working" ? 3 : 2);
+    assert.equal(h.calls[0]?.until?.includes("working"), false);
+    assert.equal(h.calls[1]?.until?.includes("working"), true);
+    assert.equal(h.calls[1]?.timeout, 10_000);
+    if (status === "working")
+      assert.equal(h.calls[2]?.until?.includes("working"), false);
+  }
+});
+
+test("ISSUE-287: reconnect retries a bridge socket timeout before retrieving the report", async () => {
+  const h = remoteTurnFixture((index) => {
+    if (index === 0) throw turnSocketClosed();
+    if (index === 1) throw new Error("herdr agent.wait timed out");
+    return { ...remoteTurnAgent, agent_status: "done" };
+  });
+  assert.equal((await h.run()).text, "verified report");
+  assert.deepEqual(h.dispatches(), [1, 0]);
+  assert.deepEqual(h.sleeps, [2_000, 4_000]);
+});
+
+test("ISSUE-287: disconnect budget and earlier turn deadline bound retries", async () => {
+  const { REMOTE_DISCONNECT_RETRY_MS, RemoteTurnDisconnectError } =
+    await import("../src/team-turn.js");
+  for (const [timeout, elapsed, retries] of [
+    [240_000, REMOTE_DISCONNECT_RETRY_MS, 14],
+    [6_000, 6_000, 1],
+  ] as const) {
+    const h = remoteTurnFixture(() => {
+      throw turnReset();
+    });
+    await assert.rejects(h.run(timeout), (error: unknown) => {
+      assert.ok(error instanceof RemoteTurnDisconnectError);
+      assert.equal(error.retries, retries);
+      assert.equal(error.paneId, remoteTurnAgent.pane_id);
+      assert.equal(error.causeMessage, "read ECONNRESET");
+      assert.match(
+        error.message,
+        new RegExp(`^遠端連線中斷，已重試 ${retries} 次`),
+      );
+      return true;
+    });
+    assert.deepEqual(h.dispatches(), [1, 0]);
+    assert.equal(
+      h.sleeps.reduce((sum, ms) => sum + ms, 0),
+      elapsed,
+    );
+    assert.equal(h.calls.length, retries + 1);
+    assert.equal(h.calls[1]?.timeout, Math.min(10_000, timeout - 2_000));
+  }
+});
+
+test("ISSUE-287: uncertain dispatch fails without retry or resend", async () => {
+  for (const [dispatchError, waits] of [
+    [turnSocketClosed(), 0],
+    [turnReset(), 0],
+    [new HerdrError("agent.prompt", "agent_prompt_stalled", "stalled"), 1],
+  ] as const) {
+    const disconnect = waits ? turnReset() : dispatchError;
+    const h = remoteTurnFixture(
+      () => {
+        throw disconnect;
+      },
+      { dispatchError },
+    );
+    await assert.rejects(h.run(), (error) => error === disconnect);
+    assert.deepEqual(h.dispatches(), [1, 0]);
+    assert.equal(h.calls.length, waits);
+    assert.deepEqual(h.sleeps, []);
+  }
+});
+
+test("ISSUE-287: working confirms a stalled remote dispatch before disconnect", async () => {
+  const h = remoteTurnFixture(
+    (index) => {
+      if (index === 1) throw turnReset();
+      return {
+        ...remoteTurnAgent,
+        agent_status: index === 0 ? "working" : "done",
+      };
+    },
+    {
+      dispatchError: new HerdrError(
+        "agent.prompt",
+        "agent_prompt_stalled",
+        "stalled",
+      ),
+    },
+  );
+  assert.equal((await h.run()).text, "verified report");
+  assert.deepEqual(h.dispatches(), [1, 0]);
+  assert.deepEqual(
+    h.calls.map(({ until }) => until?.includes("working")),
+    [true, false, true],
+  );
+});
+
+test("ISSUE-287: reconnect stops on identity change, manual disconnect or abort", async () => {
+  for (const mode of ["identity", "manual", "abort"] as const) {
+    const ac = new AbortController();
+    const stopped = new Error("cancelled by test");
+    const h = remoteTurnFixture((index) => {
+      if (!index) throw turnReset();
+      if (mode === "identity")
+        return { ...remoteTurnAgent, terminal_id: "replacement" };
+      if (mode === "manual") throw new Error("machine 已斷線（pod）");
+      ac.abort(stopped);
+      return new Promise(() => {});
+    });
+    await assert.rejects(
+      h.run(240_000, ac.signal),
+      mode === "identity"
+        ? /Agent identity changed/
+        : mode === "manual"
+          ? /machine 已斷線/
+          : (error) => error === stopped,
+    );
+    assert.equal(h.calls.length, 2);
+    assert.deepEqual(h.dispatches(), [1, 0]);
+  }
+});
+
+test("ISSUE-287: local atomic dispatch and wait errors propagate without reconnect", async () => {
+  for (const agent of [base, { ...base, machine: "local" }]) {
+    for (const dispatchFails of [true, false]) {
+      const disconnect = turnReset();
+      const h = remoteTurnFixture(
+        () => {
+          throw disconnect;
+        },
+        {
+          agent,
+          ...(dispatchFails ? { dispatchError: disconnect } : {}),
+        },
+      );
+      await assert.rejects(h.run(), (error) => error === disconnect);
+      assert.deepEqual(h.dispatches(), [0, 1]);
+      assert.equal(h.calls.length, dispatchFails ? 0 : 1);
+      assert.deepEqual(h.sleeps, []);
+    }
+  }
+});
+
+test("ISSUE-287: reconnect probe uses the remaining retry budget and accepts a result at its boundary", async () => {
+  const turnTimeout = 60_000;
+  const disconnectTimeout = 5_000;
+  const backoff = 2_000;
+  let now = 0;
+  const probeTimeouts: (number | undefined)[] = [];
+  const reportPort = fakePort([]);
+  const port: OrchestrationPort = {
+    ...reportPort,
+    async waitAgent(_pane, until, timeout) {
+      if (!until?.includes("working")) throw turnReset();
+      probeTimeouts.push(timeout);
+      now += disconnectTimeout - backoff;
+      return { ...remoteTurnAgent, agent_status: "done" };
+    },
+  };
+
+  const result = await runTeamTurn(remoteTurnAgent, "verify", port, turnTimeout, 20, {
+    promptRetry: {
+      clock: {
+        now: () => now,
+        sleep: async (ms) => {
+          now += ms;
+        },
+      },
+    },
+    remoteDisconnect: {
+      timeoutMs: disconnectTimeout,
+      initialIntervalMs: backoff,
+      probeTimeoutMs: 10_000,
+    },
+  });
+
+  assert.equal(now, disconnectTimeout);
+  assert.deepEqual(probeTimeouts, [disconnectTimeout - backoff]);
+  assert.equal(result.text, '{"assignments": []}');
+});
