@@ -163,7 +163,7 @@ import { reviewCardPullRequest } from "./card-review-wiring.js";
 import { RemoteFailure, remoteReviewDeps, sshRemoteExec, type RemoteReviewDeps } from "./remote-checkout.js";
 import { sshRemoteFetch } from "./remote-write-result.js";
 import type { RemoteRoleDeps } from "./remote-snapshot.js";
-import { startRemoteRole } from "./remote-snapshot.js";
+import { remoteCleanupPendingItems, startRemoteRole } from "./remote-snapshot.js";
 import type { RoleCleanupReason } from "./card-role-session.js";
 import { fixCardWorktree } from "./card-fix-wiring.js";
 import {
@@ -3006,7 +3006,7 @@ async function startTeamTask(
           if (typeof cwd !== "string") throw new Error("遠端角色失敗：Lead 沒有本機工作目錄");
           // 遠端角色不經 AgentPool，準備與執行期間都要算進該機器的進行中工作，普通斷線才會被擋下（ISSUE-166 review F2）。
           const hub = runtime.herdr; // 上面的檢查已把它窄化成 HerdrHub；放進 closure 前先取出來，型別才不會掉回 HerdrClient。
-          return trackRemoteRole(remoteRoleWork, `${taskId}/${assignment.id}`, remote.machine, () => startRemoteRole(remoteWriteDeps(hub), {
+          const acquired = await trackRemoteRole(remoteRoleWork, `${taskId}/${assignment.id}`, remote.machine, () => startRemoteRole(remoteWriteDeps(hub), {
             machineId: remote.machine,
             role: remote.role,
             key: `${taskId}/${assignment.id}`,
@@ -3015,6 +3015,38 @@ async function startTeamTask(
             name: `hdb-${remote.role}-${randomUUID().slice(0, 8)}`,
             ...(signal ? { signal } : {}),
           }));
+          return {
+            ...acquired,
+            cleanup: async (reason?: RoleCleanupReason) => {
+              const note = await acquired.cleanup(reason);
+              const pending = remoteCleanupPendingItems(note);
+              if (pending.length) {
+                try {
+                  const owner =
+                    cardId ??
+                    lazyCardAssignments().list().find((item) => item.taskId === taskId)?.cardId;
+                  if (owner) {
+                    const cleanupId = createHash("sha256")
+                      .update(JSON.stringify([taskId, assignment.id]))
+                      .digest("hex").slice(0, 16);
+                    const logged = new CardStore(join(stateDirectory(), "cards"), {
+                      maxFileBytes: LEDGER_MAX_FILE_BYTES,
+                    }).recordEvent(owner, {
+                      event: "remote_cleanup_pending",
+                      machine: remote.machine,
+                      pending: pending.join(","),
+                      time: nowSeconds(),
+                      eventId: `rcp-${remote.machine.replace(/[^A-Za-z0-9_-]/g, "-").slice(0, 32)}-${cleanupId}`,
+                    });
+                    if (!logged.ok) console.error(`遠端角色：清理待處理記錄失敗（${owner}）：${logged.error}`);
+                  }
+                } catch (error) {
+                  console.error("遠端角色：清理待處理記錄失敗", error);
+                }
+              }
+              return note;
+            },
+          };
         }
         if (roleSnapshot && target.roleTarget) {
           const role = assignment?.coding?.role;

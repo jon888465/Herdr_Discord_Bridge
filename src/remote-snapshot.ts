@@ -191,14 +191,14 @@ export async function startRemoteRole(
         }
         throw new Error("label not found");
       };
-      const close = st.workspace ? deps.closeWorkspace(id, st.workspace) : st.attempted ? byLabel() : undefined;
+      const close = st.workspace ? deps.closeWorkspace(id, st.workspace, { label, path: dir }) : st.attempted ? byLabel() : undefined;
       await close?.catch(() => (closed = false));
       if (!closed) pending.push("workspace");
       if (editTrust && (st.trust || st.trustUnknown)) await editTrust(exec, trust, false).catch(() => void pending.push("trust"));
       if (st.trustUnknown && !pending.includes("trust")) pending.push("trust");
       if (st.owned && (st.uncertain || !closed)) pending.push("directory");
       else if (st.owned) await removeRemoteCheckout(exec, root, dir, hash).catch(() => void pending.push("directory"));
-      if (pending.length) console.error(`remote role ${id}: cleanup_pending ${pending.join(",")} label ${label} directory ${dir}（${reason}）`);
+      if (pending.length) console.error(`remote role ${id}: cleanup_pending ${pending.join(",")} label ${label}${st.workspace ? ` workspace ${st.workspace}` : ""} directory ${dir}（${reason}）`);
       return pending.length ? `（cleanup_pending：${pending.join("、")}）` : "";
     })());
   let digestAtSnapshot: string;

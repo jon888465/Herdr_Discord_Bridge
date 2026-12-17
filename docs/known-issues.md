@@ -2,11 +2,11 @@
 
 ## ISSUE-287：遠端 machine 跑長時間 verify 時連線中斷，task 判失敗，遠端 Agent 仍繼續執行
 
-更新日期：2026-12-17。狀態：**待調查**（觀察到一次，另有 ISSUE-256 一次類似樣本；這次的斷線使用者確認是網路問題，bridge 斷線後的處理未調查）。
+更新日期：2026-12-17。狀態：**已修正、待驗收**（原始碼已修正，bridge 尚未部署或重啟）。
 
 **使用者可見症狀：**`REQ-20261217-issue282-loop-review-head` 第一輪 task 的 verify 派給另一台遠端 machine 的 codex。約 13 分鐘後 bridge 記下 verify assignment 失敗（`herdr agent.prompt socket closed before response`），task 以「one or more Assignments failed; synthesis is partial; no successful verification for the current version」結束，autopick 停下並通知。遠端的 verify Agent 沒有收到停止，仍在跑完整 `npm test`（第一次預設平行數有 16 項逾時失敗，Agent 自行把平行數降到 3 重跑），結果不會被採用。同時 autopick 改撿下一張 ready 卡，因同一台 machine 當下判定斷線，以「卡片角色指定無效：verify：machine 已斷線」拒絕；依「同一個 bridge 程序試過的卡不重試」，該卡要等重啟後才會再被撿。
 
-**預期行為：**遠端角色跑長時間指令時連線不中斷；若中斷，bridge 能重新連上並取回結果，或至少停止遠端 Agent，不留下繼續佔用資源的孤兒行程。
+**預期行為：**遠端長回合中斷線時，bridge 在期限內重連並取回同一回合的結果。期限用盡時停止可達的遠端 Agent，無法確認 workspace 已關閉時提示人工清理。
 
 **重現方式／環境：**2026-12-17，本機 macOS，bridge main `6467970`；遠端 machine 為 Ubuntu 24.04、8 核、Node 26，經 ssh 連線。verify 在遠端以預設平行數跑完整 `npm test` 時 load average 12～16。bridge console 同一時段反覆印出該 machine `connected`／`unreachable (using last known state)` 交替。
 
@@ -15,13 +15,19 @@
 - 遠端 task workspace 與背景測試在 bridge 判失敗後仍在執行，由主控 session 手動關閉 workspace、結束背景 `npm test` 並刪除暫存目錄。
 - ISSUE-256（2026-12-11）有 agy-pod verify 回 `herdr agent.wait socket closed before response` 的樣本，現象相近。
 
-**根因：**這次的斷線由使用者確認是網路問題（2026-12-17），不是 bridge 造成。仍待調查的是 bridge 的處理：斷線後沒有重連取回結果，也沒有停止遠端 Agent，留下繼續執行的孤兒行程；未讀碼確認 `agent.prompt` 的連線逾時與重連行為。
+**根因：**使用者確認原始斷線來自網路（2026-12-17）。原本的遠端 `agent.prompt(wait)` 把送出 prompt 與長回合等待放在同一個 RPC，socket 在等待時斷開就直接拋錯，bridge 沒有已送達的獨立確認，也沒有針對該錯誤重連。Assignment 的 cleanup 因此維持 `uncertain`，保留遠端 workspace 和背景程序。
 
 **當次處理：**282 與 283 的 verify 改為本機 codex；舊 task 停在 `cancelling`（有 recovery）後以 `card resume` 接續，第二輪通過並合併（PR #524）。暫時把 283 改回 draft，部署重啟後再設回 ready。
 
-**修正範圍：**無。
+**修正範圍：**遠端先送 prompt 再等回合。已知送達才在同一回合內限時重連，重驗身分並沿用報告讀取，斷線時不重送。送達不明與本機等待維持原有失敗規則。重連期限耗盡則帶重試次數判失敗，依 ISSUE-286 核對 label／path 後關閉 assignment 的遠端 workspace。關閉失敗保留 checkout，回報 `cleanup_pending` 與人工清理通知，有對應卡片就寫 `remote_cleanup_pending` 事件。確認 workspace 已關閉時結清 durable turn，讓任務持久狀態為失敗。未能確認關閉時，失敗通知仍帶人工清理原因，durable recovery 保留未結清的回合供檢查。
 
-**下一步：**讀 `agent.prompt` 遠端路徑的逾時與重連處理；決定斷線時是否主動停止遠端 Agent；長時間的 verify 是否限制在本機或要求較低平行數。
+**初次實作的自動化驗證（2026-12-17，本機 macOS，Node v26.12.0）：**`npm run typecheck`、`npm run lint`（338 個 TypeScript 檔）、`npm run build`、`git diff --check` 均通過。`node --test dist/test/{team-turn,team-orchestration,remote-snapshot,card-notify,remote-checkout}.test.js` 最終 220 項、220 通過、0 失敗、0 取消、0 略過。首次指定測試 181 項、179 通過、2 失敗（靜態匯入使 remote checkout／snapshot 出現循環初始化，已改為在失敗分支載入）。第二次 220 項、219 通過、1 失敗（新增測試的假遠端將目錄誤報為 symlink，已修正）。首次 `npm test` 2959 項、2957 通過、1 失敗、0 取消、1 略過（同一假遠端測試）。 最終 `npm test`（預設並行數 3）2959 項、2958 通過、0 失敗、0 取消、1 略過。
+
+**審查修正（2026-12-17）：**單次探測也以剩餘重試期限為上限。探測在重試截止時回傳已完成的 Agent，且整體回合仍有時間時，沿用同一回合取回報告。新增回歸測試在修正前因 `RemoteTurnDisconnectError` 失敗。
+
+**審查修正後驗證（2026-12-17，本機 macOS，Node v26.12.0）：**在相同 HEAD 與追蹤檔案差異的暫存副本中，`npm run typecheck`、`npm run lint`（338 個 TypeScript 檔）、`npm run build` 均通過。定向測試 `node --test dist/test/{team-turn,team-orchestration,remote-snapshot,card-notify,remote-checkout}.test.js` 共 221 項，221 通過、0 失敗、0 取消、0 略過。完整 `npm test`（預設並行數 3）共 2960 項，2959 通過、0 失敗、0 取消、1 略過。
+
+**未驗證與下一步：**部署、重啟與實機驗收尚未執行，處理中的 bridge 仍使用原版本，舊通知無法補送。部署後用專用遠端 verify workspace 驗證短暫斷線後只送一次 prompt 並取回同一份報告。再驗證斷線耗盡期限時可達便關閉正確 workspace 並停止程序，不可達時會保留目錄且在 Discord／卡片流程帳本提示人工清理。
 
 ## ISSUE-286：workspace id 重用可能影響 team cancel、Team 路由與遠端 review 清理
 

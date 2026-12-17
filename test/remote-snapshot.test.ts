@@ -267,3 +267,98 @@ test("ISSUE-235: the cleanup() of a started remote role returns the cleanup_pend
     console.error = errors;
   }
 });
+
+test("ISSUE-287: failed remote turn closes only the workspace with matching checkout identity", async () => {
+  for (const mode of [
+    "matching",
+    "wrong-label",
+    "wrong-path",
+    "unreachable",
+  ] as const) {
+    let created: { label: string; path: string } | undefined;
+    let removed = false;
+    let closed = false;
+    const note = await (
+      await startRemoteRole(
+        {
+          machine: (id) => ({
+            id,
+            ssh: "pod",
+            socket: "/s",
+            hookSocket: "/hook",
+            cardReview: { root: ROOT, kinds: ["claude"] },
+          }),
+          exec: () => async (argv) => {
+            if (argv[2] === REMOVE_SCRIPT) removed = true;
+            if (argv[0] === "realpath")
+              return { code: 0, stdout: `${argv[2]}\n` };
+            if (argv[0] === "test") return { code: 1, stdout: "" };
+            if (argv.at(-1) === "HEAD^{tree}")
+              return { code: 0, stdout: `${SHA}\n${TREE}\n` };
+            if (argv[0] === "git" && argv.at(-1) === "HEAD")
+              return { code: 0, stdout: SHA };
+            return { code: 0, stdout: "" };
+          },
+          originUrl: async () => "https://github.com/acme/repo.git",
+          createWorkspace: async (_machine, dir, label) => {
+            created = { label, path: dir };
+            return {
+              workspaceId: podAgent.workspace_id,
+              paneId: podAgent.pane_id,
+            };
+          },
+          closeWorkspace: async (machine, workspace, expected) => {
+            equal(machine, "pod");
+            equal(workspace, podAgent.workspace_id);
+            if (mode === "unreachable") throw new Error("socket closed");
+            const live =
+              mode === "wrong-label"
+                ? { ...created, label: "replacement" }
+                : mode === "wrong-path"
+                  ? { ...created, path: "/checkout/replacement" }
+                  : created;
+            if (
+              !expected ||
+              expected.label !== live?.label ||
+              expected.path !== live?.path
+            )
+              throw new Error("workspace identity changed");
+            closed = true;
+          },
+          closeWorkspaceLabeled: async () => {
+            throw new Error("unexpected label fallback");
+          },
+          panePort: () => ({
+            request: async () => ({}),
+            listAgentsWithWorkspaceNames: async () => [podAgent],
+          }),
+          startAgent: async () => podAgent,
+          snapshot: () => ({
+            sha: SHA,
+            tree: TREE,
+            ref: "refs/hdb-snapshot/0123456789abcdef",
+            bundle: "/tmp/b",
+            bytes: 1,
+            digest: "d0",
+            dispose: () => {},
+          }),
+          treeDigest: () => "d0",
+        },
+        {
+          machineId: "pod",
+          role: "review",
+          key: "disconnect-fixture",
+          cwd: "/checkout/local",
+          profile,
+          name: "remote-test",
+        },
+      )
+    ).cleanup("failed");
+    equal(closed, mode === "matching");
+    equal(removed, mode === "matching");
+    eq(
+      remoteCleanupPendingItems(note),
+      mode === "matching" ? [] : ["workspace", "directory"],
+    );
+  }
+});

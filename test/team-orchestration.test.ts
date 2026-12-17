@@ -1509,3 +1509,138 @@ test("only coding planning receives the optional quota snapshot", () => {
   assert.doesNotMatch(planningInstruction({ ...input, coding: true }), /Agent quota snapshot/);
   assert.doesNotMatch(planningInstruction({ ...input, quotaSummary }), /Agent quota snapshot/);
 });
+
+for (const mode of [
+  "recovered",
+  "reachable",
+  "unreachable",
+  "uncertain",
+] as const) {
+  test(`ISSUE-287: remote assignment cleanup and notices (${mode})`, async (t) => {
+    const remote = { ...workerA, machine: "pod" };
+    const cleanupReasons: unknown[] = [];
+    const events: OrchestrationEvent[] = [];
+    const prompts: Array<[string, string]> = [];
+    let waits = 0;
+    const port = {
+      async promptAgent(target, prompt) {
+        prompts.push([target, prompt]);
+        if (target === remote.pane_id && mode === "uncertain")
+          throw new Error("herdr agent.prompt socket closed before response");
+      },
+      async promptAgentAndWait(target, prompt) {
+        assert.equal(target, lead.pane_id);
+        prompts.push([target, prompt]);
+        return lead;
+      },
+      async waitAgent(target) {
+        assert.equal(target, remote.pane_id);
+        waits++;
+        if (waits === 1 || mode !== "recovered")
+          throw new Error("herdr agent.wait socket closed before response");
+        return remote;
+      },
+      async listAgentsWithWorkspaceNames() {
+        return [lead, remote];
+      },
+      async cancelAgent() {},
+      async readAgent(target) {
+        const prompt = latestPrompt(prompts, target);
+        if (!prompt) return "";
+        if (target === remote.pane_id) return framed(prompt, "remote report");
+        const plans = prompts.filter(([pane]) => pane === lead.pane_id).length;
+        return framed(
+          prompt,
+          plans === 1
+            ? JSON.stringify({
+                assignments: [
+                  {
+                    id: "verify",
+                    workerPaneId: remote.pane_id,
+                    instruction: "Verify changes",
+                  },
+                ],
+              })
+            : "summary",
+        );
+      },
+    } satisfies OrchestrationPort & {
+      listAgentsWithWorkspaceNames(): Promise<AgentRecord[]>;
+      cancelAgent(): Promise<void>;
+    };
+    const input = {
+      taskId: "remote-disconnect",
+      prompt: "Verify",
+      lead,
+      workers: [remote],
+      timeoutMs: 2_350,
+      acquireWorker: async () => ({
+        agent: remote,
+        continuity: "new-session",
+        cleanup: async (reason?: string) => {
+          cleanupReasons.push(reason);
+          return mode === "unreachable"
+            ? "（cleanup_pending：workspace、directory）"
+            : "";
+        },
+      }),
+    };
+    const record = (event: OrchestrationEvent) => events.push(event);
+    const result =
+      mode === "reachable"
+        ? await (async () => {
+            const dir = await mkdtemp(join(tmpdir(), "remote-turn-task-"));
+            t.after(() => rm(dir, { recursive: true, force: true }));
+            const engine = new TeamTaskEngine(
+              new TeamTaskStore(dir),
+              port,
+              new Set(),
+            );
+            const task = await engine.run(input, record);
+            assert.deepEqual(task.turns, []);
+            return { state: task.state, reports: task.assignments };
+          })()
+        : await runTeamTask(input, port, record);
+    assert.equal(
+      prompts.filter(([target]) => target === remote.pane_id).length,
+      1,
+    );
+    if (mode === "recovered") {
+      assert.equal(result.state, "completed");
+      assert.equal(result.reports[0]?.report, "remote report");
+      assert.deepEqual(cleanupReasons, ["completed"]);
+      assert.equal(waits, 2);
+      return;
+    }
+
+    assert.equal(result.state, "failed");
+    const blocker = result.reports[0]?.blocker ?? "";
+    assert.equal(
+      events.find((event) => event.type === "assignment_failed")?.detail,
+      blocker,
+    );
+    if (mode === "uncertain") {
+      assert.equal(waits, 0);
+      assert.deepEqual(cleanupReasons, ["uncertain"]);
+      assert.equal(blocker, "herdr agent.prompt socket closed before response");
+      return;
+    }
+
+    assert.equal(waits, 2);
+    assert.deepEqual(cleanupReasons, ["failed"]);
+    assert.match(blocker, /^遠端連線中斷，已重試 1 次/);
+    assert.ok(
+      events
+        .find((event) => event.type === "task_failed")
+        ?.detail?.startsWith(blocker),
+    );
+    if (mode === "unreachable") {
+      assert.match(
+        blocker,
+        /遠端 workspace w2（pod）未能自動關閉，請人工清理（cleanup_pending：workspace、directory）/,
+      );
+    } else {
+      assert.doesNotMatch(blocker, /cleanup_pending/);
+    }
+  });
+}

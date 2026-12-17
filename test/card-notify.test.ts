@@ -573,3 +573,20 @@ test("ISSUE-274: a branch behind stop with CI wording identifies the branch", ()
     text: "autopick_stopped：loop：分支落後，無法同步後重跑 review 與 CI",
   }), "分支落後");
 });
+
+test("ISSUE-287: failed remote disconnect notices include manual cleanup when pending", () => {
+  const event = {
+    event: "failed" as const,
+    time: "2026-12-17T00:00:00Z",
+    eventId: "disconnect-fixture",
+  };
+  const text = "遠端連線中斷，已重試 3 次（socket closed）";
+  assert.equal(notificationReason({ ...event, text }), "遠端連線中斷");
+  assert.equal(
+    notificationReason({
+      ...event,
+      text: `${text}；請人工清理（cleanup_pending：workspace、directory）`,
+    }),
+    "遠端連線中斷，遠端 workspace 請人工清理（cleanup_pending）",
+  );
+});

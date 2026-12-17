@@ -40,12 +40,59 @@ export function isTurnStoppedError(error: unknown): error is TurnStoppedError {
   return error instanceof TurnStoppedError;
 }
 
+export const REMOTE_DISCONNECT_RETRY_MS = 3 * 60_000;
+export const REMOTE_DISCONNECT_INITIAL_INTERVAL_MS = 2_000;
+export const REMOTE_DISCONNECT_MAX_INTERVAL_MS = 15_000;
+export const REMOTE_DISCONNECT_PROBE_TIMEOUT_MS = 10_000;
+
+export class RemoteTurnDisconnectError extends Error {
+  constructor(
+    readonly paneId: string,
+    readonly retries: number,
+    readonly causeMessage: string,
+  ) {
+    super(`遠端連線中斷，已重試 ${retries} 次（${causeMessage}）`);
+    this.name = "RemoteTurnDisconnectError";
+  }
+}
+
+export function isRemoteTurnDisconnectError(error: unknown): error is RemoteTurnDisconnectError {
+  return error instanceof RemoteTurnDisconnectError;
+}
+
+const remoteSocketCodes = new Set([
+  "ECONNREFUSED", "ENOENT", "EPIPE", "ECONNRESET", "ETIMEDOUT",
+  "EHOSTUNREACH", "ENOTFOUND", "ECONNABORTED", "ENETUNREACH", "ENETDOWN", "EAI_AGAIN",
+]);
+
+export function isRemoteDisconnectError(error: unknown): error is Error {
+  if (
+    !(error instanceof Error) ||
+    error instanceof HerdrError ||
+    error.name === "AbortError" ||
+    error.message.includes("machine 已斷線")
+  ) return false;
+
+  const code = (error as NodeJS.ErrnoException).code;
+  return (
+    (typeof code === "string" && remoteSocketCodes.has(code)) ||
+    /^herdr [a-z0-9._-]+ socket closed before response$/i.test(error.message) ||
+    /\bsocket (?:closed|hang up)\b/i.test(error.message)
+  );
+}
+
 export interface TeamTurnContext {
   promptRetry?: {
     timeoutMs?: number;
     intervalMs?: number;
     clock?: Clock;
     stallFailMs?: number;
+  };
+  remoteDisconnect?: {
+    timeoutMs?: number;
+    initialIntervalMs?: number;
+    maxIntervalMs?: number;
+    probeTimeoutMs?: number;
   };
   taskId?: string;
   phase?: "planning" | "assignment" | "synthesis";
@@ -191,6 +238,8 @@ async function runAttempt(
   resend: boolean,
 ): Promise<TeamTurnResult | typeof EMPTY_FRAME> {
   const { clock, deadline } = turn;
+  const isRemote = typeof agent.machine === "string" && agent.machine.length > 0 && agent.machine !== "local";
+  let promptDelivered = false;
   const signal = context?.signal;
   const check = () => signal?.throwIfAborted();
   check();
@@ -336,6 +385,7 @@ async function runAttempt(
   ): { text: string; paired: boolean } | undefined => {
     const message = context?.hookFinal?.(current, since);
     if (message === undefined) return;
+    if (isRemote) promptDelivered = true;
     stallFailAt = undefined;
     const paired = extractFrame(message, begin, end);
     if (paired !== undefined) return { text: paired, paired: true };
@@ -367,7 +417,7 @@ async function runAttempt(
       return;
     }
     checkReportBudget();
-    if (stallFailAt !== undefined) {
+    if (stallFailAt !== undefined || (isRemote && !promptDelivered)) {
       const screen = stripAnsi(output);
       if (source === "visible") screenReads.set(source, screen);
       // prompt 本身在標籤後列出標記，原始 PTY 的這類回顯不算報告證據。
@@ -378,8 +428,10 @@ async function runAttempt(
       if (
         withoutPromptMarkers.includes(begin) ||
         withoutPromptMarkers.includes(end)
-      )
+      ) {
+        if (isRemote) promptDelivered = true;
         stallFailAt = undefined;
+      }
     }
     if (output === baseline.get(source)) return;
     return extractFrame(
@@ -397,8 +449,8 @@ async function runAttempt(
   const dispatchCheck = resend ? undefined : context?.beforeDispatch?.();
   if (dispatchCheck) await dispatchCheck;
   check();
-  // 優先使用 Herdr 的 atomic agent.prompt(wait=...)，確保發送與首次 settled
-  // lifecycle 綁在同一個 request；不支援時才 fallback 到 promptAgent + waitAgent。
+  // 本機優先用 atomic agent.prompt(wait=...) 將發送與首次 settled 綁在同一個 request。
+  // 遠端先用 send-only 確認送達，再單獨觀察回合。
   let promptSettled: AgentRecord | undefined;
   let promptStalled = false;
   const retryStarted = clock.now();
@@ -473,7 +525,7 @@ async function runAttempt(
       // 重送只用「送出」RPC，不用 atomic 送出＋等待（review F10／F11）：送達後立刻記錄重送，
       // 之後的等待走下面可中斷（abortable）的觀察迴圈。新 nonce 讓舊的 idle 與畫面不會被誤認。
       promptSettled =
-        herdr.promptAgentAndWait && !resend
+        herdr.promptAgentAndWait && !resend && !isRemote
           ? await herdr.promptAgentAndWait(
               agent.pane_id,
               prompt,
@@ -482,6 +534,7 @@ async function runAttempt(
               dispatchTimeout,
             )
           : (await herdr.promptAgent(agent.pane_id, prompt), undefined);
+      promptDelivered = true;
       break;
     } catch (error) {
       if (isPromptStalled(error)) {
@@ -520,21 +573,36 @@ async function runAttempt(
     check();
     if (clock.now() >= deadline) break;
     // atomic prompt 已回傳 settled record 時不再重複消耗另一個完整 wait timeout。
-    if (!current)
-      current = await abortable(
-        herdr.waitAgent(
-          agent.pane_id,
-          stallFailAt === undefined
-            ? ["idle", "done", "blocked", "unknown"]
-            : ["idle", "done", "blocked", "unknown", "working"],
-          Math.max(1, deadline - clock.now()),
-        ),
-        signal,
-      );
+    if (!current) {
+      try {
+        current = await abortable(
+          herdr.waitAgent(
+            agent.pane_id,
+            stallFailAt !== undefined || (isRemote && !promptDelivered)
+              ? ["idle", "done", "blocked", "unknown", "working"]
+              : ["idle", "done", "blocked", "unknown"],
+            Math.max(1, deadline - clock.now()),
+          ),
+          signal,
+        );
+      } catch (error) {
+        if (!isRemote || !promptDelivered || signal?.aborted || !isRemoteDisconnectError(error))
+          throw error;
+        current = await reconnectRemoteTurn(herdr, agent.pane_id, turn, context, error);
+        check();
+        current = validateIdentity(current, true);
+        if (current.agent_status === "working") {
+          current = undefined;
+          continue;
+        }
+      }
+    }
     checkReportBudget();
     current = validateIdentity(current, true);
     lastStatus = current.agent_status;
     lastRecord = current;
+    if (isRemote && (lastStatus === "working" || lastStatus === "blocked"))
+      promptDelivered = true;
     if (lastStatus !== "idle" && lastStatus !== "done") stallFailAt = undefined;
     screenReads.clear();
     if (lastStatus === "blocked" && onBlocked) {
@@ -569,6 +637,7 @@ async function runAttempt(
         const match = await findCodexRolloutByNonce(nonce, since);
         if (match) {
           transcript = CodexTranscript.fromRollout(match, prompt);
+          if (isRemote) promptDelivered = true;
           rolloutSession = { kind: "id", value: match.value };
         }
       } catch {
@@ -583,6 +652,8 @@ async function runAttempt(
         transcript = undefined;
       }
       checkReportBudget();
+      if (isRemote && (transcript?.turn.completed || transcript?.turn.preview))
+        promptDelivered = true;
       const framed = transcript?.turn.completed
         ? extractFrame(transcript.turn.final, begin, end)
         : undefined;
@@ -711,7 +782,7 @@ async function runAttempt(
       if (report) return report;
       throw stoppedError(stopped);
     }
-    if (stallFailAt !== undefined) {
+    if (stallFailAt !== undefined || (isRemote && !promptDelivered)) {
       const visible = screenReads.get("visible");
       if (
         hookEvents.stopForPane(agent.pane_id, since) ||
@@ -720,8 +791,10 @@ async function runAttempt(
         context?.hookFinal?.(record, since) !== undefined ||
         context?.hookFinal?.stopReason?.(record, since) !== undefined
       ) {
+        if (isRemote) promptDelivered = true;
         stallFailAt = undefined;
       } else if (
+        stallFailAt !== undefined &&
         clock.now() >= stallFailAt &&
         clock.now() < deadline &&
         visible !== undefined
@@ -881,6 +954,48 @@ function frameStats(text: string | undefined, begin: string, end: string) {
 }
 
 /** Only observational waits are raced. Dispatch must settle before cancellation cleans up. */
+async function reconnectRemoteTurn(
+  herdr: OrchestrationPort,
+  paneId: string,
+  { clock, deadline }: TurnState,
+  context: TeamTurnContext | undefined,
+  lastDisconnectError: Error,
+): Promise<AgentRecord | undefined> {
+  const options = context?.remoteDisconnect;
+  const signal = context?.signal;
+  const disconnectDeadline = Math.min(
+    deadline,
+    clock.now() + (options?.timeoutMs ?? REMOTE_DISCONNECT_RETRY_MS),
+  );
+  const maxInterval = Math.max(1, options?.maxIntervalMs ?? REMOTE_DISCONNECT_MAX_INTERVAL_MS);
+  let backoff = Math.min(maxInterval, Math.max(1, options?.initialIntervalMs ?? REMOTE_DISCONNECT_INITIAL_INTERVAL_MS));
+  const probeTimeout = options?.probeTimeoutMs ?? REMOTE_DISCONNECT_PROBE_TIMEOUT_MS;
+  let retries = 0;
+  while (clock.now() < disconnectDeadline) {
+    signal?.throwIfAborted();
+    await abortable(clock.sleep(Math.min(backoff, disconnectDeadline - clock.now())), signal);
+    signal?.throwIfAborted();
+    if (clock.now() >= disconnectDeadline) break;
+    retries++;
+    try {
+      const live = await abortable(
+        herdr.waitAgent(
+          paneId,
+          ["idle", "done", "blocked", "unknown", "working"],
+          Math.max(1, Math.min(probeTimeout, disconnectDeadline - clock.now())),
+        ),
+        signal,
+      );
+      return live;
+    } catch (error) {
+      if (signal?.aborted || !isRemoteDisconnectError(error)) throw error;
+      lastDisconnectError = error;
+    }
+    backoff = Math.min(maxInterval, backoff * 2);
+  }
+  throw new RemoteTurnDisconnectError(paneId, retries, lastDisconnectError.message);
+}
+
 function abortable<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
   if (!signal) return promise;
   return new Promise<T>((resolve, reject) => {
