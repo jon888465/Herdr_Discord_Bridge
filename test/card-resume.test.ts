@@ -35,7 +35,7 @@ import {
   type ResumeDeps,
   type ResumeTaskView,
 } from "../src/card-resume.js";
-import type { AgentRecord } from "../src/types.js";
+import type { AgentRecord, WorkspaceRecord } from "../src/types.js";
 
 const ID = "REQ-20261216-resume";
 const NOW = "2026-12-16T00:00:00Z";
@@ -81,7 +81,7 @@ const tmp = (t: TestContext, prefix: string): string => {
   return dir;
 };
 
-function world(t: TestContext, options: { card?: Partial<Card>; task?: Partial<ResumeTaskView> | null; allowed?: string[]; agents?: AgentRecord[]; workspaceListed?: boolean; leadKind?: string } = {}) {
+function world(t: TestContext, options: { card?: Partial<Card>; task?: Partial<ResumeTaskView> | null; allowed?: string[]; agents?: AgentRecord[]; workspaceListed?: boolean; workspaces?: WorkspaceRecord[]; leadKind?: string } = {}) {
   const dir = tmp(t, "card-resume-");
   const rootDir = path.join(dir, "cards");
   fs.mkdirSync(rootDir, { mode: 0o700 });
@@ -110,7 +110,7 @@ function world(t: TestContext, options: { card?: Partial<Card>; task?: Partial<R
     listAgentsWithWorkspaceNames: async () => agents,
     request: async (method: string, params?: Record<string, unknown>) => {
       requests.push({ method, params });
-      if (method === "workspace.list") return { workspaces: workspaceListed ? [{ workspace_id: "w9" }] : [] };
+      if (method === "workspace.list") return { workspaces: options.workspaces ?? (workspaceListed ? [{ workspace_id: "w9", worktree: { checkout_path: worktreePath } }] : []) };
       if (method === "tab.create") return { root_pane: { pane_id: "w9:p5" } };
       if (method === "workspace.create") return { workspace: { workspace_id: "w12" }, root_pane: { pane_id: "w12:p1" } };
       if (method === "agent.start") {
@@ -152,11 +152,13 @@ function world(t: TestContext, options: { card?: Partial<Card>; task?: Partial<R
   };
 }
 
-async function assertRejectedUntouched(t: TestContext, w: ReturnType<typeof world>, pattern: RegExp) {
+async function assertRejectedUntouched(t: TestContext, w: ReturnType<typeof world>, pattern: RegExp, methods: string[] = []) {
   const before = w.snapshot();
   await assert.rejects(resumeCardFlow(w.deps, { cardId: ID }), pattern);
   assert.deepEqual(w.snapshot(), before, "no card / worktree / file change");
-  assert.deepEqual([w.started, w.calls, w.requests], [[], [], []], "no new task, cancel, assignment or Herdr request");
+  assert.deepEqual([w.started, w.calls, w.authorized, w.trusted], [[], [], [], []],
+    "no new task, cancellation, assignment, authorization or trust change");
+  assert.deepEqual(w.requests.map((r) => r.method), methods, "only expected Herdr reads");
   void t;
 }
 
@@ -275,7 +277,7 @@ test("resume rejects a missing worktree index or directory, with no change", asy
 });
 
 test("resume enforces the workspace allow-list", async (t) => {
-  await assertRejectedUntouched(t, world(t, { allowed: ["w1"] }), /worktree 的 workspace 不在授權名單/);
+  await assertRejectedUntouched(t, world(t, { allowed: ["w1"] }), /worktree 的 workspace 不在授權名單/, ["workspace.list"]);
   const caller = world(t, { allowed: ["w9"] });
   const before = caller.snapshot();
   await assert.rejects(resumeCardFlow(caller.deps, { cardId: ID, callerWorkspaceId: "w77" }), /下指令的 workspace/);
@@ -299,7 +301,8 @@ test("resume stops when the old task stays in cancelling", async (t) => {
   await assert.rejects(resumeCardFlow(w.deps, { cardId: ID }), /仍在 cancelling.*舊 turn 尚未停下/);
   assert.deepEqual(w.snapshot(), before);
   assert.deepEqual(w.calls, ["cancel:task-old"]);
-  assert.equal(w.started.length + w.requests.length, 0);
+  assert.equal(w.started.length, 0);
+  assert.deepEqual(w.requests.map((r) => r.method), ["workspace.list"]);
 });
 
 test("resume refuses while an agent in the worktree workspace is working or blocked", async (t) => {
@@ -307,7 +310,7 @@ test("resume refuses while an agent in the worktree workspace is working or bloc
     const w = world(t, { agents: [agent({ pane_id: "w9:p2", terminal_id: "other", agent_status: status })] });
     await assert.rejects(resumeCardFlow(w.deps, { cardId: ID }), /還有 Agent 在工作.*w9:p2/);
     assert.equal(w.started.length, 0);
-    assert.equal(w.requests.length, 0);
+    assert.deepEqual(w.requests.map((r) => r.method), ["workspace.list"]);
     assert.equal((w.store.read(ID) as { card: Card }).card.tasks?.length, 1);
   }
 });
@@ -323,7 +326,7 @@ test("resume reuses the idle Lead, worktree and uncommitted files", async (t) =>
   assert.equal(w.started.length, 1);
   assert.deepEqual([w.started[0]!.options.workspaceId, w.started[0]!.options.lead.pane_id], ["w9", "w9:p1"]);
   assert.ok(w.started[0]!.prompt.includes(RESUME_CONTINUATION_NOTE));
-  assert.deepEqual(w.requests, []);
+  assert.deepEqual(w.requests.map((r) => r.method), ["workspace.list"]);
   assert.equal(w.snapshot().worktrees, before.worktrees);
   assert.equal(w.snapshot().files, before.files);
   assert.equal(fs.readFileSync(path.join(w.worktreePath, "dirty.txt"), "utf8"), "uncommitted work");
@@ -358,6 +361,95 @@ test("resume reopens a closed workspace, updates the index and authorizes it", a
   assert.deepEqual(w.authorized, ["w1>w12"]);
   assert.equal(w.started[0]!.options.workspaceId, "w12");
   assert.equal(outcome.cancelledPrevious, false);
+});
+
+const reusedWorkspace: WorkspaceRecord = { workspace_id: "w9", worktree: { checkout_path: "/example/other-checkout" } };
+
+for (const status of ["working", "blocked"] as const) {
+  test(`resume reopens a reused workspace id despite a ${status} agent and a matching idle pane`, async (t) => {
+    const w = world(t, {
+      allowed: ["w1"],
+      agents: [agent(), agent({ pane_id: "w9:p2", agent_status: status })],
+      workspaces: [reusedWorkspace],
+    });
+    w.deps.port.listAgentsWithWorkspaceNames = async () => {
+      assert.equal(w.requests.at(-1)?.method, "agent.start", "only look up agents after starting the new Lead");
+      return w.agents;
+    };
+    const outcome = await resumeCardFlow(w.deps, { cardId: ID, callerWorkspaceId: "w1" });
+    assert.equal(outcome.leadMode, "started");
+    assert.equal(outcome.workspaceId, "w12");
+    assert.deepEqual(w.calls, ["cancel:task-old", "assign:task-new"]);
+    assert.deepEqual(w.requests.map((r) => r.method), ["workspace.list", "workspace.create", "agent.start"]);
+    assert.equal(w.requests[1]!.params?.cwd, w.worktreePath);
+    assert.equal(w.worktrees.active(ID)?.workspaceId, "w12");
+    assert.deepEqual(w.authorized, ["w1>w12"]);
+    assert.equal(w.started.length, 1);
+    assert.deepEqual([w.started[0]!.options.workspaceId, w.started[0]!.options.lead.pane_id], ["w12", "w12:p1"]);
+  });
+}
+
+test("resume reopens a workspace whose matching id lacks checkout information", async (t) => {
+  const w = world(t, { workspaces: [{ workspace_id: "w9" }] });
+  const outcome = await resumeCardFlow(w.deps, { cardId: ID });
+  assert.equal(outcome.workspaceId, "w12");
+  assert.deepEqual(w.requests.map((r) => r.method), ["workspace.list", "workspace.create", "agent.start"]);
+});
+
+test("resume uses the source allowlist entry to reopen a closed workspace", async (t) => {
+  const w = world(t, { allowed: ["w1"], workspaceListed: false });
+  const outcome = await resumeCardFlow(w.deps, { cardId: ID, callerWorkspaceId: "w1" });
+  assert.equal(outcome.workspaceId, "w12");
+  assert.deepEqual(w.requests.map((r) => r.method), ["workspace.list", "workspace.create", "agent.start"]);
+  assert.deepEqual(w.authorized, ["w1>w12"]);
+});
+
+test("resume rejects an allowlisted reused id before cancelling when the source is unauthorized", async (t) => {
+  const w = world(t, { allowed: ["w9"], workspaces: [reusedWorkspace] });
+  await assertRejectedUntouched(t, w, /worktree 的 workspace 不在授權名單/, ["workspace.list"]);
+});
+
+test("resume rejects before listing when neither recorded workspace id is authorized", async (t) => {
+  const w = world(t, { allowed: ["w2"] });
+  await assertRejectedUntouched(t, w, /worktree 的 workspace 不在授權名單/);
+});
+
+test("resume fails closed before cancelling when the workspace list throws or is malformed", async (t) => {
+  const unavailable = world(t);
+  unavailable.deps.port.listWorkspaces = async () => { throw new Error("Herdr unavailable"); };
+  await assertRejectedUntouched(t, unavailable, /Herdr unavailable/);
+
+  const malformed = world(t);
+  malformed.deps.port.request = async (method) => {
+    malformed.requests.push({ method });
+    return { workspaces: {} };
+  };
+  await assertRejectedUntouched(t, malformed, /缺少 workspace 清單/, ["workspace.list"]);
+});
+
+test("resume preserves busy refusal, Lead reuse and tab creation for a normalized checkout match", async (t) => {
+  const normalizedWorld = (agents: AgentRecord[]) => {
+    const w = world(t, { allowed: ["w9"], agents });
+    w.deps.port.listWorkspaces = async () => [{ workspace_id: "w9", worktree: { checkout_path: `${w.worktreePath}/` } }];
+    return w;
+  };
+
+  const busy = normalizedWorld([agent({ agent_status: "blocked" })]);
+  await assert.rejects(resumeCardFlow(busy.deps, { cardId: ID }), /還有 Agent 在工作/);
+  assert.deepEqual(busy.requests, []);
+  assert.equal(busy.started.length, 0);
+
+  const idle = normalizedWorld([agent()]);
+  const reused = await resumeCardFlow(idle.deps, { cardId: ID });
+  assert.equal(reused.leadMode, "reused");
+  assert.equal(idle.started[0]!.options.lead.pane_id, "w9:p1");
+  assert.deepEqual(idle.requests, []);
+
+  const missingLead = normalizedWorld([]);
+  const opened = await resumeCardFlow(missingLead.deps, { cardId: ID });
+  assert.equal(opened.workspaceId, "w9");
+  assert.deepEqual(missingLead.requests.map((r) => r.method), ["tab.create", "agent.start"]);
+  assert.equal(missingLead.started[0]!.options.lead.pane_id, "w9:p5");
 });
 
 test("resume does not dispatch when a restarted Lead never becomes ready", async (t) => {

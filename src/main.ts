@@ -88,7 +88,7 @@ import {
 import { agentOrigin, recordAgentOrigin } from "./agent-origin.js";
 import { readLocalCardFile, rejectQuotaBlock, runCardCommand, type CardQuotaSelection } from "./card-command.js";
 import { sharedCardAssignments } from "./card-assignments.js";
-import { sharedCardWorktrees, type CardWorktreeStore } from "./card-worktrees.js";
+import { restoreCardWorktreeAuthorization, sharedCardWorktrees, type CardWorktreeStore } from "./card-worktrees.js";
 import {
   cleanupCardWorktree,
   prepareCardWorktree,
@@ -571,7 +571,7 @@ async function startBridge(
     createTurnHookFinal(config.hookTransport, hookEvents),
   );
   // REQ-20261216：先還原 worktree workspace 授權，reconcile 才會把仍在線的 Lead 判成 recoverable。
-  restoreWorktreeAuthorization(config.allowedWorkspaceIds);
+  await restoreWorktreeAuthorization(config.allowedWorkspaceIds, herdr);
   const reconciledTasks = await tasks.reconcile();
   try {
     const interrupted = recordInterruptedCardTasks(reconciledTasks, {
@@ -3787,22 +3787,19 @@ function revokeBridgeWorkspace(allowed: string[], workspaceId: string): void {
   if (index >= 0) allowed.splice(index, 1);
 }
 
-/** 啟動時把索引中作用中的 worktree workspace 重新納入授權（記憶體中的清單重啟後會消失）。 */
-function restoreWorktreeAuthorization(allowed: string[]): void {
-  try {
-    const index = sharedCardWorktrees(
-      join(stateDirectory(), "card-worktrees.json"),
-    );
-    for (const entry of index.list())
-      if (!entry.removedAt)
-        authorizeBridgeWorkspace(
-          allowed,
-          entry.sourceWorkspaceId,
-          entry.workspaceId,
-        );
-  } catch (error) {
-    console.error(`Card worktree index unavailable: ${safeError(error)}`);
-  }
+/** 啟動時重新授權仍對應原 checkout 的作用中 worktree workspace。 */
+async function restoreWorktreeAuthorization(
+  allowed: string[],
+  port: { listWorkspaces(): Promise<WorkspaceRecord[]> },
+): Promise<void> {
+  await restoreCardWorktreeAuthorization({
+    allowed,
+    listEntries: () => sharedCardWorktrees(join(stateDirectory(), "card-worktrees.json")).list(),
+    listWorkspaces: () => port.listWorkspaces(),
+    authorize: authorizeBridgeWorkspace,
+    logError: console.error,
+    formatError: safeError,
+  });
 }
 
 /** 目前 thread 路由的 workspace 與它的 active Agent（Lead），與 `team ask` 的選法相同。 */
