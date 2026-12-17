@@ -174,6 +174,7 @@ bridge 不推遠端，所以沒有推送或遠端 CI 的事件；使用者的同
 ### 4.3 前提與限制
 
 - 遠端機器要能跑完整測試（Linux 工具鏈、Node 版本與 CI 一致）；是否滿足是專案設定與使用者的責任，bridge 不自動安裝。
+- **現況（2026-12-17 實測，見 `docs/known-issues.md` ISSUE-250）：**從 ssh 進入 `codex-pod` 的 session 無法送信號，完整測試會卡在 `herdr-pty.test.js`、`instance-lock.test.js` 且 `ISSUE-240` 兩項失敗，目前不能當測試機器；`agy-pod`（自訂 AppArmor profile）先前的完整測試通過。兩個 pod 的 Node 都是 v26，與 CI 的 Node 22 不一致。
 - `codex-pod`、`agy-pod` 與本機共用 agent 帳號額度；本流程**只用它們跑測試指令**，不派 agent 任務，所以不耗用 agent 額度，但仍受機器可用性影響。
 - 兩個以上 runner 平行跑；只要有一個失敗，其餘結果仍記錄，但不 merge。
 

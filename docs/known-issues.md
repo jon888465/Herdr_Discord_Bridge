@@ -246,7 +246,7 @@
 
 ## ISSUE-272：Herdr 重複使用 workspace id 後，舊卡的 autopick Lead 清理每分鐘印一次「workspace label mismatch」
 
-更新日期：2026-12-16。狀態：**待調查**（觀察到一次；功能正確，只有 log 雜訊，未修正）。
+更新日期：2026-12-17。狀態：**待調查**（觀察到兩次；修正卡 `REQ-20261217-issue272-autopick-cleanup-reused-id` 已開，draft；功能正確，只有 log 雜訊，未修正）。
 
 **使用者可見症狀：**bridge console 每分鐘印一行 `autopick Lead cleanup REQ-20261111-agent-first-run-prompts: workspace label mismatch`，2026-12-16 查看時最近 400 行中有 69 行，蓋掉其他訊息。
 
@@ -254,9 +254,11 @@
 
 **重現方式／環境：**2026-12-16，本機 macOS，bridge main `1f10195`。舊卡 `REQ-20261111-agent-first-run-prompts`（done）的 `autopick_workspace_id` 是 `w6C`，當時的 Lead workspace 早已關閉。新卡 `REQ-20261216-restart-auto-resume` 被 autopick 撿起後，Herdr 把新建的卡片 workspace 也編為 `w6C`（label 是新卡的 worktree 名稱）。
 
+**再次觀察（2026-12-17，本機 macOS，bridge main `d1a965f` 之後）：**舊卡 `REQ-20261126-issue213-l1-remote`（done）記錄的 `autopick_workspace_id` 是 `w6N`，現在這個 id 是沙盒 repo 的 workspace。bridge console 最近 400 行中有 386 行是 `autopick Lead cleanup REQ-20261126-issue213-l1-remote: workspace label mismatch`。沙盒 workspace 沒有被關。ISSUE-252（2026-12-10）是同一問題的更早樣本。
+
 **已確認根因（讀 `src/card-cleanup.ts` 的 `closeAutopickLead`）：**每分鐘的 autopick 掃描會對 done／cancelled 卡呼叫清理。workspace 不存在時安靜結束（ISSUE-158）；id 還在但 label 不同時記 `workspace label mismatch` 並返回，卡片的 `autopick_workspace_id`／`autopick_workspace_label` 不會清掉，所以只要新 workspace 還在，每輪掃描都再印一次。Herdr 會重複使用 workspace id 這件事，之前沒有記錄。
 
-**安全面：**label 比對擋下了錯誤的關閉，新卡的 workspace 沒有被關。這是 ISSUE-158 的 label 不符路徑第一次在實機出現（之前只有單元測試）。其他以 workspace id 為依據的路徑（例如 worktree 清理、`team cancel` 判斷 workspace 是否已關閉的 ISSUE-157 例外）遇到 id 重複使用時是否也有比對 label 或 worktree 路徑，**尚未檢查**。
+**安全面：**label 比對擋下了錯誤的關閉，新卡的 workspace 沒有被關。這是 ISSUE-158 的 label 不符路徑在實機出現的樣本（更早的 2026-12-10 樣本見 ISSUE-252）。其他以 workspace id 為依據的路徑（例如 worktree 清理、`team cancel` 判斷 workspace 是否已關閉的 ISSUE-157 例外）遇到 id 重複使用時是否也有比對 label 或 worktree 路徑，**尚未檢查**。
 
 **修正範圍：**未修正。可能方向（未決定）：label 不符時視為原 workspace 已不存在，清掉卡片上的 autopick workspace 紀錄或只警告一次；並盤點其他只依 workspace id 判斷的路徑。
 
@@ -966,7 +968,7 @@ PR B 單獨驗證（2026-12-10，本機 macOS，以 `5891983` 為基礎）：`sr
 
 ## ISSUE-250：從容器外進入 codex-pod 的 session（ssh／exec）無法對任何行程送信號，連自己的子行程也殺不掉
 
-2026-12-11 更新。狀態：**待調查**（現象已實測確認；信號被拒的機制已實測確認，疊加標籤本身的成因未確認。agy-pod 已於 2026-12-11 改用自訂 AppArmor profile，ssh session 內的 kill 恢復正常並已實機驗收，見下方「agy-pod 自訂 profile」；codex-pod 仍受影響）。
+2026-12-17 更新。狀態：**待調查**（現象已實測確認，2026-12-17 第三次觀察；信號被拒的機制已實測確認，疊加標籤本身的成因未確認。agy-pod 已於 2026-12-11 改用自訂 AppArmor profile，ssh session 內的 kill 恢復正常並已實機驗收，見下方「agy-pod 自訂 profile」；codex-pod 仍受影響）。
 
 **使用者可見症狀：**2026-12-09 在 codex-pod 用 ssh 執行完整 `npm test`（驗收 ISSUE-247）時，整套測試兩次卡死：`herdr-pty.test.js` 與 `instance-lock.test.js` 的逾時或「殺掉 owner 行程」案例失敗後，被測的子行程沒有結束，`node --test` 一直等待。`ISSUE-240` 的兩個「真實 `git fetch` 行程在預算內被終止」案例也失敗。從新的 ssh session、或從 NAS 以 `kubectl exec` 都無法結束那些行程（`kill` 回 Permission denied），最後靠重建 pod 才清掉。
 
@@ -1021,6 +1023,11 @@ PR B 單獨驗證（2026-12-10，本機 macOS，以 `5891983` 為基礎）：`sr
 3. 2026-12-09 卡在 `instance-lock.test.js` 的那次 ssh 測試執行：已清除。2026-12-10 05:13 UTC 以 `rollout restart` 重建 codex-pod（設定未改），之後 pod 內沒有任何 `node --test` 行程；新 pod 的 `herdr server` 由啟動腳本帶起、標籤正常，`/tmp` 下測試套件遺留的暫存目錄也一併清空。第一次 apt 失敗一次後在容器內重試成功，restarts 0。
 
 **再次觀察（2026-12-14，codex-pod，main `986f9dc`）：**驗收 ISSUE-259 時在 codex-pod 以 ssh 執行完整 `npm test`，同樣卡在 `herdr-pty.test.js` 與 `instance-lock.test.js` 約 30 分鐘，`ISSUE-240` 兩項失敗；改在 agy-pod（自訂 profile）執行則 2,731 項全數通過。卡住的行程在 pod 因放寬 CPU 上限重建時清除。重建後 codex-pod 的 AppArmor 標籤仍是 `cri-containerd.apparmor.d//&unconfined`，狀態不變。
+
+**第三次觀察（2026-12-17，codex-pod，main `a260a30`，Node v26.13.1）：**評估本機 merge 流程（`docs/local-merge-flow.md`）能否用 codex-pod 當 Linux 測試機器，以 ssh 把 main 的 bundle 送進 pod 的暫時目錄（HEAD 與 main 相符），依序跑 CI 的 `npm ci`、`npm run typecheck`、`npm run lint`、`npm test`。前三項通過（約 1 分鐘）；`npm test` 1,778 項通過後，`ISSUE-240` 兩項失敗，`herdr-pty.test.js` 與 `instance-lock.test.js` 卡住超過 15 分鐘沒有輸出，與前兩次相同。同一個 ssh session 內 bash `kill -TERM` 自己的背景 `sleep`、python `os.kill` 自己的子行程都回 Permission denied，標籤仍是 `cri-containerd.apparmor.d//&unconfined`；同時在 agy-pod（`hdb-agy//&unconfined`）的同樣 bash 測試 `kill` 退出碼 0。卡住的 6 個行程無法從 ssh 結束，由使用者在節點端清除；暫時目錄已刪。
+
+**對本機 merge 流程的影響：**`docs/local-merge-flow.md` 第 4.3 節的前提「遠端機器要能跑完整測試」目前只有 agy-pod 成立；codex-pod 要先改用放行 `signal,` 的自訂 profile（同上方第 2 點），或改在 Herdr pane 內執行測試。另外兩個 pod 的 Node 是 v26，CI 是 Node 22，作為 Linux runner 前也要處理版本一致（第 4.3 節已列為前提）。
+
 
 ## ISSUE-249：restart 測試的 create-local 案例會執行真的 hook 安裝程式
 
