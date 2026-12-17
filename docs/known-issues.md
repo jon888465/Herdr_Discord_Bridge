@@ -1,5 +1,53 @@
 # Known Issues
 
+## ISSUE-286：workspace id 重用可能影響 team cancel、Team 路由與遠端 review 清理
+
+更新日期：2026-12-17。狀態：**待調查**（讀碼盤點發現，尚未於實機重現、未修正）。
+
+**使用者可見症狀（推測）：**已關閉 workspace 的孤立任務可能無法從其他 workspace 取消，新 workspace 可能顯示舊 Team 對應，遠端 review 清理可能關閉接手同一 id 的 workspace。
+
+**預期行為：**ISSUE-157 的取消例外應辨識原 workspace 是否已關閉。Team 路由與遠端清理應核對目前 workspace 的身分。
+
+**重現方式／環境：**待在隔離的 Herdr 環境保留未結案任務及 Team 對應、關閉原 workspace，讓另一 workspace 取得同一 id，再檢查取消及路由。遠端 review 則在建立 workspace 後、收尾前重用 id。
+
+**已確認的程式行為：**`src/team-cancel-scope.ts:6–17` 用 id 判斷同一 workspace 與是否仍存在；`src/routing.ts:131–190` 以 id 為 `workspaceTeams` 的索引；`src/remote-checkout.ts:318、403、408、438` 把建立時取得的 id 直接送進遠端關閉請求。實際影響待驗證。
+
+**修正範圍／測試：**2026-12-17 僅讀碼，未修改上述路徑，未執行針對此問題的測試。
+
+**未驗證／下一步：**以模擬 id 重用的測試分別查核取消權限、舊 Team 對應及遠端關閉目標，再於隔離環境驗證。
+
+## ISSUE-285：重啟還原 worktree 授權可能沿用已被重用的 workspace id
+
+更新日期：2026-12-17。狀態：**待調查**（讀碼盤點發現，尚未於實機重現、未修正）。
+
+**使用者可見症狀（推測）：**重啟後，接手舊 id 的其他 workspace 可能沿用舊卡的授權，並在 `card resume` 的白名單檢查中被視為已授權。
+
+**預期行為：**還原與使用 worktree 授權時應確認 workspace 仍屬於原 worktree。
+
+**重現方式／環境：**待在隔離的 Herdr 環境保留作用中的 worktree 索引，讓其他 workspace 取得原 id，再重啟 bridge 並檢查授權及接續命令的結果。
+
+**已確認的程式行為：**`src/main.ts:3749–3764` 的 `restoreWorktreeAuthorization` 依索引記錄的 id 還原授權，`src/card-resume.ts:155–160` 依 id 檢查白名單，兩處均未核對目前 worktree 路徑。實際影響待驗證。
+
+**修正範圍／測試：**2026-12-17 僅讀碼，未修改授權流程，未執行針對此問題的測試。
+
+**未驗證／下一步：**用同一 id、不同 checkout 路徑的測試資料確認重啟還原及接續時的授權結果。
+
+## ISSUE-284：card resume 可能把重用 workspace id 的其他 workspace 當作原 worktree
+
+更新日期：2026-12-17。狀態：**待調查**（讀碼盤點發現，尚未於實機重現、未修正）。
+
+**使用者可見症狀（推測）：**接續任務可能在其他 workspace 開啟 Lead pane，或因其他 workspace 有忙碌的 Agent 而誤拒接續。
+
+**預期行為：**接續前應核對 workspace 是否屬於卡片的 worktree，再決定是否可沿用 Lead 或開啟新 pane。
+
+**重現方式／環境：**待在隔離的 Herdr 環境保留中斷任務及原 worktree，關閉原 workspace，讓另一個 checkout 的 workspace 接手原 id，再執行 `card resume`。
+
+**已確認的程式行為：**`src/card-resume.ts:206–253` 的 busy 與 workspace 存在檢查依 workspace id 判斷，開新 tab 前未核對 workspace 的 checkout 路徑。實際影響待驗證。
+
+**修正範圍／測試：**2026-12-17 僅讀碼，未修改接續流程，未執行針對此問題的測試。
+
+**未驗證／下一步：**以不同 checkout 路徑模擬 id 重用，檢查 busy 判斷及 Lead pane 的開啟目標。
+
 ## ISSUE-283：人工修好的 review finding 沒有正式方法標成已修正，之後重審 pass 也不會結案，`card merge` 一直被擋
 
 更新日期：2026-12-16。狀態：**待調查**（觀察到一次；原因已讀程式確認，未修正）。
@@ -248,7 +296,7 @@
 
 ## ISSUE-272：Herdr 重複使用 workspace id 後，舊卡的 autopick Lead 清理每分鐘印一次「workspace label mismatch」
 
-更新日期：2026-12-17。狀態：**待調查**（觀察到兩次；修正卡 `REQ-20261217-issue272-autopick-cleanup-reused-id` 已開，draft；功能正確，只有 log 雜訊，未修正）。
+更新日期：2026-12-17。狀態：**已修正、待驗收**（原始碼與自動化驗證見下方，實機待驗收）。
 
 **使用者可見症狀：**bridge console 每分鐘印一行 `autopick Lead cleanup REQ-20261111-agent-first-run-prompts: workspace label mismatch`，2026-12-16 查看時最近 400 行中有 69 行，蓋掉其他訊息。
 
@@ -258,13 +306,24 @@
 
 **再次觀察（2026-12-17，本機 macOS，bridge main `d1a965f` 之後）：**舊卡 `REQ-20261126-issue213-l1-remote`（done）記錄的 `autopick_workspace_id` 是 `w6N`，現在這個 id 是沙盒 repo 的 workspace。bridge console 最近 400 行中有 386 行是 `autopick Lead cleanup REQ-20261126-issue213-l1-remote: workspace label mismatch`。沙盒 workspace 沒有被關。ISSUE-252（2026-12-10）是同一問題的更早樣本。
 
-**已確認根因（讀 `src/card-cleanup.ts` 的 `closeAutopickLead`）：**每分鐘的 autopick 掃描會對 done／cancelled 卡呼叫清理。workspace 不存在時安靜結束（ISSUE-158）；id 還在但 label 不同時記 `workspace label mismatch` 並返回，卡片的 `autopick_workspace_id`／`autopick_workspace_label` 不會清掉，所以只要新 workspace 還在，每輪掃描都再印一次。Herdr 會重複使用 workspace id 這件事，之前沒有記錄。
+**已確認根因（讀 `src/card-cleanup.ts` 的 `closeAutopickLead`）：**每分鐘的 autopick 掃描會對 done／cancelled 卡呼叫清理。修正前，workspace 不存在時安靜結束（ISSUE-158）；id 還在但 label 不同時記 `workspace label mismatch` 並返回，卡片的 `autopick_workspace_id`／`autopick_workspace_label` 不會清掉，所以只要新 workspace 還在，每輪掃描都再印一次。Herdr 會重複使用 workspace id 這件事，之前沒有記錄。
 
-**安全面：**label 比對擋下了錯誤的關閉，新卡的 workspace 沒有被關。這是 ISSUE-158 的 label 不符路徑在實機出現的樣本（更早的 2026-12-10 樣本見 ISSUE-252）。其他以 workspace id 為依據的路徑（例如 worktree 清理、`team cancel` 判斷 workspace 是否已關閉的 ISSUE-157 例外）遇到 id 重複使用時是否也有比對 label 或 worktree 路徑，**尚未檢查**。
+**修正範圍：**`closeAutopickLead` 發現 id 相同、label 不同時，保留目前的 workspace，並透過 CardStore 的更新與衝突重試清除舊的 `autopick_workspace_id` 和 `autopick_workspace_label`。寫入前核對兩欄仍是查詢時的值，保留並行寫入的新紀錄。其他欄位（含 `updated`）與正文不變。清除成功記一則 console info，後續掃描在查詢 workspace 前就略過。清除失敗記 console warning 並保留目前的 workspace。找不到 workspace 仍安靜返回（ISSUE-158），記錄 label 無效或查詢／關閉失敗仍記 warning。
 
-**修正範圍：**未修正。可能方向（未決定）：label 不符時視為原 workspace 已不存在，清掉卡片上的 autopick workspace 紀錄或只警告一次；並盤點其他只依 workspace id 判斷的路徑。
+**其他只依 workspace id 判斷的路徑盤點（2026-12-17，讀碼，本卡僅記錄）：**
 
-**未驗證／下一步：**盤點只依 workspace id 判斷的路徑，再決定修正方式；修正後重啟 bridge，確認 console 不再重複這行，且新 workspace 不受影響。
+| 結果 | 路徑 | 判斷依據 |
+| --- | --- | --- |
+| SAFE | worktree 清理（`src/worktree.ts:380–401`、`src/card-worktree-flow.ts:233–308`、`src/worktree.ts:145–167`） | `workspaceOwnership` 核對 worktree 與 checkout 路徑。身分不明或不符時，`cleanupCardWorktree` 依原路徑做 git 清理，並保留授權。關閉來源 repo workspace 前，`closeBridgeRepoWorkspace` 核對 repo 與 checkout。 |
+| SAFE | 卡片匯入（`src/card-import.ts:54–55`） | 匯入時移除兩個 autopick workspace 欄位。 |
+| SAFE | 遠端 `closeWorkspaceLabeled`（`src/remote-checkout.ts:439–449`） | 依預期 label 比對目前 workspace。 |
+| RISKY | `card resume`（`src/card-resume.ts:206–253`） | busy 與 workspace 存在檢查依 id，接續目標可能錯誤。見 ISSUE-284。 |
+| RISKY | `restoreWorktreeAuthorization`（`src/main.ts:3749–3764`）與 `card resume` 的白名單（`src/card-resume.ts:155–160`） | 授權還原與查核依 id，未比對 checkout 路徑。見 ISSUE-285。 |
+| RISKY | ISSUE-157 的 `team cancel`（`src/team-cancel-scope.ts:6–17`）、`workspaceTeams` 路由（`src/routing.ts:131–190`）、遠端 `closeWorkspace`（`src/remote-checkout.ts:318、403、408、438`） | 依 id 判斷是否可取消、選取 Team，或直接關閉遠端 workspace。見 ISSUE-286。 |
+
+**自動化驗證（2026-12-17，本機 macOS）：**`npm run typecheck`、`npm run lint`（338 個 TypeScript 檔案）通過。`npm test` 含 build，共 2889 項，2888 通過、1 跳過、0 失敗、0 取消。另執行 `node --test dist/test/card-cleanup.test.js`，30 項全通過（含 6 項新增測試）。
+
+**未驗證／下一步：**本輪未部署或重啟，執行中的 bridge 尚未載入本修正。待在隔離的 Herdr 環境載入新 build，用終態卡及已被重用的 workspace id 觀察兩輪掃描，確認第一次只記一則 info、卡片只移除兩欄、第二次靜默且目前的 workspace 保持開啟。Discord／Herdr／CLI 端到端尚未驗收。
 
 ## ISSUE-271：bridge 重啟後中斷的卡片任務要 5 個人工步驟才能接續，且沒有通知
 
@@ -904,7 +963,7 @@
 
 ## ISSUE-252：workspace id 被重複使用時，autopick Lead 清理每分鐘記一次 label mismatch
 
-2026-12-10。狀態：**待調查**（讀碼與實查確認原因；沒有修正；不造成誤關，只是重複記錄）。
+更新日期：2026-12-17。狀態：**已合併至 ISSUE-272**（與 ISSUE-272 為同一問題；修正範圍、盤點結果與驗收狀態請見 ISSUE-272；保留下方原紀錄）。
 
 **使用者可見症狀：**bridge console 每分鐘出現 `autopick Lead cleanup REQ-20261116-board-machine-connect: workspace label mismatch`（2026-12-10 一個 console 期間累積 16 次）。
 

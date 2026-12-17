@@ -90,11 +90,15 @@ export async function closeAutopickLead(
     ): Promise<unknown>;
   },
   cleanupCompleted = false,
-  log: (message: string) => void = console.warn,
+  log?: (message: string) => void,
+  info?: (message: string) => void,
 ): Promise<void> {
+  const warnLog = log ?? console.warn;
+  const infoLog = info ?? log ?? console.info;
+  if (!store) return;
   try {
-    const read = store?.read(id);
-    if (!read?.ok) return;
+    const read = store.read(id);
+    if (!read.ok) return;
     const card = read.card;
     if (card.status === "in_progress") return;
     if (!cleanupCompleted && !["done", "cancelled"].includes(card.status))
@@ -103,7 +107,7 @@ export async function closeAutopickLead(
     const label = card.autopick_workspace_label;
     if (!workspaceId || !label) return;
     if (!AUTOPICK_LEADS.some((kind) => label === autopickLeadLabel(kind, id))) {
-      log(`autopick Lead cleanup ${id}: invalid recorded label`);
+      warnLog(`autopick Lead cleanup ${id}: invalid recorded label`);
       return;
     }
     const workspace = (await port.listWorkspaces()).find(
@@ -112,7 +116,28 @@ export async function closeAutopickLead(
     // workspace 已不存在是清理完成後的正常終態（每分鐘掃描都會遇到），不記警告（ISSUE-158）。
     if (!workspace) return;
     if (workspace.label !== label) {
-      log(`autopick Lead cleanup ${id}: workspace label mismatch`);
+      const mismatch = `autopick Lead cleanup ${id}: workspace ${workspaceId} label mismatch`;
+      try {
+        const cleared = store.clearAutopickWorkspace(id, {
+          workspaceId,
+          label,
+        });
+        if (!cleared.ok) {
+          warnLog(
+            `${mismatch}; failed to clear stale record: ${cleared.error}`,
+          );
+          return;
+        }
+        if (
+          cleared.card.autopick_workspace_id === undefined &&
+          cleared.card.autopick_workspace_label === undefined
+        )
+          infoLog(
+            `${mismatch} (id reused); cleared stale autopick workspace record`,
+          );
+      } catch {
+        warnLog(`${mismatch}; failed to clear stale record`);
+      }
       return;
     }
     await port.request(
@@ -121,6 +146,6 @@ export async function closeAutopickLead(
       { retries: 0 },
     );
   } catch {
-    log(`autopick Lead cleanup ${id}: lookup or close failed`);
+    warnLog(`autopick Lead cleanup ${id}: lookup or close failed`);
   }
 }

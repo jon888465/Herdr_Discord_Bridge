@@ -356,6 +356,30 @@ export class CardStore {
     }));
   }
 
+  clearAutopickWorkspace(
+    id: string,
+    expected?: { workspaceId: string; label: string },
+  ): UpdateResult {
+    return this.mutate(id, (card) => {
+      if (
+        expected &&
+        (card.autopick_workspace_id !== expected.workspaceId ||
+          card.autopick_workspace_label !== expected.label)
+      )
+        return card;
+      if (
+        card.autopick_workspace_id === undefined &&
+        card.autopick_workspace_label === undefined
+      )
+        return card;
+
+      const next = { ...card };
+      delete next.autopick_workspace_id;
+      delete next.autopick_workspace_label;
+      return next;
+    });
+  }
+
   /** bridge 專用：只改 status 與 updated；只允許 ready → in_progress → done。 */
   setStatus(id: string, status: string, today: string): UpdateResult {
     if (!Object.hasOwn(BRIDGE_STATUS_FROM, status))
