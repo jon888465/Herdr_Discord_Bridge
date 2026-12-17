@@ -2,7 +2,7 @@
 
 ## ISSUE-287：遠端 machine 跑長時間 verify 時連線中斷，task 判失敗，遠端 Agent 仍繼續執行
 
-更新日期：2026-12-17。狀態：**待調查**（觀察到一次，另有 ISSUE-256 一次類似樣本；根因未確認）。
+更新日期：2026-12-17。狀態：**待調查**（觀察到一次，另有 ISSUE-256 一次類似樣本；這次的斷線使用者確認是網路問題，bridge 斷線後的處理未調查）。
 
 **使用者可見症狀：**`REQ-20261217-issue282-loop-review-head` 第一輪 task 的 verify 派給另一台遠端 machine 的 codex。約 13 分鐘後 bridge 記下 verify assignment 失敗（`herdr agent.prompt socket closed before response`），task 以「one or more Assignments failed; synthesis is partial; no successful verification for the current version」結束，autopick 停下並通知。遠端的 verify Agent 沒有收到停止，仍在跑完整 `npm test`（第一次預設平行數有 16 項逾時失敗，Agent 自行把平行數降到 3 重跑），結果不會被採用。同時 autopick 改撿下一張 ready 卡，因同一台 machine 當下判定斷線，以「卡片角色指定無效：verify：machine 已斷線」拒絕；依「同一個 bridge 程序試過的卡不重試」，該卡要等重啟後才會再被撿。
 
@@ -15,7 +15,7 @@
 - 遠端 task workspace 與背景測試在 bridge 判失敗後仍在執行，由主控 session 手動關閉 workspace、結束背景 `npm test` 並刪除暫存目錄。
 - ISSUE-256（2026-12-11）有 agy-pod verify 回 `herdr agent.wait socket closed before response` 的樣本，現象相近。
 
-**根因：**未確認。推測與遠端高負載時 ssh／網路（VPN 類服務）回應變慢、連線逾時有關；也可能是長回合本身的逾時。未讀碼確認 `agent.prompt` 的連線逾時與重連行為。
+**根因：**這次的斷線由使用者確認是網路問題（2026-12-17），不是 bridge 造成。仍待調查的是 bridge 的處理：斷線後沒有重連取回結果，也沒有停止遠端 Agent，留下繼續執行的孤兒行程；未讀碼確認 `agent.prompt` 的連線逾時與重連行為。
 
 **當次處理：**282 與 283 的 verify 改為本機 codex；舊 task 停在 `cancelling`（有 recovery）後以 `card resume` 接續，第二輪通過並合併（PR #524）。暫時把 283 改回 draft，部署重啟後再設回 ready。
 
