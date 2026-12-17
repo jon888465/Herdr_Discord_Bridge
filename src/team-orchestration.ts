@@ -1,3 +1,4 @@
+import type { WorkspaceIdentity } from "./card-worktrees.js";
 import { redactOutbound } from "./redact-secrets.js";
 import type { ReviewLimit } from "./card-review-fetch.js";
 import type { CodingVersion } from "./coding-version.js";
@@ -135,6 +136,7 @@ export type OrchestrationEvent = {
 };
 
 export interface TeamTaskInput {
+  readonly workspaceIdentity?: WorkspaceIdentity;
   quotaSummary?: string;
   roleSnapshot?: RoleSnapshot;
   /** 開放的遠端 card reviewer（PR 後由 bridge 派工，不是 Worker target）。 */

@@ -43,14 +43,71 @@ export function samePath(a: string, b: string): boolean {
   return canonicalPath(a) === canonicalPath(b);
 }
 
+export interface WorkspaceIdentity {
+  label?: string;
+  path?: string;
+}
+
+export function workspaceCheckoutPath(workspace: WorkspaceRecord): string | undefined {
+  const checkoutPath = workspace.worktree?.checkout_path;
+  return typeof checkoutPath === "string" && checkoutPath ? checkoutPath : workspacePath(workspace);
+}
+
+export function workspaceLabel(workspace: WorkspaceRecord): string | undefined {
+  return workspace.label || workspace.name;
+}
+
+export function workspaceIdentityOf(workspace: WorkspaceRecord): WorkspaceIdentity | undefined {
+  const label = workspaceLabel(workspace);
+  const path = workspaceCheckoutPath(workspace);
+  return label || path ? { ...(label ? { label } : {}), ...(path ? { path } : {}) } : undefined;
+}
+
+export function matchesWorkspaceIdentity(
+  workspace: WorkspaceRecord | undefined,
+  expected: WorkspaceIdentity & {
+    workspaceId: string;
+    machine?: string;
+    remote?: boolean;
+    terminalIds?: readonly string[];
+    paneIds?: readonly string[];
+  },
+): boolean {
+  if (!workspace || typeof workspace !== "object" || workspace.workspace_id !== expected.workspaceId)
+    return false;
+  if (expected.path) {
+    if (expected.remote) {
+      const actualPath = workspaceCheckoutPath(workspace);
+      if (actualPath) {
+        if (!path.posix.isAbsolute(actualPath) || !path.posix.isAbsolute(expected.path))
+          return false;
+        if (path.posix.normalize(actualPath).replace(/\/+$/, "") !==
+            path.posix.normalize(expected.path).replace(/\/+$/, ""))
+          return false;
+      } else if (!expected.label) return false;
+    } else if (!isCardWorktreeWorkspace(workspace, { workspaceId: expected.workspaceId, path: expected.path })) {
+      return false;
+    }
+  }
+  if (expected.label) {
+    const label = workspaceLabel(workspace);
+    if (!label || (label !== expected.label && (!expected.machine || label !== `${expected.machine}:${expected.label}`)))
+      return false;
+  }
+  if ((expected.terminalIds?.length || expected.paneIds?.length) && Array.isArray(workspace.agents))
+    return workspace.agents.some((agent) =>
+      expected.terminalIds?.includes(agent.terminal_id) || expected.paneIds?.includes(agent.pane_id),
+    );
+  return true;
+}
+
 export function isCardWorktreeWorkspace(
   workspace: WorkspaceRecord | undefined,
   worktree: Pick<CardWorktree, "workspaceId" | "path">,
 ): boolean {
   if (!workspace || typeof workspace !== "object" || workspace.workspace_id !== worktree.workspaceId)
     return false;
-  const checkoutPath = workspace.worktree?.checkout_path;
-  const actualPath = typeof checkoutPath === "string" && checkoutPath ? checkoutPath : workspacePath(workspace);
+  const actualPath = workspaceCheckoutPath(workspace);
   return typeof actualPath === "string" && path.isAbsolute(actualPath) &&
     path.isAbsolute(worktree.path) && samePath(actualPath, worktree.path);
 }

@@ -264,6 +264,7 @@ Agent。`current` 顯示有效 mapping，並回報過期的 agent/pane 資料。
 message 會直接送給該 Agent，並套用與 `assign` 相同的 allowlist、過期 mapping
 與 busy 檢查。`target` 是向後相容的 alias。`ask` 對指定 Agent 發送一次性
 prompt，並將該 Agent 記錄到 thread，但不改變 active target。`team list` 列出仍存在的本機 workspace Teams；已不存在的本機 workspace（包括過期 active route）不顯示，但不刪持久化 mapping。存活 workspace 的離線成員仍顯示 stale；遠端 Team 因清單可能快取或斷線，保守保留，不以缺席推斷刪除。workspace 查詢失敗時回報錯誤，不當成空清單（ISSUE-178）；`team add`、`team remove` 與 `team ask` 操作目前 workspace 的 Team。Team mapping 會持久化，Discord thread 不是 Team scope；
+綁定 workspace Team 時，bridge 有即時 workspace 紀錄就保存 label／checkout 路徑（ISSUE-286）。查詢、移除或重新綁定時，若即時紀錄顯示同 id 的 workspace 身分不符，清除並持久化該 id 的舊 Team 對應。缺少即時紀錄（含缺席、斷線或僅有遠端快取）或舊對應未記身分時保留對應。`team list` 省略沒有成員的區段，全部省略時顯示沒有已設定的 Team。
 `team remove` 管理 workspace Team 成員；`team ask` 會以目前 thread 的
 active Agent 作為 Lead，先要求 Lead 產生受驗證的 Assignment plan，再透過 Herdr
 將 bounded 子任務送給同 workspace Workers，收集報告後讓 Lead 決定後續 Assignment，空計畫才進入直接處理／驗證／synthesis；失敗或 blocked 則只做 partial synthesis。它
@@ -601,7 +602,7 @@ Lead 仍由已選取的 live Agent 擔任。可不委派而直接完成工作；
 
 完整契約、儲存格式、狀態轉移、取消限制及 live 驗收清單見 [Durable Task Engine](docs/durable-task-engine.md)。
 
-- `team ask` 先持久保存 task，再接受派送；`team status [task-id]`／`team cancel <task-id>` 只操作目前授權 workspace。例外（ISSUE-157）：task 所屬的 workspace 已不存在於 Herdr 時，`team cancel` 允許從其他 workspace 執行；workspace 還存在，或無法列出 workspace 時仍拒絕。
+- `team ask` 先持久保存 task，再接受派送；`team status [task-id]`／`team cancel <task-id>` 只操作目前授權 workspace。例外（ISSUE-157）：task 所屬的 workspace 已不存在於 Herdr 時，`team cancel` 允許從其他 workspace 執行；workspace 還存在，或無法列出 workspace 時仍拒絕。任務啟動時若取得 workspace 身分，將 label／checkout 路徑凍結在 journal（ISSUE-286）。核對清單時，同 id 但身分不符視為原 workspace 已關閉。從同 id 的 workspace 取消時，若任務有記錄身分，須以即時紀錄核對身分，或透過有效清單確認原 workspace 已關閉。清單查詢拋錯，或取消授權收到非陣列清單時拒絕取消，即使 id 相同。遠端任務的清單查詢直接送到所屬 machine，該 machine 不存在、已斷線、無法連線或回傳非陣列清單時拒絕取消。沒有身分的舊 journal 沿用 id 比對。
 - Task：planning、running、blocked、synthesizing（包含直接工作／驗證）、cancelling、completed、failed、cancelled。Assignment 沿用 pending、assigned、working、blocked、done、failed、cancelled。
 - 原 prompt、Lead/session、frozen roster、plans、reports、timestamps 與 lifecycle journal 保存至 atomic journals（Phase 1 為 v1，Phase 2 寫入 v2 並相容讀取 v1，coding 任務寫入 v3 並相容讀取 v1/v2）；未知 schema／損毀 fail closed。v2 不可帶 coding mode。Coding baseline、stage、artifact metadata 與 findings 在 journal；artifact 檔放在 journal 目錄下、工作樹之外，讀取限制在該 task 目錄且單檔最多 256 KiB。版本指紋含 base／head SHA，以及 staged、unstaged 與未忽略 untracked 內容；任務開始前的 dirty baseline 不當成交付，也不會被清掉。
 - 重啟後 non-terminal task 不自動執行，標 blocked/recoverable 或 unknown；cancelling 保留。核對 live pane/session，但不將 same-session 或 idle/done 當成本次 turn 已完成。**例外只限被卡片 `tasks` 引用的 task（REQ-20261216，ISSUE-271，已修正、待驗收）：**`reconcile()` 後在引用它的卡片流程紀錄寫 `task_interrupted` 並依卡片 `notify` 通知，使用者用 `card resume <id>` 在原 worktree 新開 task 接續（不恢復舊 task、不重播 prompt）；**第 3 點自動接續（autopick 撿起的卡預設重啟後自動接續一次，`policy.yml` 的 `auto_resume: false` 可關閉）已在原始碼與單元測試實作，尚未實機驗收、尚未部署**；沒被卡片引用的 task（`team ask` 等）維持上述行為。細節見「重啟中斷的卡片任務」。
@@ -1040,6 +1041,8 @@ PR #189（`88e1ce6`）已於 2026-11-09 merge，並重啟 bridge 載入（`card 
 ### 遠端卡片 reviewer（2026-11-11，ISSUE-143，未實機驗收）
 
 `machines[].cardReview {root, kinds}` 選填，未設定時行為完全不變（基礎層 PR #207，角色接線 PR #206，B 依賴 A）。reviewer 可指定開放的 remote（implement／fixer 見 task 內角色一節的 `cardReview.write`；task 內 diagnose／review／verify 見下一節），快照凍結 remoteMachines，啟動前重驗目前配置的 machine 與 kinds；沒有 roles 的卡仍不支援 Lead 自選 PR 後的 remote reviewer（Lead 可選的是 task 內角色，見下一節）。目錄 `<root>/<owner>__<repo>__<卡片雜湊>`；路徑須是遠端 canonical（符號連結拒絕）；clone 後寫 `.git/hdb-card-review` marker，沿用與清理要求 marker 相符、沿用還要工作樹乾淨；第一個遠端指令檢查 GNU `timeout`；create 逾時有界重查；HEAD 須等於 PR head；斷線不 fallback 本機；結果文字只放行固定標籤。見 docs/remote-card-reviewer.md。
+
+遠端 review 已取得建立回傳的 workspace id 時，`closeWorkspace` 先向指定 machine 查詢即時 `workspace.list`（ISSUE-286）。若 id 已消失，視為清理完成。若該 id 仍在，需符合本輪唯一 label，並在清單有 checkout 路徑時核對正規化的絕對 POSIX 路徑。查詢失敗、回傳缺少清單或身分不符時保留 workspace 並記 `cleanup_pending：workspace`。id、label、路徑及錯誤細節只進 console，結果及錯誤維持固定標籤。create 逾時的唯一 label 重查沿用既有流程。
 
 **遠端角色不要求本機有同 kind 的 profile**（ISSUE-211，2026-11-24，已修正、待實機驗收）：`machines[].cardReview.kinds` 開放的 kind，**本機完全沒有任何同 kind 的 profile** 時，遠端角色（卡片 `roles` 的驗證、Lead 的遠端候選與 `remote:<machine>:<role>:<id>` 目標、凍結快照）使用只用在遠端的**隱含 profile**：id 等於 kind、沒有啟動參數與 model、能力為 analysis／implementation／review，不受本機 Team 的 profile 選取影響。本機有同 kind 的 profile 時**完全不補**，它的能力設定仍是閘門。隱含 profile 只用在遠端：不進本機 `--coding` 的自動啟用，也沒有本機的 `profile:` 目標，`local:<kind>` 的角色仍會被拒絕；沒有 model，所以指定 model 仍須有本機 profile 的允許清單。機器自己的閘門不變：kinds、`write`（implement／fixer）、`toolchain`（verify）、斷線排除。**副作用：**本機沒有、遠端機器開放的 kind（目前是 遠端 machine 的 pi）會出現在**所有** coding 任務 Lead 的遠端候選中（寫入角色仍需 `write: true`，預設關閉）；pi 當唯讀角色（diagnose／review／verify）沒有實機驗過。
 

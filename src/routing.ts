@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { matchesWorkspaceIdentity, workspaceIdentityOf } from "./card-worktrees.js";
 import type {
   AgentRecord,
   ApprovalRecord,
@@ -8,6 +9,7 @@ import type {
   RoutingContext,
   TargetMapping,
   WorkspaceTeam,
+  WorkspaceRecord,
 } from "./types.js";
 
 const EMPTY_STATE: PersistedRoutingState = {
@@ -128,19 +130,40 @@ export class RoutingStore {
     return mapping;
   }
 
-  workspaceTeam(workspaceId: string): WorkspaceTeam {
-    return this.state.workspaceTeams?.[workspaceId] ?? { agents: {} };
+  private resolveWorkspaceTeam(workspaceId: string, currentWorkspace?: WorkspaceRecord): WorkspaceTeam | undefined {
+    const teams = this.state.workspaceTeams;
+    const team = teams?.[workspaceId];
+    if (teams && team?.workspaceIdentity && currentWorkspace?.workspace_id === workspaceId &&
+        !matchesWorkspaceIdentity(currentWorkspace, {
+          ...team.workspaceIdentity,
+          workspaceId,
+          remote: workspaceId.includes(":"),
+          machine: workspaceId.includes(":") ? workspaceId.split(":")[0] : undefined,
+        })) {
+      delete teams[workspaceId];
+      this.scheduleSave();
+      return undefined;
+    }
+    return team;
+  }
+
+  workspaceTeam(workspaceId: string, currentWorkspace?: WorkspaceRecord): WorkspaceTeam {
+    return this.resolveWorkspaceTeam(workspaceId, currentWorkspace) ?? { agents: {} };
   }
 
   bindWorkspace(
     workspaceId: string,
     target: TargetInput,
-    options: { activate?: boolean } = {},
+    options: { activate?: boolean; workspace?: WorkspaceRecord } = {},
   ): TargetMapping {
     const timestamp = this.now().toISOString();
     const existing =
       this.state.workspaceTeams ?? (this.state.workspaceTeams = {});
-    const team = existing[workspaceId] ?? { agents: {} };
+    const team = this.workspaceTeam(workspaceId, options.workspace);
+    if (options.workspace?.workspace_id === workspaceId) {
+      const identity = workspaceIdentityOf(options.workspace);
+      if (identity) team.workspaceIdentity = identity;
+    }
     const mapping: TargetMapping = {
       ...target,
       workspaceId,
@@ -166,19 +189,19 @@ export class RoutingStore {
     return Object.keys(this.state.workspaceTeams ?? {}).sort();
   }
 
-  workspaceActiveTarget(workspaceId: string): TargetMapping | undefined {
-    const team = this.state.workspaceTeams?.[workspaceId];
+  workspaceActiveTarget(workspaceId: string, currentWorkspace?: WorkspaceRecord): TargetMapping | undefined {
+    const team = this.resolveWorkspaceTeam(workspaceId, currentWorkspace);
     return team?.activeAgentKey ? team.agents[team.activeAgentKey] : undefined;
   }
 
-  workspaceTargets(workspaceId: string): TargetMapping[] {
+  workspaceTargets(workspaceId: string, currentWorkspace?: WorkspaceRecord): TargetMapping[] {
     return Object.values(
-      this.state.workspaceTeams?.[workspaceId]?.agents ?? {},
+      this.resolveWorkspaceTeam(workspaceId, currentWorkspace)?.agents ?? {},
     );
   }
 
-  removeWorkspaceTarget(workspaceId: string, target: TargetMapping): boolean {
-    const team = this.state.workspaceTeams?.[workspaceId];
+  removeWorkspaceTarget(workspaceId: string, target: TargetMapping, currentWorkspace?: WorkspaceRecord): boolean {
+    const team = this.resolveWorkspaceTeam(workspaceId, currentWorkspace);
     if (!team) return false;
     const key = mappingKey(target);
     if (!team.agents[key]) return false;

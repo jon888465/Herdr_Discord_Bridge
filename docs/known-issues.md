@@ -25,19 +25,24 @@
 
 ## ISSUE-286：workspace id 重用可能影響 team cancel、Team 路由與遠端 review 清理
 
-更新日期：2026-12-17。狀態：**待調查**（讀碼盤點發現，尚未於實機重現、未修正）。
+更新日期：2026-12-17。狀態：**已修正、待驗收**（原始碼及本機 build 已更新，bridge 未部署或重啟）。
 
-**使用者可見症狀（推測）：**已關閉 workspace 的孤立任務可能無法從其他 workspace 取消，新 workspace 可能顯示舊 Team 對應，遠端 review 清理可能關閉接手同一 id 的 workspace。
+**使用者可見症狀：**原 workspace 關閉後，孤立任務可能無法從其他 workspace 取消，新 workspace 可能取得舊 Team 對應，遠端 review 收尾可能關閉接手同一 id 的 workspace。
 
-**預期行為：**ISSUE-157 的取消例外應辨識原 workspace 是否已關閉。Team 路由與遠端清理應核對目前 workspace 的身分。
+**預期行為：**ISSUE-157 的例外依原 workspace 的身分判斷是否可取消；新 workspace 不套用舊 Team；遠端收尾只在確認身分相符時送出關閉請求。
 
-**重現方式／環境：**待在隔離的 Herdr 環境保留未結案任務及 Team 對應、關閉原 workspace，讓另一 workspace 取得同一 id，再檢查取消及路由。遠端 review 則在建立 workspace 後、收尾前重用 id。
+**重現方式／環境（2026-12-17，本機 macOS）：**用測試替身保留原 workspace 的任務或路由，或讓 review 成功取得 workspace id，再讓清單回傳同 id、不同 label 或 checkout 路徑的 workspace。
 
-**已確認的程式行為：**`src/team-cancel-scope.ts:6–17` 用 id 判斷同一 workspace 與是否仍存在；`src/routing.ts:131–190` 以 id 為 `workspaceTeams` 的索引；`src/remote-checkout.ts:318、403、408、438` 把建立時取得的 id 直接送進遠端關閉請求。實際影響待驗證。
+**已確認根因／修正前驗證（2026-12-17）：**修正前 `npm run build` 通過，`node --test dist/test/{team-cancel-scope,routing,remote-checkout}.test.js` 的三條回歸路徑皆失敗（32 項通過、5 項失敗，計入遠端子測試）。
+- `team cancel` 的同 workspace 捷徑與清單只看 id。從其他 workspace 取消會被拒絕，從接手 id 的 workspace 取消會跳過查詢。
+- Team 的成員、active target 與重新綁定只看 id，讀取與綁定後仍可見舊成員。
+- 遠端收尾直接以建立回傳的 id 關閉 workspace。label 不符與路徑不符的子測試都觀察到關閉請求。身分相符的對照測試通過。
 
-**修正範圍／測試：**2026-12-17 僅讀碼，未修改上述路徑，未執行針對此問題的測試。
+**修正範圍：**沿用 ISSUE-284／285 的本機路徑比對。Team 任務有 workspace 身分時將其凍結在 journal。取消時有記錄身分的同 id 任務也須經即時紀錄核對或清單確認。前一版在查詢失敗時把缺少即時紀錄當成同一 workspace，且遠端聚合清單可能省略斷線的 machine。取消授權在清單查詢拋錯或收到非陣列時拒絕。遠端清單直接向任務所屬 machine 查詢，machine 不存在、已斷線、無法連線或回傳非陣列清單時拒絕。本機查詢沿用 `listWorkspaces()`，其既有正規化會把缺少清單或非陣列的 `workspace.list` 回覆轉成空清單。Team 路由在即時紀錄確認身分不符時清除並持久化舊 `workspaceTeams[workspaceId]`，缺席、斷線、僅有快取或舊紀錄缺身分時保留對應，並在遠端比對時接受所屬 machine 前綴。遠端收尾先向指定 machine 即時查詢，核對唯一 label 與清單提供的絕對 POSIX checkout 路徑。id 已消失即完成清理，查詢失敗、無有效清單或身分不符時留 `cleanup_pending：workspace`，定位細節只進 console。
 
-**未驗證／下一步：**以模擬 id 重用的測試分別查核取消權限、舊 Team 對應及遠端關閉目標，再於隔離環境驗證。
+**修正後驗證（2026-12-17，本機 macOS）：**`npm run typecheck`、`npm run lint`、`npm run build` 通過。定向測試 `node --test dist/test/{card-worktrees,team-cancel-scope,routing,team-list-main,remote-checkout,team-task-engine,coding-workflow}.test.js` 共 160 項通過，涵蓋同 id 查詢失敗、遠端清單不可用、身分相符及舊版 Team 路由保留，以及遠端收尾查詢失敗或清單無效時保留 workspace 並遮蔽細節。完整 `npm test` 共 2946 項，2945 通過、1 項 Linux 專屬測試跳過、0 失敗、0 取消。既有測試內容保留，測試檔案僅附加回歸與身分比對測試。
+
+**未驗證／下一步：**執行中的 bridge 尚未載入此修正，Discord／Herdr／CLI 端到端尚未驗收。在隔離環境部署後重用 workspace id，驗證孤立任務取消、Team 清除及遠端 review 留下 pending 且保留目前 workspace。遠端查詢與關閉為兩次請求，實機仍待確認清單回傳欄位。
 
 ## ISSUE-285：重啟還原 worktree 授權可能沿用已被重用的 workspace id
 
@@ -345,7 +350,7 @@
 
 **修正範圍：**`closeAutopickLead` 發現 id 相同、label 不同時，保留目前的 workspace，並透過 CardStore 的更新與衝突重試清除舊的 `autopick_workspace_id` 和 `autopick_workspace_label`。寫入前核對兩欄仍是查詢時的值，保留並行寫入的新紀錄。其他欄位（含 `updated`）與正文不變。清除成功記一則 console info，後續掃描在查詢 workspace 前就略過。清除失敗記 console warning 並保留目前的 workspace。找不到 workspace 仍安靜返回（ISSUE-158），記錄 label 無效或查詢／關閉失敗仍記 warning。
 
-**其他只依 workspace id 判斷的路徑盤點（2026-12-17，讀碼，本卡僅記錄）：**
+**其他路徑盤點（2026-12-17，ISSUE-284／285／286 修正前，後續狀態見各 issue）：**
 
 | 結果 | 路徑 | 判斷依據 |
 | --- | --- | --- |
