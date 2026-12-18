@@ -1,8 +1,56 @@
 # Known Issues
 
+## ISSUE-291：遠端 machine 的 codex workspace 額度用完，額度工具仍顯示 5h／weekly 100%
+
+更新日期：2026-12-18。狀態：**待調查**（觀察到一次；未修正）。
+
+**使用者可見症狀：**2026-12-17 沙盒卡 `REQ-20261217-s287-remote-disconnect` 的 verify 派給另一台遠端 machine 的 codex，codex 啟動後停在「Your workspace is out of credits. Usage limit reached」的選擇畫面，task 無法進行，由主控 session 以 `team cancel` 取消。同一天 `scripts/herdr-agent-quota` 對該 machine 的 codex 顯示 5h 與 weekly 都是 100%。
+
+**預期行為：**開始前檢查額度（quota-gate）能發現這種情況，不把角色派給無法執行的 Agent；或至少在啟動時辨識這個畫面並明確回報「額度用完」，而不是卡在選擇畫面。
+
+**已確認事實：**額度工具讀的是 rate limit 的剩餘百分比；workspace 的 credits 用完是另一個限制，現有讀數看不到。
+
+**根因：**未讀碼確認。**修正範圍：**無。**下一步：**確認 codex 是否有可讀的 credits 狀態；啟動提示辨識（`src/update-prompts.ts` 一類）是否加入這個畫面，判為額度不足並觸發換人或停下通知。
+
+## ISSUE-290：卡片指定的遠端 machine 在開始前斷線時，網路恢復後仍要人工接續
+
+更新日期：2026-12-18。狀態：**待調查**（觀察到一次；需求卡 `REQ-20261218-wait-remote-machine-reconnect` 已開，draft）。
+
+**使用者可見症狀：**2026-12-17 沙盒卡的 verify 指定另一台遠端 machine；該 machine 斷線時 `card resume` 以「卡片角色指定無效：verify：machine 已斷線（…），不會 fallback 到本機，連線後再重試」拒絕。網路恢復、bridge 偵測到連線後，要人再下一次 `card resume` 才接續。autopick 撿卡時遇到同樣的拒絕，會把卡記進「這個 bridge 程序試過不再撿」，要重啟 bridge 才會再撿（ISSUE-287 當次的 283 卡）。
+
+**預期行為（使用者 2026-12-17 決定做法 1）：**等 machine 連回來就自動撿卡或接續，不換 Agent、不 fallback 到本機；等待有上限，超過才通知。
+
+**已確認的程式行為：**拒絕來自 `src/card-role-assignment.ts` 約第 242 行與 `src/card-lead.ts` 約第 98 行；autopick 的 `attempted` 集合在 `src/autopick.ts` 約第 417 行。**修正範圍：**無（見需求卡）。
+
+## ISSUE-289：Agent profile 沒有限制可用的 machine，只能在本機跑的 profile 被派到遠端
+
+更新日期：2026-12-18。狀態：**待調查**（觀察到一次；原因已實測確認；未修正）。
+
+**使用者可見症狀：**卡片 verify 寫成 `"<遠端 machine>:pi:"`（未指定模型）時，bridge 選了 pi 的第一個 profile `pi-inkling-local`。它帶 `--provider lmstudio`，只在本機有 LM Studio；在遠端 machine 啟動時 pi 立刻以 `Error: Unknown provider "lmstudio"` 結束，接著發生 ISSUE-288。
+
+**預期行為：**profile 能標明可用的 machine，或選 profile 時排除目標 machine 無法執行的；角色指定的模型為空時，不得選到目標 machine 不支援的 profile。
+
+**重現（2026-12-18，遠端 machine，實測）：**`pi --model thinkingmachines/inkling-2-mini --provider lmstudio --no-skills --thinking medium -p …` 回 `Unknown provider "lmstudio"`；同一台以另一個遠端用 pi profile 的參數（不同 provider，模型 `gpt-6-sol`、`--thinking low`）啟動正常。
+
+**根因：**profile 設定沒有 machine 範圍，模型留空時依 profile 順序選取（細節未讀碼確認）。**修正範圍：**無。**暫時做法：**遠端 pi 角色明確寫模型（例如 `<遠端 machine>:pi:gpt-6-sol`）。
+
+## ISSUE-288：遠端 Agent 沒有啟動或啟動後立即結束時，bridge 仍把 prompt 送進 pane，被 shell 當成指令執行
+
+更新日期：2026-12-18。狀態：**待調查**（高優先；觀察到一次；未修正）。
+
+**使用者可見症狀：**2026-12-18 沙盒卡 `REQ-20261217-s287-remote-disconnect` 以 `card resume` 接續，verify 派到遠端 machine 的 pi。pi 因 ISSUE-289 啟動後立即結束，pane 只剩 bash；bridge 仍送出 verify prompt（`agent.prompt prompt target=…`），整段文字被貼進 bash 逐行執行：多數行回「無此指令」，但 prompt 中以反引號包住的 `` `sleep 360` `` 被 bash 當成命令替換實際執行。約 12 秒後 `agent.wait` 回 `agent_not_found`，assignment 判失敗。主控 session 關閉該遠端 workspace，連同尚未執行的貼上內容一併丟棄。當次可被執行的其他內容都是唯讀檢查，沒有造成損害。
+
+**預期行為：**送 prompt 前必須確認目標 pane 的 Agent 仍在執行且身分相符（kind、terminal、session）；Agent 不在就不送任何文字，assignment 以「Agent 未啟動／已結束」失敗並保留現場或清理。任何情況下 prompt 都不能落到 shell。
+
+**影響：**卡片描述、review 摘要等文字只要含反引號或 `$(…)`，就可能在該 machine 以 Agent 使用者身分執行。本機與遠端都可能受影響（本機未實測）。
+
+**已確認事實：**遠端角色由 `src/remote-checkout.ts` 約第 469 行以 `startAgentInPane` 啟動；`src/agent-ready.ts` 的 `waitUntilReady` 判斷就緒時，身分比對允許 `agent` 欄位為空（約第 210 行）。從 `agent.start` 回傳到送出 prompt 之間，是否有檢查 Agent 仍在、以及 pi 結束後的 pane 狀態如何被判讀，未讀碼確認。
+
+**根因：**未確認。**修正範圍：**無。**暫時做法：**修正前不把角色派給遠端 pi；遠端角色只用已驗證能啟動的 codex、agy profile。
+
 ## ISSUE-287：遠端 machine 跑長時間 verify 時連線中斷，task 判失敗，遠端 Agent 仍繼續執行
 
-更新日期：2026-12-17。狀態：**已修正、待驗收**（原始碼已修正，bridge 尚未部署或重啟）。
+更新日期：2026-12-18。狀態：**已修正、待驗收**（2026-12-17 以 main `887af8e` 部署；部署前本機 `npm test` 2,961 項：2,960 通過、0 失敗、1 略過。2026-12-17／18 兩次沙盒實機驗收都沒走到中途斷線：第一次遠端 codex 額度用完（ISSUE-291），第二次遠端 pi 沒啟動、prompt 被貼進 shell（ISSUE-288）；中途斷線路徑尚未實機驗收）。
 
 **使用者可見症狀：**`REQ-20261217-issue282-loop-review-head` 第一輪 task 的 verify 派給另一台遠端 machine 的 codex。約 13 分鐘後 bridge 記下 verify assignment 失敗（`herdr agent.prompt socket closed before response`），task 以「one or more Assignments failed; synthesis is partial; no successful verification for the current version」結束，autopick 停下並通知。遠端的 verify Agent 沒有收到停止，仍在跑完整 `npm test`（第一次預設平行數有 16 項逾時失敗，Agent 自行把平行數降到 3 重跑），結果不會被採用。同時 autopick 改撿下一張 ready 卡，因同一台 machine 當下判定斷線，以「卡片角色指定無效：verify：machine 已斷線」拒絕；依「同一個 bridge 程序試過的卡不重試」，該卡要等重啟後才會再被撿。
 
@@ -31,7 +79,7 @@
 
 ## ISSUE-286：workspace id 重用可能影響 team cancel、Team 路由與遠端 review 清理
 
-更新日期：2026-12-17。狀態：**已修正、待驗收**（原始碼及本機 build 已更新，bridge 未部署或重啟）。
+更新日期：2026-12-17。狀態：**已修正、待驗收**（2026-12-17 以 main `414c635` 部署；部署前本機 `npm test` 2,946 項：2,945 通過、0 失敗、1 略過。PR #528 的 loop 因 macOS CI 沒排到 runner 被取消而停下，使用者在網頁重跑後由主控 session 經 console `card merge` 合併；id 重用情境尚未實機遇到）。
 
 **使用者可見症狀：**原 workspace 關閉後，孤立任務可能無法從其他 workspace 取消，新 workspace 可能取得舊 Team 對應，遠端 review 收尾可能關閉接手同一 id 的 workspace。
 
@@ -52,7 +100,7 @@
 
 ## ISSUE-285：重啟還原 worktree 授權可能沿用已被重用的 workspace id
 
-更新日期：2026-12-17。狀態：**已修正、待驗收**（原始碼及本機 build 已更新，尚未部署或重啟 bridge，尚未實機驗收）。
+更新日期：2026-12-17。狀態：**已修正、待驗收**（2026-12-17 以 main `414c635` 部署，與 ISSUE-284、286 同一次；部署後重啟沒有出現授權還原失敗的訊息；id 重用情境尚未實機遇到）。
 
 **使用者可見症狀（推測）：**重啟後，接手舊 id 的其他 workspace 可能沿用舊卡的授權，並在 `card resume` 的白名單檢查中被視為已授權。
 
@@ -70,7 +118,7 @@
 
 ## ISSUE-284：card resume 可能把重用 workspace id 的其他 workspace 當作原 worktree
 
-更新日期：2026-12-17。狀態：**已修正、待驗收**（原始碼及本機 build 已更新，尚未部署或重啟 bridge，尚未實機驗收）。
+更新日期：2026-12-17。狀態：**已修正、待驗收**（2026-12-17 以 main `414c635` 部署，與 ISSUE-285、286 同一次；id 重用情境尚未實機遇到）。
 
 **使用者可見症狀（推測）：**接續任務可能在其他 workspace 開啟 Lead pane，或因其他 workspace 有忙碌的 Agent 而誤拒接續。
 
@@ -342,7 +390,7 @@
 
 ## ISSUE-272：Herdr 重複使用 workspace id 後，舊卡的 autopick Lead 清理每分鐘印一次「workspace label mismatch」
 
-更新日期：2026-12-17。狀態：**已修正、待驗收**（原始碼與自動化驗證見下方，實機待驗收）。
+更新日期：2026-12-18。狀態：**已驗收**（2026-12-18 本機 macOS 實機一個樣本，見下方「實機驗收」）。
 
 **使用者可見症狀：**bridge console 每分鐘印一行 `autopick Lead cleanup REQ-20261111-agent-first-run-prompts: workspace label mismatch`，2026-12-16 查看時最近 400 行中有 69 行，蓋掉其他訊息。
 
@@ -370,6 +418,8 @@
 **自動化驗證（2026-12-17，本機 macOS）：**`npm run typecheck`、`npm run lint`（338 個 TypeScript 檔案）通過。`npm test` 含 build，共 2889 項，2888 通過、1 跳過、0 失敗、0 取消。另執行 `node --test dist/test/card-cleanup.test.js`，30 項全通過（含 6 項新增測試）。
 
 **部署（2026-12-17）：**以 main `3bf3536` 重啟 bridge（與 ISSUE-282 同一次）。重啟後 console 最近 300 行沒有 `label mismatch`，但這不算驗收：舊卡 `REQ-20261126-issue213-l1-remote` 記錄的 `w6N` 在重啟時已不存在（走 ISSUE-158 的靜默路徑），卡片上的 `autopick_workspace_id` 也沒有被清，表示本修正的路徑沒有被觸發。
+
+**實機驗收（2026-12-18，本機 macOS，bridge main `887af8e`）：**Herdr 把舊卡 `REQ-20261116-card-board-paging`（done）記錄的 `w82` 分配給沙盒驗收卡 `REQ-20261217-s287-remote-disconnect` 的 worktree workspace。bridge console 只印一行 `autopick Lead cleanup REQ-20261116-card-board-paging: workspace w82 label mismatch (id reused); cleared stale autopick workspace record`，舊卡的 `autopick_workspace_id`／`autopick_workspace_label` 已移除；之後最近 600 行只有這一行，沙盒卡的 workspace 沒有被關。通過。
 
 **未驗證／下一步：**待在隔離的 Herdr 環境載入新 build，用終態卡及已被重用的 workspace id 觀察兩輪掃描，確認第一次只記一則 info、卡片只移除兩欄、第二次靜默且目前的 workspace 保持開啟。Discord／Herdr／CLI 端到端尚未驗收。
 
