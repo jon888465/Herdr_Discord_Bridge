@@ -55,7 +55,7 @@
 | --- | --- | --- |
 | `split` | 頂層新鍵 | 計畫角色標記，允許值 `parent`（母卡）或 `child`（自動拆卡子卡）。僅作標記；是否視為一般卡須同時核對 state 目錄計畫快照（見下文 fail-closed 規則）。 |
 | `parent` | 子卡 | 指向母卡 id（`ID_PATTERN`），沿用 `links.parent`（見下）。 |
-| `depends_on` | 子卡 | inline 陣列，例如 `depends_on: [REQ-20261218-a, REQ-20261218-b]`。 |
+| `depends_on` | 子卡 | inline 陣列，例如 `depends_on: [REQ-20261218-api-schema, REQ-20261218-api-client]`。 |
 | `plan_state` | 母卡 | `planning`／`awaiting_approval`／`approved`／`invalidated`／`executing`／`verifying`／`needs_user`／`completed`。 |
 | `plan_round` | 母卡 | 拆卡／補卡輪數，從 1 起算。 |
 | `plan_hash` | 母卡 | 已核准計畫的雜湊（第 3 節），核准後才有。 |
@@ -100,7 +100,7 @@
 
 ### 3.1 核准指令與權限守門
 
-- **指令（提案）：**Discord `card approve-plan <母卡 id>` 與 console 對應指令。核准前 bridge 先顯示計畫摘要：DoD、子卡清單（標題、依賴、預計改動檔案、是否預判碰敏感路徑）、上限使用量、`plan_hash`；核准時須帶 `plan_hash` 前綴（或在摘要訊息上確認），避免核准的內容與看到的不同。
+- **指令（提案）：**Discord `card approve-plan <母卡 id>` 與 console 對應指令。核准前 bridge 先顯示計畫摘要：DoD、子卡清單（標題、依賴、預計改動檔案、是否預判碰敏感路徑、**每張子卡實際會執行的專案（`project`／`projects` 解析結果）與目標分支**）、上限使用量、`plan_hash`；核准時須帶 `plan_hash` 前綴（或在摘要訊息上確認），避免核准的內容與看到的不同。
 - **權限：**只有「互動 console」或「通過白名單的**非 bot 真人**（Discord）」能核准。**任何 Agent（含 Lead、Planner、Worker、reviewer）都不能核准**；Agent 若嘗試改卡片欄位、呼叫核准指令或在輸出中夾帶標記，一律無效。bridge 以訊息來源（不是內容文字）判定。
 - 核准前的 preflight：每張子卡通過 `card-check` 單檔檢查；依賴圖無環、無缺失目標；子卡數與依賴深度在上限內（第 7 節）；每張子卡有 `notify`（由母卡繼承）；子卡數 ≥ 1。任何一項失敗就拒絕核准並說明原因。
 - **Phase 3 核准不放行子卡：**核准在 Phase 3 只負責寫入核准事件與 state 快照，**不把子卡轉成 `ready`**；子卡保留 `draft`，以快照標記「已核准」，**不進入現行 `pickNext` 佇列**。直到 Phase 4 在 autopick 實作依賴與漂移過濾守門後，才啟用核准後的自動放行（第 4.2 節、第 10 節）。
@@ -109,11 +109,11 @@
 ### 3.2 核准紀錄存放
 
 1. **母卡流程紀錄新增事件（提案）：**`plan_approved`（approver 類型：`discord-user`／`console`，不記 Discord ID 以外的敏感資料；時間；`plan_round`；`plan_hash`）、`plan_invalidated`、`plan_completed`。事件沿用 `src/card-events.ts` 的建構與去敏規則。
-2. **state 目錄持久化計畫快照**（`<stateDirectory>/plans/<母卡 id>/round-<n>-rev-<m>.json`，提案）：含 DoD 全文雜湊、`planHash`、每張子卡的**指紋**（標題、描述、驗收條件、預計改動檔案、`depends_on`、角色設定的雜湊）、子卡清單與順序、核准時間與核准者類型。檔案原子寫入、權限僅本機使用者，**不進 git**（與 ADR-0002「營運資料放 state 目錄」一致）。**不可變寫入與歷史成員保留（避免同輪重新核准覆寫而失去 A、B 訊號）：**
+2. **state 目錄持久化計畫快照**（`<stateDirectory>/plans/<母卡 id>/round-<n>-rev-<m>.json`，提案）：含 DoD 全文雜湊、`planHash`、每張子卡的**指紋**（標題、描述、驗收條件、預計改動檔案、`depends_on`、角色設定的雜湊，以及**實際執行專案與目標分支**：`project`、`projects`、目標 base 分支與解析後的專案 repo 身分）、子卡清單與順序、核准時間與核准者類型。檔案原子寫入、權限僅本機使用者，**不進 git**（與 ADR-0002「營運資料放 state 目錄」一致）。**不可變寫入與歷史成員保留（避免同輪重新核准覆寫而失去 A、B 訊號）：**
    - (a) 快照檔名同時含輪次與修訂版號：`round-<n>-rev-<m>.json`，**不可變、永不覆寫、永不刪除舊版**。
    - (b) **待核准階段即落盤：**Planner 產出子卡時，立即寫入狀態為 `awaiting_approval` 的初始快照（`round-<n>-rev-0.json`），並同步把子卡 id 寫入**只增不減（append-only）的歷史成員索引** `<stateDirectory>/plans/<母卡 id>/members.json`。
    - (c) **核准、同輪重新核准（`plan_revision` 遞增）或補卡（`plan_round` 遞增）：**一律寫入新的不可變快照檔（`round-<n>-rev-<m>.json`），並把新增成員併入 `members.json`；**先前曾列入的子卡 id 永久保留於舊版快照與 `members.json`，絕不移除或覆寫**（即使該子卡在同輪新 revision 被移出計畫清單亦然）。
-3. `planHash` ＝ DoD 與全部子卡指紋，以固定順序序列化後的雜湊。
+3. `planHash` ＝ DoD 與全部子卡指紋，以固定順序序列化後的雜湊。**專案綁定：**指紋納入 `project`／`projects` 與目標分支，核准後若這些欄位被改寫（可能把同一計畫派到另一個已啟用的 repo），視同內容被改動而觸發漂移失效（3.3）；autopick **派送前**須再次核對子卡解析出的專案與目標分支等於快照所綁定者，不符就不派送（fail-closed）並通知。
 
 ### 3.3 核准後變更（漂移偵測與失效）
 
@@ -282,8 +282,9 @@ bridge 在**每次撿卡前**與每次子卡完成後，重算母卡 DoD 與各�
 ### 8.4 verify 前的機器核對規則
 
 bridge 在接受 verify 結果、進入 review 之前，**由 bridge 自己（不是 Agent）**核對：
+0. **必要產出不得為空：**必要指令與必要產出檔由專案設定或卡片驗收條件指定；任一必要指令的 `outputs` 為空、或回報的 `outputs` 未涵蓋必要產出，**不可因清單為空就略過存在性檢查**，直接判未驗證。
 1. 每個 `outputs` 路徑**存在**，且經正規化後位於允許目錄內（**無路徑逃逸**：拒絕 `..`、絕對路徑、符號連結指向外部）；
-2. 所有**必要指令**（由專案設定或卡片驗收條件指定）都出現在 `runs`，且 `exitCode` 為 0；
+2. 所有**必要指令**（由專案設定或卡片驗收條件指定）都出現在 `runs`，且 `exitCode` 為 0。**結束碼與測試統計不採信 Worker 自報**：由可信執行端（bridge 或 bridge 控制的 runner）實際執行並擷取結束碼，測試統計則由 bridge 解析**與本次執行及本次工作樹版本指紋綁定**的測試報告（報告須為本次執行新產生，且記錄的指紋或 commit 與被驗證版本一致；舊報告、mtime 早於本次執行起點、或與版本不符者一律不採用）；Worker 回報值只作對照，與可信擷取值不一致即判未驗證；
 3. `fingerprint` 與起訖工作樹指紋一致（無版本漂移）；開 PR 之後另核對 `headSha` 對應當前 PR head（兩階段綁定見 8.6）。
 
 **結束碼非 0、必要指令缺漏、檔案不存在或指紋／SHA 不符 ⇒ 整份 verify 標「未驗證（UNVERIFIED）」，不進 review。**這條「**verify 經機器核對通過後，才派送 review**（憑證失敗標未驗證、不進 review）」是**本設計（Phase 2）新增的守門**，非現行既有行為（見 8.1）。（兩層 `UNVERIFIED` 的區別見 8.5 與 8.7。）
@@ -304,6 +305,7 @@ bridge 在接受 verify 結果、進入 review 之前，**由 bridge 自己（�
 
 - **(a) 開 PR 之前（task 內 verify，位於 `card commit`／`card pr` 之前）：**此時沒有 PR。verify 的 `evidence.fingerprint` 綁定 **bridge 擷取的本機工作樹版本指紋**（`versionFingerprint`，以及 `baseSha`／`headSha` 本機資訊）；核對起訖無漂移後，才放行進入 task 內 review 與 `card commit`。
 - **(b) 開 PR 之後（`card commit` → `card pr` → `card loop --merge`）：**`card commit` 依已驗證的本機指紋建立 commit，並記錄「已驗證 `versionFingerprint` ↔ commit SHA」對應；推上 PR 後核對 **PR head 等於該已驗證 commit SHA**。
+- **PR 後的驗證入口（強制）：**PR head 一確定（`card pr` 建立後，或分支同步／`card fix` 新 push 後），由 bridge 的卡片 review 入口對**固定的 head SHA** 執行 verify（checkout 該 SHA 的乾淨 worktree 重跑必要指令並以可信執行端擷取結果）、把新憑證（含 `headSha`）持久化到 task artifact 並寫入卡片流程紀錄摘要；**派送 PR review 之前，同一入口強制核對**「持久化憑證的 `headSha` 等於當前 PR head」與 8.4 全部規則，缺憑證或不符就不派 review，也不放行 merge。含 ISSUE-274 分支同步後的 review 入口，不另開繞過路徑。
 - **head 變更即失效：**只要 PR head 改變（`card fix` 新 push、外部 push 或 ISSUE-274 分支同步），原 verify 憑證與 CI 摘要立即失效，必須針對新 PR head 重新驗證／重跑 CI 後，才能 review pass 或 merge（與 ISSUE-274 自動同步後多跑一輪 review 與 CI 的行為一致）。
 - **CI 摘要**必須**帶 commit SHA**，且該 SHA **等於 PR 當前 head**；對不上 ⇒ 視為過期，不採用。
 
@@ -344,6 +346,7 @@ bridge 在接受 verify 結果、進入 review 之前，**由 bridge 自己（�
 - 正常結束或失敗時**釋放**；
 - **bridge 重啟或 owner 消失**：租約逾 TTL 後可被**回收**，子卡回到可撿狀態前須先以 `intent` 的專屬 `taskId`／`dispatchId` 精確比對持久化 task，並輔以 worktree、PR、分支實際狀態（避免重複建 PR 或覆寫），並通知；核對規則見 9.5。
 - 租約防止兩個 worker 搶同一張子卡（含同一 bridge 重啟後的舊與新 loop）。
+- **原子取得與回收、世代（fencing）驗證：**取得與回收租約須為原子的比較並交換（compare-and-swap）操作，每次成功取得（含回收後重新取得）使租約**世代號（generation）遞增**。租約逾期只代表「可被回收」，**不代表舊 owner 已停止**；舊 owner 可能在逾期後恢復執行。因此**派送 Agent、寫入任務／ledger／子卡狀態、轉 `ready`、merge 等每一次更新前，都必須驗證自己持有的世代號等於當前租約世代**，不符一律拒絕並放棄該動作，使失效 owner 無法與新 owner 同時派工或覆寫狀態。
 
 ### 9.4 可持久化的批次佇列
 
@@ -405,7 +408,7 @@ bridge 在接受 verify 結果、進入 review 之前，**由 bridge 自己（�
 **Q3　執行憑證的強制範圍？**
 - A：只對已核准計畫的子卡強制，其他卡只警告（**建議預設**，影響小、可逐步推廣）。
 - B：所有卡一律強制。
-- C：先全部只警告，驗證穩定後再強制。
+- C：一般卡先只警告，驗證穩定後再強制；**已核准計畫的子卡不適用警告模式，缺憑證一律擋住、不進 review**（與使用者已決定一致）。警告模式只限未啟用自動拆卡的一般卡。
 
 **Q4　`parent` 欄位位置？**
 - A：沿用 `links.parent`（**建議預設**）。
