@@ -119,6 +119,8 @@ import {
   endResume,
   isResumeActive,
   pickAutoResumeCandidate,
+  resolveAutoResumeJob,
+  validateCardResume,
   recordInterruptedCardTasks,
   resumeCardFlow,
   runAutoResume,
@@ -242,6 +244,7 @@ import { AUTOPICK_USER, createAutopickSteps, sourceLeadRecord, type WorktreeSour
 import {
   leadRejectionEvent,
   createAutopicker,
+  machineWaitExpiredEvent,
   continueAfterCodingTask,
   type AutopickReport,
   type AutopickSteps,
@@ -1582,14 +1585,12 @@ export async function handleCommand(
             return undefined;
           }
         },
-        validateRoleCard: (card) => {
-          const ctx = cardRoleContext(runtime);
-          const effective = effectiveCardRoles(
-            card.roles,
-            card.mode === "readonly" ? undefined : runtime.config.cardDefaults,
-            ctx.profiles,
-          );
-          if (effective) preflightRoles(effective, ctx);
+        validateRoleCard: (card) => validateRuntimeCardRoles(runtime, card),
+        onResumeMachineDisconnected: (cardId, machine) => {
+          const loaded = loadPolicy(join(configDirectory(), "policy.yml"));
+          if (loaded.status !== "loaded" || !autopickWaitForMachineResume) return false;
+          const card = eligibleResumeFor(runtime, loaded.policy, cardId);
+          return card ? autopickWaitForMachineResume(card, machine, { notify: true }) : false;
         },
         resumeCard: async ({ cardId }) => {
           const outcome = await resumeCardFlow(
@@ -3971,6 +3972,39 @@ const autopickSelections = new Map<
 let autopickSteps: AutopickSteps | undefined;
 let autopickReport: ((result: AutopickReport) => void) | undefined;
 const continuingCards = new Set<string>();
+let autopickWaitForMachineResume: ReturnType<typeof createAutopicker>["waitForMachineResume"] | undefined;
+
+function autoResumeInput(runtime: Runtime, policy: Parameters<typeof pickAutoResumeCandidate>[0]["policy"]) {
+  if (!runtime.tasks) return undefined;
+  const store = new CardStore(join(stateDirectory(), "cards"), { maxFileBytes: LEDGER_MAX_FILE_BYTES });
+  return {
+    store,
+    policy,
+    entries: (id: string) => {
+      const log = store.readLog(id);
+      return log.ok ? log.entries : undefined;
+    },
+    task: taskViewFrom(runtime.tasks),
+    worktree: (id: string) => lazyCardWorktrees().active(id),
+  };
+}
+
+function eligibleResumeFor(runtime: Runtime, policy: Parameters<typeof pickAutoResumeCandidate>[0]["policy"], id: string) {
+  const input = autoResumeInput(runtime, policy);
+  const read = input?.store.read(id);
+  if (!input || !read?.ok) return undefined;
+  return resolveAutoResumeJob(read.card, { ...input, isBusy: (cardId) => continuingCards.has(cardId) })?.card;
+}
+
+function validateRuntimeCardRoles(runtime: Runtime, card: Card): void {
+  const ctx = cardRoleContext(runtime);
+  const effective = effectiveCardRoles(
+    card.roles,
+    card.mode === "readonly" ? undefined : runtime.config.cardDefaults,
+    ctx.profiles,
+  );
+  if (effective) preflightRoles(effective, ctx);
+}
 
 /** REQ-20261216：`card resume` 的依賴；Lead 只開本機，沿用卡片 worktree。 */
 function resumeDepsFor(
@@ -4023,15 +4057,7 @@ function resumeDepsFor(
       );
       return ready.ok ? ready.agent : undefined;
     },
-    validateRoleCard: (card) => {
-      const ctx = cardRoleContext(runtime);
-      const effective = effectiveCardRoles(
-        card.roles,
-        card.mode === "readonly" ? undefined : runtime.config.cardDefaults,
-        ctx.profiles,
-      );
-      if (effective) preflightRoles(effective, ctx);
-    },
+    validateRoleCard: (card) => validateRuntimeCardRoles(runtime, card),
     policy: () => loadPolicy(join(configDirectory(), "policy.yml")),
     startTask,
   };
@@ -4270,10 +4296,11 @@ function startAutopick(runtime: Runtime): () => void {
         ? `完成到 ${result.lastStep}`
         : `${result.outcome === "stopped" ? "停下來等人" : "失敗"}，停在 ${result.lastStep}：${result.reason ?? ""}`
     }`;
-    console.log(summary);
     autopickSelections.delete(result.cardId);
     autopickSources.delete(result.cardId);
     autopickRemoteLeads.delete(result.cardId);
+    if (result.disconnectedMachine) return;
+    console.log(summary);
     if (result.outcome === "reached" || result.quotaBlocked) return;
     const logged = new CardStore(rootDir, { maxFileBytes: LEDGER_MAX_FILE_BYTES }).recordEvent(result.cardId, {
       event: "failed",
@@ -4301,20 +4328,34 @@ function startAutopick(runtime: Runtime): () => void {
       return listed.cards.map((item) => item.card);
     },
     steps,
+    isMachineDisconnected: (id) => runtime.herdr instanceof HerdrHub && runtime.herdr.isDisconnected(id),
+    onMachineWait: (card, info) => new CardStore(rootDir, { maxFileBytes: LEDGER_MAX_FILE_BYTES }).recordEvent(card.id, {
+      event: "machine_waiting",
+      ...info,
+      time: nowSeconds(),
+      eventId: `machine-wait-${randomUUID()}`,
+    }).ok,
+    onMachineWaitExpired: (card, info) => {
+      const result = new CardStore(rootDir, { maxFileBytes: LEDGER_MAX_FILE_BYTES }).recordEvent(card.id,
+        machineWaitExpiredEvent(info.machine, info.waitedMs, nowSeconds(), `machine-expired-${randomUUID()}`));
+      if (!result.ok) console.error(`自動撿卡等待逾時紀錄失敗（${card.id}）：${result.error}`);
+    },
     autoResume: {
+      roleGate: (card) => {
+        try {
+          validateRuntimeCardRoles(runtime, card);
+        } catch (error) {
+          return error instanceof Error ? error.message : String(error);
+        }
+      },
+      canWait: (policy, id) => Boolean(eligibleResumeFor(runtime, policy, id)),
       pick: (policy, skip) => {
-        if (!runtime.tasks) return undefined;
-        const store = new CardStore(rootDir, { maxFileBytes: LEDGER_MAX_FILE_BYTES });
+        const input = autoResumeInput(runtime, policy);
+        if (!input) return undefined;
         return pickAutoResumeCandidate({
-          policy,
-          cards: store.list().cards.map((item) => item.card),
+          ...input,
+          cards: input.store.list().cards.map((item) => item.card),
           skip,
-          entries: (id) => {
-            const log = store.readLog(id);
-            return log.ok ? log.entries : undefined;
-          },
-          task: taskViewFrom(runtime.tasks),
-          worktree: (id) => lazyCardWorktrees().active(id),
           isBusy: (id) => isResumeActive(id) || continuingCards.has(id),
         });
       },
@@ -4325,6 +4366,12 @@ function startAutopick(runtime: Runtime): () => void {
           const resumeContext = createConsoleContext((text) => console.log(text), AUTOPICK_USER);
           return await runAutoResume(job, {
             steps,
+            preflight: (resumed) => {
+              validateCardResume(
+                resumeDepsFor(runtime, async () => { throw new Error("自動接續預檢不能啟動 task"); }),
+                { cardId: resumed.card.id },
+              );
+            },
             recordAutoResumed: (resumed) =>
               new CardStore(rootDir, { maxFileBytes: LEDGER_MAX_FILE_BYTES }).recordEvent(resumed.card.id, {
                 event: "auto_resumed",
@@ -4407,6 +4454,7 @@ function startAutopick(runtime: Runtime): () => void {
     onReport: report,
     onError: (error) => console.error(`自動撿卡失敗：${safeError(error)}`),
   });
+  autopickWaitForMachineResume = picker.waitForMachineResume;
   let sweeping = false;
   const sweep = async () => {
     if (sweeping || picker.busy) return;
@@ -4473,7 +4521,10 @@ function startAutopick(runtime: Runtime): () => void {
   };
   const timer = setInterval(() => void sweep(), AUTOPICK_INTERVAL_MS);
   timer.unref();
-  return () => clearInterval(timer);
+  return () => {
+    clearInterval(timer);
+    if (autopickWaitForMachineResume === picker.waitForMachineResume) autopickWaitForMachineResume = undefined;
+  };
 }
 
 function startCardSync(

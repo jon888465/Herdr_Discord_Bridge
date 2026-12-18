@@ -12,6 +12,7 @@ import {
 
 import fs from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
+import { disconnectedMachineFromReason } from "./autopick.js";
 import { notificationReason } from "./card-notify.js";
 import {
   CARD_STATUSES,
@@ -205,6 +206,7 @@ export interface CardCommandDeps {
    * `card resume <id>`（REQ-20261216）：條件不符丟出說明原因的錯誤，什麼都不改；成功回傳新 task 的摘要，
    * 後續 commit／PR／loop 由接線層在背景接著走。沒提供就不支援這個指令。
    */
+  onResumeMachineDisconnected?: (cardId: string, machine: string) => boolean;
   resumeCard?: (input: { cardId: string }) => Promise<ResumeOutcome>;
   /** 專案政策（唯讀）：`<config dir>/policy.yml` 的載入結果。 */
   policy: () => LoadedPolicy;
@@ -454,18 +456,25 @@ async function resumeCardCommand(
   assigning.add(id);
   reviewing.add(id);
   try {
-    const outcome = await deps.resumeCard({ cardId: id });
-    const lines = [
-      `已接續 ${id}：新 task ${outcome.taskId}（${outcome.lead.agent}，${outcome.lead.machine}），沿用 worktree ${outcome.worktreePath}（未提交的修改保留）。`,
-      `舊 task ${outcome.previousTaskId} ${outcome.cancelledPrevious ? "已取消" : "先前已取消"}；Lead：${outcome.leadMode === "reused" ? "沿用原本的 pane" : "在原 worktree 重新啟動"}。task 完成後依專案政策（${outcome.level}）自動走到：${outcome.level === "L0" ? "commit" : outcome.level === "L1" ? "commit → PR" : "commit → PR → loop --merge"}。`,
-    ];
-    if (outcome.warnings.length)
-      lines.push(`⚠️ 任務已啟動，但卡片更新失敗：${outcome.warnings.join("；")}。請不要重複接續；用 \`team status ${outcome.taskId}\` 查看任務。`);
-    return lines.join("\n");
-  } finally {
-    reviewing.delete(id);
-    assigning.delete(id);
-    endResume(id);
+    try {
+      const outcome = await deps.resumeCard({ cardId: id });
+      const lines = [
+        `已接續 ${id}：新 task ${outcome.taskId}（${outcome.lead.agent}，${outcome.lead.machine}），沿用 worktree ${outcome.worktreePath}（未提交的修改保留）。`,
+        `舊 task ${outcome.previousTaskId} ${outcome.cancelledPrevious ? "已取消" : "先前已取消"}；Lead：${outcome.leadMode === "reused" ? "沿用原本的 pane" : "在原 worktree 重新啟動"}。task 完成後依專案政策（${outcome.level}）自動走到：${outcome.level === "L0" ? "commit" : outcome.level === "L1" ? "commit → PR" : "commit → PR → loop --merge"}。`,
+      ];
+      if (outcome.warnings.length)
+        lines.push(`⚠️ 任務已啟動，但卡片更新失敗：${outcome.warnings.join("；")}。請不要重複接續；用 \`team status ${outcome.taskId}\` 查看任務。`);
+      return lines.join("\n");
+    } finally {
+      reviewing.delete(id);
+      assigning.delete(id);
+      endResume(id);
+    }
+  } catch (error) {
+    const machine = disconnectedMachineFromReason(error);
+    if (error instanceof Error && machine && deps.onResumeMachineDisconnected?.(id, machine))
+      throw new Error(`${error.message}\nmachine 連回來後會自動接續`, { cause: error });
+    throw error;
   }
 }
 

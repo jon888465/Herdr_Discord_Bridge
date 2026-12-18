@@ -92,10 +92,11 @@ const EVENTS = new Set([
   "merge_blocked",
   "loop_stopped",
   "task_interrupted",
+  "machine_waiting",
 ]);
 
 /** 只告知進度、過期就沒有行動價值的事件；failed、autopick_stopped、merge_blocked、loop_stopped、merged 需要人看，不在此列（ISSUE-148）。 */
-const PROGRESS_EVENTS = new Set(["autopick_picked", "pr_opened", "review_verdict", "ci_result"]);
+const PROGRESS_EVENTS = new Set(["machine_waiting", "autopick_picked", "pr_opened", "review_verdict", "ci_result"]);
 /** Agent 通知超過這個時間還沒送出（收件 Agent 一直忙碌），進度類事件就放棄，不佔用收件 Agent 的回合。 */
 const AGENT_PROGRESS_STALE_MS = 30 * 60 * 1000;
 
@@ -162,6 +163,14 @@ export function classifyRoleRejection(text: string): string {
 
 /** 通知只放分類過的一句原因，不放流程紀錄原文（可能含卡片內容或 finding 全文）。 */
 export function notificationReason(event: LogEntry): string {
+  if (event.event === "machine_waiting")
+    return /^等待遠端 machine [A-Za-z][A-Za-z0-9_-]{0,31} 重新連線（(?:自動接續|自動撿卡)，上限 [1-9][0-9]{0,15} 分鐘）$(?![\s\S])/.test(event.text)
+      ? `${event.text}，連回後自動處理`
+      : "等待遠端 machine 重新連線，連回後自動處理";
+  if (event.event === "failed" && event.text.includes("machine_wait_expired")) {
+    const wait = /^失敗：machine_wait_expired；原因：(等待遠端 machine [A-Za-z][A-Za-z0-9_-]{0,31} 重新連線逾時（已等 [1-9][0-9]{0,15} 分鐘）)$(?![\s\S])/.exec(event.text);
+    return `${wait?.[1] ?? "等待遠端 machine 重新連線逾時"}，請連線後人工處理`;
+  }
   if (event.event === "failed" && event.text.includes("遠端連線中斷"))
     return event.text.includes("cleanup_pending")
       ? "遠端連線中斷，遠端 workspace 請人工清理（cleanup_pending）"

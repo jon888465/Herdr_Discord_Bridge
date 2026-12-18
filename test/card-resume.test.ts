@@ -14,7 +14,7 @@ import { TeamTaskEngine } from "../src/team-task-engine.js";
 import { TeamTaskStore } from "../src/team-task-store.js";
 import { continueAfterCodingTask, type AutopickSteps } from "../src/autopick.js";
 import { runCardCommand, type CardCommandDeps } from "../src/card-command.js";
-import { createAutopicker, type AutopickReport } from "../src/autopick.js";
+import { createAutopicker, MACHINE_WAIT_TIMEOUT_MS, machineWaitExpiredEvent, type AutopickReport } from "../src/autopick.js";
 import type { LogEntry } from "../src/card-ledger.js";
 import {
   AUTO_RESUME_MAX_ATTEMPTS,
@@ -23,6 +23,7 @@ import {
   endResume,
   isResumeActive,
   pickAutoResumeCandidate,
+  resolveAutoResumeJob,
   runAutoResume,
   tryBeginResume,
   wasAutopickTask,
@@ -712,4 +713,115 @@ test("card policy shows auto_resume on by default and off when disabled", async 
     runCardCommand(["policy"], { policy: () => ({ status: "loaded", policy, file: "policy.yml" }) } as unknown as CardCommandDeps);
   assert.match(await text(AUTO_POLICY()), /重啟後自動接續（auto_resume）：開啟/);
   assert.match(await text(AUTO_POLICY("auto_resume: false\n")), /auto_resume）：關閉.*auto_resume: false/);
+});
+
+test("auto-resume waits before recording its single attempt", async () => {
+  let disconnected = true;
+  const entries = picked();
+  const wait = "machine 已斷線（pod）";
+  let notices = 0;
+  let resumes = 0;
+  const { steps } = fakeSteps();
+  const picker = createAutopicker({
+    policy: () => ({ status: "loaded", policy: AUTO_POLICY(), file: "policy.yml" }),
+    readyCards: () => [],
+    steps,
+    isMachineDisconnected: () => disconnected,
+    onMachineWait: () => notices++,
+    onReport: () => {},
+    autoResume: {
+      pick: (policy, skip) => pickAutoResumeCandidate(pickInput({ policy, skip, entries: () => entries })),
+      roleGate: () => disconnected ? wait : undefined,
+      run: (job) => runAutoResume(job, {
+        steps,
+        preflight: () => { if (disconnected) throw new Error(wait); },
+        recordAutoResumed: () => (entries.push(entry("auto_resumed")), true),
+        resume: async () => { resumes++; },
+      }),
+    },
+  });
+  picker.tick();
+  picker.tick();
+  assert.equal(autoResumeCount(entries), 0);
+  assert.equal(notices, 1);
+  disconnected = false;
+  await picker.tick();
+  picker.tick();
+  assert.equal(resumes, 1);
+  assert.equal(autoResumeCount(entries), AUTO_RESUME_MAX_ATTEMPTS);
+  assert.equal(pickAutoResumeCandidate(pickInput({ entries: () => entries })), undefined);
+});
+
+test("a disconnect at auto-resume preflight leaves the ledger untouched", async () => {
+  const { steps } = fakeSteps();
+  const report = await runAutoResume(jobFor(), {
+    steps,
+    preflight: () => { throw new Error("machine 已斷線（pod）"); },
+    recordAutoResumed: () => assert.fail("preflight must precede recording"),
+    resume: async () => assert.fail("preflight must precede resume"),
+  });
+  assert.equal(report.disconnectedMachine, "pod");
+});
+
+test("a disconnect after recording auto-resume is a regular failure", async () => {
+  const { steps, commands } = fakeSteps();
+  const entries: LogEntry[] = [];
+  const report = await runAutoResume(jobFor(), {
+    steps,
+    recordAutoResumed: () => (entries.push(entry("auto_resumed")), true),
+    resume: async () => { throw new Error("machine 已斷線（pod）"); },
+  });
+  assert.equal(autoResumeCount(entries), 1);
+  assert.equal(report.outcome, "failed");
+  assert.equal(report.reason, "自動接續失敗：machine 已斷線（pod）");
+  assert.equal(report.disconnectedMachine, undefined);
+  assert.deepEqual(commands, []);
+});
+
+test("manual resume releases its lock before offering eligible cards automatic continuation", async (t) => {
+  const rootDir = tmp(t, "resume-wait-");
+  const error = new Error("卡片角色指定無效：verify：machine 已斷線（pod），不會 fallback 到本機，連線後再重試");
+  const { steps } = fakeSteps();
+  const eligible = baseCard();
+  const other = baseCard({ id: "REQ-20261218-other" });
+  let now = 0;
+  let disconnected = true;
+  const expired: ReturnType<typeof machineWaitExpiredEvent>[] = [];
+  const picker = createAutopicker({
+    policy: () => ({ status: "loaded", policy: AUTO_POLICY(), file: "policy.yml" }),
+    readyCards: () => [],
+    steps,
+    now: () => now,
+    isMachineDisconnected: () => disconnected,
+    onMachineWaitExpired: (_card, info) => expired.push(machineWaitExpiredEvent(info.machine, info.waitedMs, NOW, "expired")),
+    onReport: () => {},
+    autoResume: {
+      pick: (policy, skip) => pickAutoResumeCandidate(pickInput({ policy, skip })),
+      roleGate: () => disconnected ? error.message : undefined,
+      canWait: () => true,
+      run: async () => assert.fail("expired cards must not run"),
+    },
+  });
+  const deps = {
+    rootDir,
+    today: () => NOW.slice(0, 10),
+    now: () => NOW,
+    resumeCard: async () => { throw error; },
+    onResumeMachineDisconnected: (id: string, machine: string) => {
+      assert.equal(isResumeActive(id), false);
+      const card = id === eligible.id ? eligible : other;
+      const input = pickInput({ entries: () => id === eligible.id ? picked() : [] });
+      return Boolean(resolveAutoResumeJob(card, input) && picker.waitForMachineResume(card, machine));
+    },
+  } as unknown as CardCommandDeps;
+  await assert.rejects(runCardCommand(["resume", eligible.id], deps),
+    (caught) => caught instanceof Error && caught.message === `${error.message}\nmachine 連回來後會自動接續`);
+  await assert.rejects(runCardCommand(["resume", other.id], deps), (caught) => caught === error);
+  now = MACHINE_WAIT_TIMEOUT_MS;
+  picker.tick();
+  disconnected = false;
+  assert.equal(picker.tick(), undefined);
+  assert.equal(picker.waitForMachineResume(eligible, "pod"), false);
+  assert.equal(expired.length, 1);
+  assert.match(expired[0] && "code" in expired[0] ? expired[0].code ?? "" : "", /^machine_wait_expired$/);
 });
