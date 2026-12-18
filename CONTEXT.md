@@ -200,7 +200,7 @@ ISSUE-127（2026-11-08，待實機驗收）：新增 role_assigned 固定模板�
 
 ## Team first prompt readiness (ISSUE-137, 2026-11-09)
 
-`src/team-turn.ts` retries only Herdr `agent_not_ready` for up to 15 seconds, within the turn budget and abort signal. Successful or stalled prompts are never resent; the only follow-up is a single report resend request when a completed turn has an empty marker frame (ISSUE-238). See [known issues](docs/known-issues.md) for source/tests and pending live acceptance；沒有實機驗證 pi 當 Lead。
+`src/team-turn.ts` retries transient pre-send status failures (`AgentNotReadyError` when the Agent identity matches and its live status is neither `idle` nor `done`) and Herdr `agent_not_ready` for up to 15 seconds, within the turn budget and abort signal, re-verifying full Agent identity on every attempt and failing immediately if the pane is missing, only a shell remains, identity does not match, or the live read fails (ISSUE-288). Successful or stalled prompts are never resent; the only follow-up is a single report resend request when a completed turn has an empty marker frame (ISSUE-238). See [known issues](docs/known-issues.md) for source/tests and pending live acceptance；沒有實機驗證 pi 當 Lead。
 
 ISSUE-253 在共用啟動就緒流程確認 agy 可見輸入框，並在 agy 首次派送 stalled 後持續約 60 秒（可注入）沒有送達跡象時提早回報失敗；claude／codex／pi 不適用。
 

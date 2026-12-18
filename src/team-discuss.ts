@@ -39,8 +39,8 @@ import type { HerdrClient } from "./herdr.js";
 import { HerdrError } from "./herdr.js";
 import { redactSecrets } from "./redact.js";
 import { hasAgentSession, sameAgentSession } from "./response-stream.js";
-import { settleWorkingAgent } from "./lead-settle.js";
 import {
+  AgentNotReadyError,
   isTurnDeadlineError,
   runTeamTurn,
   type TeamTurnContext,
@@ -267,6 +267,7 @@ interface Dependencies {
   };
   canUse?: (agent: AgentRecord) => boolean;
   hookFinal?: TeamTurnContext["hookFinal"];
+  promptRetry?: TeamTurnContext["promptRetry"];
   timeMs?: number;
   turnMs?: number;
   /** 新 session 第一回合的上限；沒給時，`turnMs` 有設就沿用它（測試用），否則 FIRST_TURN_LIMIT_MS。 */
@@ -560,31 +561,10 @@ async function runDiscussion(
           signal,
           taskId: id,
           hookFinal: deps.hookFinal,
+          promptRetry: deps.promptRetry,
           beforePromptAttempt: async () => {
-            let current = await liveActor(actor);
-            if (
-              actor.cleanup &&
-              !actor.hasDispatched &&
-              current.agent_status === "working"
-            ) {
-              current = await settleWorkingAgent(
-                async () => {
-                  check();
-                  return liveActor(actor);
-                },
-                current,
-                {
-                  timeoutMs: Math.max(
-                    0,
-                    Math.min(15_000, deadline - Date.now()),
-                  ),
-                },
-              );
-            }
-            if (
-              !["idle", "done"].includes(current.agent_status) ||
-              deps.canUse?.(current) === false
-            )
+            const current = await liveActor(actor);
+            if (deps.canUse?.(current) === false)
               throw new Error(`pane is unavailable (${current.agent_status})`);
             if (hasImages && !agentSupportsLocalImages(current.agent))
               throw new Error(IMAGE_SKIP);
@@ -616,6 +596,8 @@ async function runDiscussion(
             const quota = deps.quota(agentKind(current), [current], current);
             if (quota.skip) throw new Error(quota.skip);
             check();
+            if (!["idle", "done"].includes(current.agent_status))
+              throw new AgentNotReadyError();
             if (model && !actor.launchedModel) {
               actor.agent.model = model;
               actor.agent.modelEvidence = current.modelEvidence;

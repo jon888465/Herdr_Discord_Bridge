@@ -4,10 +4,11 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { handleCommand } from "../src/main.js";
+import { ConsoleAgent } from "../src/console-agent.js";
 import { createConsoleContext } from "../src/console.js";
 import { RoutingStore } from "../src/routing.js";
 import type { AgentRecord } from "../src/types.js";
-import { runTeamTurn } from "../src/team-turn.js";
+import { AgentNotRunningError, runTeamTurn } from "../src/team-turn.js";
 
 const lead: AgentRecord = {
   pane_id: "w1:p1",
@@ -148,4 +149,54 @@ test("conversation receiver waits through blocked state without dispatching anot
   );
   assert.equal(result.text, "Continued answer");
   assert.equal(blocked, 1);
+});
+
+test("ISSUE-288: console direct send retries only while the same Agent is present", async () => {
+  const working = { ...lead, agent_status: "working" };
+  const shell = { ...lead, agent: "" };
+  for (const [snapshots, error, waits] of [
+    [[working, lead], undefined, [5]],
+    [[working, working], /prompt was not delivered/, [5, 2]],
+    [[shell], AgentNotRunningError, []],
+    [[{ ...lead, terminal_id: "replacement" }], AgentNotRunningError, []],
+    [[working, shell], AgentNotRunningError, [5]],
+  ] as const) {
+    const sleeps: number[] = [];
+    const sends: string[] = [];
+    let reads = 0;
+    let now = 0;
+    const receiver = new ConsoleAgent(
+      {
+        listAgentsWithWorkspaceNames: async () => [lead],
+        liveAgent: async () => snapshots[reads++],
+        readAgent: async () => "",
+        promptAgent: async (_pane, text) => {
+          sends.push(text);
+        },
+        sendAgent: async (_pane, text) => {
+          sends.push(text);
+        },
+      },
+      async () => ({ workspaceId: lead.workspace_id, paneId: lead.pane_id }),
+      [],
+      () => {},
+      true,
+      {
+        timeoutMs: 7,
+        intervalMs: 5,
+        clock: {
+          now: () => now,
+          sleep: async (ms) => {
+            sleeps.push(ms);
+            now += ms;
+          },
+        },
+      },
+    );
+    if (error) await assert.rejects(receiver.send("verify"), error);
+    else await receiver.send("verify");
+    assert.deepEqual(sends, error ? [] : ["verify"]);
+    assert.equal(reads, snapshots.length);
+    assert.deepEqual(sleeps, waits);
+  }
 });

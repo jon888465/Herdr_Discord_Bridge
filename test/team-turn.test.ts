@@ -13,7 +13,12 @@ import { CardStore } from "../src/card-store.js";
 import { cardReportResendRecorder } from "../src/main.js";
 import { HerdrError } from "../src/herdr.js";
 import { hookEvents } from "../src/hook-events.js";
-import { isTurnDeadlineError, runTeamTurn } from "../src/team-turn.js";
+import {
+  AgentNotRunningError,
+  isTurnDeadlineError,
+  runTeamTurn,
+  waitForAgentBeforePrompt,
+} from "../src/team-turn.js";
 import type { OrchestrationPort } from "../src/team-orchestration.js";
 import type { AgentRecord } from "../src/types.js";
 
@@ -2362,7 +2367,6 @@ test("ISSUE-287: reconnect probe uses the remaining retry budget and accepts a r
 });
 
 test("ISSUE-288: local and remote pre-send failures never send or retry", async () => {
-  const { AgentNotRunningError } = await import("../src/team-turn.js");
   for (const machine of [undefined, "pod"]) {
     const target = { ...base, machine, agent_session: session("original") };
     const cases: Array<[Partial<AgentRecord> | Error | undefined, RegExp]> = [
@@ -2373,12 +2377,6 @@ test("ISSUE-288: local and remote pre-send failures never send or retry", async 
       [{ terminal_id: "another-terminal" }, /terminal 不符/],
       [{ workspace_id: "another-workspace" }, /workspace 不符/],
       [{ agent_session: session("replacement") }, /session 不符/],
-      ...["working", "unknown", "blocked"].map(
-        (agent_status): [Partial<AgentRecord>, RegExp] => [
-          { agent_status },
-          /狀態不可接收提示/,
-        ],
-      ),
       [new Error("unavailable"), /無法讀取即時 Agent 身分/],
     ];
     for (const [patch, reason] of cases) {
@@ -2432,31 +2430,43 @@ test("ISSUE-288: a blank expected Agent is rejected without live lookup or send"
   assert.deepEqual([reads, sends], [0, 0]);
 });
 
-test("ISSUE-288: idle and done snapshots pass the gate before local and remote dispatch", async () => {
-  for (const [machine, status] of [
-    [undefined, "idle"],
-    ["pod", "done"],
-  ] as const) {
-    const agent = { ...base, machine, agent_status: status };
-    const port = fakePort([agent]);
-    const send = port.promptAgent;
-    const events: string[] = [];
-    port.liveAgent = async () => {
-      events.push("check");
-      return agent;
-    };
-    port.promptAgent = async (pane, text) => {
-      events.push("send");
-      await send(pane, text);
-    };
-    port.promptAgentAndWait = async (pane, text) => {
-      events.push("atomic send");
-      await send(pane, text);
-      return agent;
-    };
-    const result = await runTeamTurn(agent, "plan", port, 2000, 20);
-    assert.equal(result.state, "done");
-    assert.deepEqual(events, ["check", machine ? "send" : "atomic send"]);
+test("ISSUE-288: working settles to idle or done before local and remote dispatch", async () => {
+  for (const machine of [undefined, "pod"]) {
+    for (const status of ["idle", "done"]) {
+      const agent = { ...base, machine, agent_status: status };
+      const port = fakePort([agent]);
+      const send = port.promptAgent;
+      const events: string[] = [];
+      port.liveAgent = async () => {
+        events.push("check");
+        return events.length === 2
+          ? { ...agent, agent_status: "working" }
+          : agent;
+      };
+      port.promptAgent = async (pane, text) => {
+        events.push("send");
+        await send(pane, text);
+      };
+      port.promptAgentAndWait = async (pane, text) => {
+        events.push("atomic send");
+        await send(pane, text);
+        return agent;
+      };
+      const result = await runTeamTurn(agent, "plan", port, 2000, 20, {
+        beforePromptAttempt: () => {
+          events.push("callback");
+        },
+        promptRetry: { clock: retryClock() },
+      });
+      assert.equal(result.state, "done");
+      assert.deepEqual(events, [
+        "callback",
+        "check",
+        "callback",
+        "check",
+        machine ? "send" : "atomic send",
+      ]);
+    }
   }
 });
 
@@ -2490,4 +2500,102 @@ test("ISSUE-288: an empty report cannot be resent to a pane that became a shell"
     message: /Agent 未啟動或已結束/,
   });
   assert.equal(prompts.length, 1);
+});
+
+test("ISSUE-288: pre-send retries expire without sending a first prompt or report resend", async () => {
+  for (const resend of [false, true]) {
+    for (const status of ["working", "unknown", "blocked"]) {
+      const { port, prompts } = resendPort(emptyThenFilled);
+      const clock = retryClock();
+      let guarded = 0;
+      let reads = 0;
+      port.liveAgent = async () => {
+        reads++;
+        return resend && !prompts.length
+          ? base
+          : { ...base, agent_status: status };
+      };
+      await assert.rejects(
+        runTeamTurn(base, "verify", port, 100, 20, {
+          beforePromptAttempt: () => {
+            guarded++;
+          },
+          promptRetry: { clock, timeoutMs: 12, intervalMs: 5 },
+        }),
+        resend
+          ? /report resend prompt was not delivered/
+          : /first prompt was not delivered/,
+      );
+      assert.equal(prompts.length, resend ? 1 : 0);
+      assert.equal(reads, resend ? 4 : 3);
+      assert.equal(guarded, reads);
+      assert.deepEqual(clock.sleeps, [5, 5, 2]);
+    }
+  }
+});
+
+test("ISSUE-288: local and remote turn retry stops when the pane or Agent changes", async () => {
+  for (const machine of [undefined, "pod"]) {
+    for (const patch of [
+      undefined,
+      { agent: "" },
+      { terminal_id: "replacement" },
+    ]) {
+      const agent = { ...base, machine };
+      const { port, prompts } = resendPort(emptyThenFilled, agent);
+      const clock = retryClock();
+      let reads = 0;
+      port.liveAgent = async () =>
+        ++reads === 1
+          ? { ...agent, agent_status: "working" }
+          : patch && { ...agent, ...patch };
+      await assert.rejects(
+        runTeamTurn(agent, "verify", port, 100, 20, {
+          promptRetry: { clock, intervalMs: 5 },
+        }),
+        AgentNotRunningError,
+      );
+      assert.deepEqual([reads, prompts.length], [2, 0]);
+      assert.deepEqual(clock.sleeps, [5]);
+    }
+  }
+});
+
+test("ISSUE-288: direct guard retries status changes and stops on exhaustion or identity errors", async () => {
+  const working = { ...base, agent_status: "working" };
+  for (const [snapshots, error, sleeps] of [
+    [[working, base], undefined, [5]],
+    [[working, working], /prompt was not delivered/, [5, 2]],
+    [[{ ...base, agent: "" }], AgentNotRunningError, []],
+    [[{ ...base, terminal_id: "replacement" }], AgentNotRunningError, []],
+    [[new Error("lookup failed")], AgentNotRunningError, []],
+    [[working, { ...base, agent: "" }], AgentNotRunningError, [5]],
+  ] as const) {
+    const { port, prompts } = resendPort(emptyThenFilled);
+    let reads = 0;
+    let attempts = 0;
+    const clock = retryClock();
+    port.liveAgent = async () => {
+      const snapshot = snapshots[reads++];
+      if (snapshot instanceof Error) throw snapshot;
+      return snapshot;
+    };
+    const send = async () => {
+      await waitForAgentBeforePrompt(port, base, {
+        clock,
+        timeoutMs: 7,
+        intervalMs: 5,
+        beforeAttempt: () => {
+          attempts++;
+        },
+      });
+      await port.promptAgent(base.pane_id, "verify");
+    };
+    if (error) await assert.rejects(send(), error);
+    else await send();
+    assert.equal(prompts.length, error ? 0 : 1);
+    assert.equal(reads, snapshots.length);
+    assert.equal(attempts, reads);
+    assert.deepEqual(clock.sleeps, sleeps);
+  }
 });

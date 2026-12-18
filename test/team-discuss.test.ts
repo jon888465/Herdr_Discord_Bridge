@@ -308,7 +308,12 @@ function fixture(t: TestContext) {
     output() {
       return replies.join("\n");
     },
-    direct(topic: string, timeMs: number, turnMs?: number) {
+    direct(
+      topic: string,
+      timeMs: number,
+      turnMs?: number,
+      promptRetry?: Parameters<typeof startDiscussion>[2]["promptRetry"],
+    ) {
       return startDiscussion(parseDiscussion(["--rounds", "1", topic]), lead, {
         port: runtime.herdr,
         reserved: activeStreams,
@@ -319,6 +324,7 @@ function fixture(t: TestContext) {
           failover.discussionQuota(kind, snapshot, actor),
         timeMs,
         turnMs,
+        promptRetry,
       });
     },
   };
@@ -810,4 +816,60 @@ test("Discord delivers attachments through the state root and rejects a fresh pe
     /discussion attachment directory must be outside every participant working directory and Git worktree/,
   );
   assert.deepEqual(readdirSync(join(state, "discuss-attachments")), []);
+});
+
+test("ISSUE-288: discussion retries a matching working peer and stops on shell or identity change", async (t) => {
+  for (const [name, first, next] of [
+    ["settles", { agent_status: "working" }, { agent_status: "idle" }],
+    ["immediate shell", { agent: "" }, undefined],
+    ["immediate replacement", { terminal_id: "replacement" }, undefined],
+    ["exits while waiting", { agent_status: "working" }, { agent: "" }],
+    [
+      "replaced while waiting",
+      { agent_status: "working" },
+      { terminal_id: "replacement" },
+    ],
+  ] as const) {
+    await t.test(name, async (subtest) => {
+      const f = fixture(subtest);
+      const pane = "w1:fresh-claude";
+      const list = f.herdr.listAgentsWithWorkspaceNames;
+      let now = 0;
+      const sleeps: number[] = [];
+      let guardReads = 0;
+      f.herdr.listAgentsWithWorkspaceNames = async () => {
+        const agents = await list();
+        // Peer startup uses its own readiness check. Begin scripting once all peers are launched.
+        if (
+          f.launches.length === 3 &&
+          !f.prompts.some((prompt) => prompt.pane === pane)
+        ) {
+          const peer = agents.find((agent) => agent.pane_id === pane);
+          if (peer) {
+            guardReads++;
+            Object.assign(peer, sleeps.length ? next : first);
+          }
+        }
+        return agents;
+      };
+      const output = await f.direct("guard retry", 5_000, undefined, {
+        intervalMs: 5,
+        clock: {
+          now: () => now,
+          sleep: async (ms) => {
+            sleeps.push(ms);
+            now += ms;
+          },
+        },
+      }).result;
+      const success = name === "settles";
+      assert.equal(
+        f.prompts.filter((prompt) => prompt.pane === pane).length,
+        success ? 1 : 0,
+      );
+      assert.deepEqual(sleeps, next ? [5] : []);
+      assert.ok(guardReads >= (next ? 2 : 1));
+      if (!success) assert.match(output, /identity changed or unavailable/);
+    });
+  }
 });

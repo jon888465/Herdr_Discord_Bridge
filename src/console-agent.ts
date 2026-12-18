@@ -7,7 +7,7 @@ import {
   sameAgentSession,
 } from "./response-stream.js";
 
-import { verifyAgentBeforePrompt } from "./team-turn.js";
+import { waitForAgentBeforePrompt, type TeamTurnContext } from "./team-turn.js";
 
 type Port = Pick<
   HerdrClient,
@@ -65,6 +65,7 @@ export class ConsoleAgent {
     private readonly allowed: string[],
     private readonly print: (text: string) => void,
     private readonly interactive = true,
+    private readonly promptRetry?: TeamTurnContext["promptRetry"],
   ) {}
 
   start(intervalMs: number): void {
@@ -242,7 +243,15 @@ export class ConsoleAgent {
           );
         if (submit) await submit(agent, text);
         else {
-          await verifyAgentBeforePrompt(this.herdr, agent);
+          const checkSelection = () => {
+            if (this.stopped || epoch !== this.epoch)
+              throw new Error("selection changed; prompt was not sent");
+          };
+          await waitForAgentBeforePrompt(this.herdr, agent, {
+            ...this.promptRetry,
+            beforeAttempt: checkSelection,
+          });
+          checkSelection();
           await this.herdr.promptAgent(agent.pane_id, text);
         }
       }

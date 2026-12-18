@@ -29,6 +29,19 @@ export function isAgentNotRunningError(
   return error instanceof AgentNotRunningError;
 }
 
+export class AgentNotReadyError extends Error {
+  constructor() {
+    super("Agent 狀態不可接收提示（需要 idle 或 done）");
+    this.name = "AgentNotReadyError";
+  }
+}
+
+export function isAgentNotReadyError(
+  error: unknown,
+): error is AgentNotReadyError {
+  return error instanceof AgentNotReadyError;
+}
+
 export async function verifyAgentBeforePrompt(
   herdr: Pick<OrchestrationPort, "liveAgent">,
   agent: AgentRecord,
@@ -59,7 +72,65 @@ export async function verifyAgentBeforePrompt(
   )
     throw new AgentNotRunningError("Agent 身分已改變（session 不符）");
   if (live.agent_status !== "idle" && live.agent_status !== "done")
-    throw new AgentNotRunningError("Agent 狀態不可接收提示（需要 idle 或 done）");
+    throw new AgentNotReadyError();
+}
+
+const defaultClock: Clock = {
+  now: () => Date.now(),
+  sleep: (ms) => delay(ms),
+};
+
+export async function waitForAgentBeforePrompt(
+  herdr: Pick<OrchestrationPort, "liveAgent">,
+  agent: AgentRecord,
+  {
+    timeoutMs = 15_000,
+    intervalMs = 500,
+    expectedSession = agent.agent_session,
+    clock = defaultClock,
+    signal,
+    beforeAttempt,
+  }: {
+    timeoutMs?: number;
+    intervalMs?: number;
+    expectedSession?: AgentRecord["agent_session"];
+    clock?: Clock;
+    signal?: AbortSignal;
+    beforeAttempt?: () => void | Promise<void>;
+  } = {},
+): Promise<void> {
+  const deadline = clock.now() + Math.max(0, timeoutMs);
+  let lastNotReady: AgentNotReadyError | undefined;
+  const exhausted = () =>
+    new Error(
+      `Agent ${agent.pane_id} prompt was not delivered: ${lastNotReady!.message}`,
+    );
+  for (;;) {
+    signal?.throwIfAborted();
+    if (lastNotReady && clock.now() >= deadline) throw exhausted();
+    try {
+      const attempt = beforeAttempt?.();
+      if (attempt) await abortable(attempt, signal);
+      signal?.throwIfAborted();
+      await abortable(
+        verifyAgentBeforePrompt(herdr, agent, expectedSession),
+        signal,
+      );
+      signal?.throwIfAborted();
+      if (lastNotReady && clock.now() >= deadline) throw exhausted();
+      return;
+    } catch (error) {
+      signal?.throwIfAborted();
+      if (!isAgentNotReadyError(error)) throw error;
+      lastNotReady = error;
+      const remaining = deadline - clock.now();
+      if (remaining <= 0) throw exhausted();
+      await abortable(
+        clock.sleep(Math.min(Math.max(1, intervalMs), remaining)),
+        signal,
+      );
+    }
+  }
 }
 
 export interface TurnHookFinal {
@@ -213,10 +284,7 @@ export async function runTeamTurn(
   context?: TeamTurnContext,
   onBlocked?: (agent: AgentRecord) => void | Promise<void>,
 ): Promise<TeamTurnResult> {
-  const clock = context?.promptRetry?.clock ?? {
-    now: () => Date.now(),
-    sleep: (ms: number) => delay(ms),
-  };
+  const clock = context?.promptRetry?.clock ?? defaultClock;
   // One budget covers setup, rejected dispatches, atomic wait and observation.
   const deadline = clock.now() + timeoutMs;
   const signal = context?.signal;
@@ -508,13 +576,35 @@ async function runAttempt(
   );
   const retryDeadline = retryStarted + retryBudget;
   const interval = Math.max(1, context?.promptRetry?.intervalMs ?? 500);
-  let lastNotReady: HerdrError | undefined;
+  let lastNotReady: Error | undefined;
   const exhausted = () =>
     new Error(
       resend
         ? `Agent ${agent.pane_id} completed without a report; report resend prompt was not delivered after ${(clock.now() - retryStarted) / 1000} seconds: ${lastNotReady!.message}`
         : `Waited ${(clock.now() - retryStarted) / 1000} seconds for Agent ${agent.pane_id}; first prompt was not delivered: ${lastNotReady!.message}`,
     );
+  const waitToRetry = async (error: Error) => {
+    check();
+    lastNotReady = error;
+    const remaining = Math.min(
+      retryDeadline - clock.now(),
+      deadline - clock.now(),
+    );
+    if (remaining <= 0) throw exhausted();
+    await abortable(clock.sleep(Math.min(interval, remaining)), signal);
+  };
+  const checkPrompt = async (guard: () => void | Promise<void>) => {
+    try {
+      const pending = guard();
+      if (pending) await abortable(pending, signal);
+      return true;
+    } catch (error) {
+      check();
+      if (!isAgentNotReadyError(error)) throw error;
+      await waitToRetry(error);
+      return false;
+    }
+  };
   const expiredBeforeDispatch = () =>
     new Error(
       resend
@@ -525,18 +615,35 @@ async function runAttempt(
     check();
     if (lastNotReady && clock.now() >= retryDeadline) throw exhausted();
     if (clock.now() >= deadline) throw expiredBeforeDispatch();
-    const attemptCheck = context?.beforePromptAttempt?.();
-    if (attemptCheck) await attemptCheck;
+    if (
+      context?.beforePromptAttempt &&
+      !(await checkPrompt(() => context.beforePromptAttempt?.()))
+    )
+      continue;
     check();
+    if (lastNotReady && clock.now() >= retryDeadline) throw exhausted();
     if (clock.now() >= deadline) throw expiredBeforeDispatch();
     if (resend) {
+      // Check before the resend lifecycle read as well as immediately before send.
+      // A busy or missing Agent must go through the same guard as the first prompt.
+      if (
+        herdr.liveAgent &&
+        !(await checkPrompt(() =>
+          verifyAgentBeforePrompt(herdr, agent, turn.expectedSession),
+        ))
+      )
+        continue;
+      check();
+      if (lastNotReady && clock.now() >= retryDeadline) throw exhausted();
       const remaining = deadline - clock.now();
       if (remaining <= 0) throw expiredBeforeDispatch();
       // Wait for a settled lifecycle and recheck identity before dispatch.
       const live = await abortable(
         herdr.waitAgent(
           agent.pane_id,
-          ["idle", "done", "blocked", "unknown"],
+          herdr.liveAgent
+            ? ["idle", "done", "blocked", "unknown", "working"]
+            : ["idle", "done", "blocked", "unknown"],
           remaining,
         ),
         signal,
@@ -565,15 +672,16 @@ async function runAttempt(
         }
       }
     }
-    if (herdr.liveAgent) {
-      await abortable(
+    if (
+      herdr.liveAgent &&
+      !(await checkPrompt(() =>
         verifyAgentBeforePrompt(herdr, agent, turn.expectedSession),
-        signal,
-      );
-      check();
-      if (lastNotReady && clock.now() >= retryDeadline) throw exhausted();
-      if (clock.now() >= deadline) throw expiredBeforeDispatch();
-    }
+      ))
+    )
+      continue;
+    check();
+    if (lastNotReady && clock.now() >= retryDeadline) throw exhausted();
+    if (clock.now() >= deadline) throw expiredBeforeDispatch();
     const dispatchTimeout = lastNotReady
       ? Math.max(1, deadline - clock.now())
       : timeoutMs;
@@ -604,14 +712,7 @@ async function runAttempt(
       }
       if (!(error instanceof HerdrError) || error.code !== "agent_not_ready")
         throw error;
-      lastNotReady = error;
-      const remaining = Math.min(
-        retryDeadline - clock.now(),
-        deadline - clock.now(),
-      );
-      if (remaining <= 0) throw exhausted();
-      check();
-      await abortable(clock.sleep(Math.min(interval, remaining)), signal);
+      await waitToRetry(error);
     }
   }
   if (resend) {
