@@ -63,6 +63,7 @@
   response-correlation patch, and remaining verification after the user-requested pause.
 
 - [Hook／協定通道提案](docs/hook-transport-proposal.md)：規劃中，尚未實作。以 CLI hook（Claude `Stop`／`PermissionRequest` 等）取得回合結束、最終回覆與權限決定，TUI 留在 Herdr；**screen parser 永遠保留為備用**。各 CLI 能力與待驗證項目見文件。
+- [自動拆卡設計](docs/auto-split-plan.md)：**規劃中，尚未實作。** 使用者只寫功能方向與完成定義，由 Planner 拆成子卡（`depends_on`），核准一次後自動做到全部 merge，再整體驗收與補卡；含執行憑證、平行執行（後續階段）、上限與分階段計畫。守門不放寬。前置條件 ISSUE-274 核心路徑已於 2026-12-16 合併並驗收（已滿足）；其餘細節追蹤見 `docs/known-issues.md`。
 - [Herdr direct interaction mirror to Discord](docs/pending-features.md):
   explicitly relay direct Herdr prompts and Agent responses to the mapped
   Discord thread to preserve conversation context.
