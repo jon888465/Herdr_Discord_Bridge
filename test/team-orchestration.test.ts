@@ -1700,3 +1700,50 @@ test("ISSUE-288: a remote Worker returning to shell fails before send and uses f
   );
   assert.deepEqual(cleanupReasons, ["failed"]);
 });
+
+test("ISSUE-288: assignment waits for a matching Worker to become idle and sends once", async () => {
+  let reads = 0;
+  const prompts: Array<[string, string]> = [];
+  const port: OrchestrationPort = {
+    liveAgent: async (paneId) => {
+      if (paneId === lead.pane_id) return lead;
+      return ++reads === 1 ? { ...workerA, agent_status: "working" } : workerA;
+    },
+    promptAgent: async (pane, prompt) => {
+      prompts.push([pane, prompt]);
+    },
+    waitAgent: async (pane) => (pane === lead.pane_id ? lead : workerA),
+    readAgent: async (pane) => {
+      const prompt = latestPrompt(prompts, pane);
+      if (!prompt) return "";
+      return framed(
+        prompt,
+        pane === lead.pane_id
+          ? JSON.stringify({
+              assignments: [
+                {
+                  id: "verify",
+                  workerPaneId: workerA.pane_id,
+                  instruction: "Verify changes",
+                },
+              ],
+            })
+          : "Verification complete",
+      );
+    },
+  };
+  const result = await runTeamTask(
+    {
+      taskId: "worker-startup-before-dispatch",
+      prompt: "Verify",
+      lead,
+      workers: [workerA],
+      timeoutMs: 2350,
+    },
+    port,
+    () => {},
+  );
+  assert.equal(result.reports[0]?.state, "done");
+  assert.equal(reads, 2);
+  assert.equal(prompts.filter(([pane]) => pane === workerA.pane_id).length, 1);
+});

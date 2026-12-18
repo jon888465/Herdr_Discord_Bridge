@@ -207,7 +207,7 @@ import {
 import {
   AgentNotRunningError,
   runTeamTurn,
-  verifyAgentBeforePrompt,
+  waitForAgentBeforePrompt,
 } from "./team-turn.js";
 import { createTurnHookFinal } from "./turn-hook-final.js";
 import {
@@ -4696,7 +4696,7 @@ async function dispatchPrompt(
       .catch(() => "");
     const transcript = await CodexTranscript.connect(agent, prompt);
     validatePrompt(prompt);
-    await verifyAgentBeforePrompt(runtime.herdr, agent);
+    await waitForAgentBeforePrompt(runtime.herdr, agent);
     await runtime.herdr.promptAgent(agent.pane_id, prompt);
     runtime.streamResume?.add({
       terminalId: agent.terminal_id,

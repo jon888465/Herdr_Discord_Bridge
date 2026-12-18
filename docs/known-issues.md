@@ -46,11 +46,17 @@
 
 **確認缺口：**`waitUntilReady` 允許空 kind 通過身分比對，未指定 expected kind 時甚至可把 idle shell 回報為就緒。共用的 `runTeamTurn` 在本機及遠端送出前均未重讀即時 Agent，Discord 與本機 console 的直接送出亦有相同間隔。該次實機的 pi 精確退出時點仍未確認。
 
-**修正範圍：**啟動就緒要求辨識到非空 kind；已辨識的 Agent 退出到 shell 或逾時仍只剩 shell，回報遮蔽 ANSI／憑證後、最多 5 行與 400 字元的診斷尾端。送 prompt 前向目標機器重讀即時 Agent，核對 pane、terminal、workspace、kind、已知 session 與 idle／done；查詢失敗或任何條件不符均零送出且不重試。遠端對外回報固定標籤，診斷尾端留在 bridge console。遠端角色啟動失敗或 Worker 送出前守門失敗時，依 ISSUE-286／287 核對 label／path 後關閉 workspace，無法關閉則記 `cleanup_pending`。
+**原始修正範圍（PR #531）：**啟動就緒要求辨識到非空 kind；已辨識的 Agent 退出到 shell 或逾時仍只剩 shell，回報遮蔽 ANSI／憑證後、最多 5 行與 400 字元的診斷尾端。送 prompt 前向目標機器重讀即時 Agent，核對 pane、terminal、workspace、kind、已知 session 與 idle／done；查詢失敗或任何條件不符均零送出且不重試。遠端對外回報固定標籤，診斷尾端留在 bridge console。遠端角色啟動失敗或 Worker 送出前守門失敗時，依 ISSUE-286／287 核對 label／path 後關閉 workspace，無法關閉則記 `cleanup_pending`。
 
-**自動化驗證（2026-12-18，本機）：**`npm run typecheck`、`npm run lint`、`npm run build` 通過。`node --test --test-name-pattern='ISSUE-288' dist/test/{agent-ready,team-turn,team-orchestration,remote-snapshot,remote-checkout}.test.js` 11 項全過；`HDB_TEST_CONCURRENCY=6 npm test` 2,972 項，2,971 通過、0 失敗、1 略過。初次新增的遠端測試替身未模擬符號連結與 HEAD 查詢，先在 checkout 前置檢查失敗。補齊替身後通過，既有測試維持原樣。
+**PR #531 自動化驗證（2026-12-18，本機）：**`npm run typecheck`、`npm run lint`、`npm run build` 通過。`node --test --test-name-pattern='ISSUE-288' dist/test/{agent-ready,team-turn,team-orchestration,remote-snapshot,remote-checkout}.test.js` 11 項全過；`HDB_TEST_CONCURRENCY=6 npm test` 2,972 項，2,971 通過、0 失敗、1 略過。初次新增的遠端測試替身未模擬符號連結與 HEAD 查詢，先在 checkout 前置檢查失敗。補齊替身後通過，既有測試維持原樣。
 
-**待驗收：**尚未部署或重啟 bridge，亦未做 Discord／Herdr 實機驗收。下一步是在沙盒分別以本機及遠端短命 Agent 驗證零送出、shell 診斷及遠端 workspace 清理。
+**回歸與回滾（2026-12-18）：**部署 main `c006d1a`（PR #531）後，沙盒卡片的新開本機 Codex implement assignment 在首次送出前立即以「Agent 狀態不可接收提示（需要 idle 或 done）」失敗。下游 review、verify 因依賴失敗。部署已回滾到 `887af8e`。task 紀錄顯示 Agent 為 idle，推測守門重讀時正值啟動中的短暫 working，當時即時狀態未另行留存。自動化測試以相同身分的 working 快照重現該錯誤，確認原守門以 `AgentNotRunningError` 結束，未進入既有派送重試迴圈。
+
+**回歸修正範圍：**Team／卡片回合、team discuss、Discord 與 console 直接送出都保留查詢失敗、pane 或 Agent 缺失、身分不符時立即停止且零送出的保護。僅狀態未就緒時進入有界重試。每輪重新核對，等待中途出現立即失敗條件就停止，逾時仍未就緒則回報提示未送達。Team 首次提示與報告重送使用各自既有的派送重試預算。
+
+**回歸修正自動化驗證（2026-12-18，本機）：**`npm run typecheck`、`npm run lint`、`npm run build` 通過。`node --test --test-name-pattern='ISSUE-288' dist/test/{agent-ready,team-turn,team-orchestration,remote-snapshot,remote-checkout,console-conversation,team-discuss}.test.js` 22 項全過。完整執行 `node --test dist/test/{team-turn,team-orchestration,console-conversation,team-discuss}.test.js`，196 項全過。`HDB_TEST_CONCURRENCY=6 npm test` 共 2,983 項，2,982 通過、0 失敗、1 略過。測試涵蓋本機與遠端狀態轉換、首次提示與報告重送等待逾時、等待中途 Agent 退出或更換、console 直接送出與 team discuss。原本把 working／unknown／blocked 視為立即失敗的斷言已移到重試逾時案例。
+
+**待驗收：**本次回歸修正尚未部署或重啟執行中的 bridge，Discord／Herdr／CLI 實機驗收仍待完成。部署後以沙盒卡片重跑新開本機 Codex implement assignment，確認就緒後只送一次。另以本機及遠端短命 Agent 驗證零送出、shell 診斷及遠端 workspace 清理。
 
 ## ISSUE-287：遠端 machine 跑長時間 verify 時連線中斷，task 判失敗，遠端 Agent 仍繼續執行
 
