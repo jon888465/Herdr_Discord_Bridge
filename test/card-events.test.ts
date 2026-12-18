@@ -637,3 +637,30 @@ test("finding status events preserve transition details and validate the reason 
   assert.ok(sensitive.ok && sensitive.omitted);
   assert.equal(sensitive.entry.text, OMITTED_TEXT);
 });
+
+test("remote cleanup result renders fixed templates and optional item lists", () => {
+  const event = { ...base, event: "remote_cleanup_result", machine: "codex-pod" } as const;
+  const cases: [CardEvent, string][] = [
+    [{ ...event, result: "cleaned" }, "遠端清理（codex-pod）：已完成"],
+    [{ ...event, result: "partial", cleaned: "workspace,directory", remaining: "trust" },
+      "遠端清理（codex-pod）：部分完成，請人工清理；已清理：workspace、directory；待處理：trust"],
+    [{ ...event, result: "identity_mismatch", remaining: "workspace,trust,directory" },
+      "遠端清理（codex-pod）：workspace 身分不符，請人工清理；待處理：workspace、trust、directory"],
+  ];
+  for (const [input, text] of cases) {
+    const built = buildLogEntry(input);
+    assert.ok(built.ok);
+    assert.equal(built.entry.text, text);
+  }
+});
+
+test("remote cleanup result rejects invalid machine, status and item lists", () => {
+  const event = { ...base, event: "remote_cleanup_result", machine: "codex-pod", result: "partial" } as const;
+  for (const patch of [
+    { machine: "pod:/checkout" }, { result: "unknown" }, { cleaned: "trust,trust" },
+    { remaining: "workspace,workspace" }, { cleaned: "pod:w3" }, { remaining: "/checkout/review" },
+    { remaining: "workspace label" }, { remaining: "" },
+  ]) {
+    assert.equal(buildLogEntry({ ...event, ...patch } as CardEvent).ok, false);
+  }
+});

@@ -56,6 +56,8 @@ const CLEANUP_PENDING = ["dirty_worktree", "unreachable", "error"] as const;
 /** 遠端角色收尾時可能留下的項目（ISSUE-235）；`remote_cleanup_pending` 的 `pending` 只准這些標籤。 */
 export const REMOTE_CLEANUP_ITEMS = ["workspace", "trust", "directory"] as const;
 
+export const REMOTE_CLEANUP_RESULTS = ["cleaned", "partial", "identity_mismatch"] as const;
+
 export type CardEvent = { time: string; eventId: string } & (
   | ({ event: "role_assigned" } & RoleIdentity)
   | {
@@ -150,6 +152,13 @@ export type CardEvent = { time: string; eventId: string } & (
       event: "remote_cleanup_pending";
       machine: string;
       pending: string;
+    }
+  | {
+      event: "remote_cleanup_result";
+      machine: string;
+      result: (typeof REMOTE_CLEANUP_RESULTS)[number];
+      cleaned?: string;
+      remaining?: string;
     }
 );
 
@@ -298,6 +307,17 @@ function failureReason(fields: Fields): { text: string; suspicious: boolean } {
       ? `${chars.slice(0, MAX_REASON_CHARS - 1).join("")}…`
       : normalised;
   return { text: bounded, suspicious };
+}
+
+function cleanupItems(fields: Fields, key: string): string[] {
+  const value = text(fields, key, /^[a-z]{1,16}(,[a-z]{1,16}){0,2}$/, "comma-separated cleanup items");
+  const items = value.split(",");
+  if (
+    new Set(items).size !== items.length ||
+    items.some((item) => !(REMOTE_CLEANUP_ITEMS as readonly string[]).includes(item))
+  )
+    throw new FieldError(`field "${key}" must be a unique subset of ${REMOTE_CLEANUP_ITEMS.join("/")}`);
+  return items;
 }
 
 function render(fields: Fields): { text: string; suspicious: boolean } {
@@ -636,17 +656,25 @@ function render(fields: Fields): { text: string; suspicious: boolean } {
       };
     case "remote_cleanup_pending": {
       const machine = text(fields, "machine", MACHINE, "machine id");
-      const pending = text(fields, "pending", /^[a-z]{1,16}(,[a-z]{1,16}){0,2}$/, "comma-separated cleanup items");
-      const items = pending.split(",");
-      if (
-        new Set(items).size !== items.length ||
-        items.some((item) => !(REMOTE_CLEANUP_ITEMS as readonly string[]).includes(item))
-      )
-        throw new FieldError(`field "pending" must be a unique subset of ${REMOTE_CLEANUP_ITEMS.join("/")}`);
+      const items = cleanupItems(fields, "pending");
       return {
         text: `遠端清理待處理：${machine}：${items.join("、")}`,
         suspicious: false,
       };
+    }
+    case "remote_cleanup_result": {
+      const machine = text(fields, "machine", MACHINE, "machine id");
+      const result = oneOf(fields, "result", REMOTE_CLEANUP_RESULTS);
+      const cleaned = fields.cleaned === undefined ? [] : cleanupItems(fields, "cleaned");
+      const remaining = fields.remaining === undefined ? [] : cleanupItems(fields, "remaining");
+      const status = {
+        cleaned: "已完成",
+        partial: "部分完成，請人工清理",
+        identity_mismatch: "workspace 身分不符，請人工清理",
+      }[result];
+      const done = cleaned.length ? `；已清理：${cleaned.join("、")}` : "";
+      const left = remaining.length ? `；待處理：${remaining.join("、")}` : "";
+      return { text: `遠端清理（${machine}）：${status}${done}${left}`, suspicious: false };
     }
     default:
       throw new FieldError(`unknown event "${String(fields.event)}"`);

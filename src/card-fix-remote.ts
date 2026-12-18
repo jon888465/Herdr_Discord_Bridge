@@ -104,6 +104,7 @@ export async function runRemoteCardFix(
   try {
     role = await deps.start({
       machineId,
+      cardId: input.card.id,
       role: "fixer",
       // 每次執行唯一：上一次被保留（blocked／逾時）的遠端目錄不會擋住重試。
       key: `card-fix:${input.card.id}:r${input.round}:${randomUUID().slice(0, 8)}`,

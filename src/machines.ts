@@ -608,6 +608,13 @@ interface Remote {
  * 轉給對應機器並去掉前綴，回傳的 ID 再補上前綴，因此其餘程式碼只看到唯一的字串 ID。
  */
 export class HerdrHub extends HerdrClient {
+  private readonly machineUpListeners = new Set<(machineId: string) => void>();
+
+  onMachineUp(listener: (machineId: string) => void): () => void {
+    this.machineUpListeners.add(listener);
+    return () => { this.machineUpListeners.delete(listener); };
+  }
+
   private readonly remotes = new Map<string, Remote>();
 
   constructor(
@@ -1020,6 +1027,15 @@ export class HerdrHub extends HerdrClient {
     this.log(
       `machine ${remote.config.id}: ${up ? "connected" : "unreachable (using last known state)"}`,
     );
+    if (up && !remote.disconnected) {
+      for (const listener of this.machineUpListeners) {
+        try {
+          listener(remote.config.id);
+        } catch {
+          // A listener must not disrupt machine recovery.
+        }
+      }
+    }
   }
 
   /** 為遠端回傳的 ID 補上機器前綴，並標示來源機器。 */

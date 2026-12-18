@@ -187,12 +187,12 @@ export function isRemoteDisconnectError(error: unknown): error is Error {
   if (
     !(error instanceof Error) ||
     error instanceof HerdrError ||
-    error.name === "AbortError" ||
-    error.message.includes("machine 已斷線")
+    error.name === "AbortError"
   ) return false;
 
   const code = (error as NodeJS.ErrnoException).code;
   return (
+    error.message.includes("machine 已斷線") ||
     (typeof code === "string" && remoteSocketCodes.has(code)) ||
     /^herdr [a-z0-9._-]+ socket closed before response$/i.test(error.message) ||
     /\bsocket (?:closed|hang up)\b/i.test(error.message)

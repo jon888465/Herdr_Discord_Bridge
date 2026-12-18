@@ -8,6 +8,7 @@ import path from "node:path";
 import { isProfileAllowedOnMachine, type AgentProfile } from "./agent-pool.js";
 import { AGENT_ONLY_SHELL, doneAsReady, waitUntilReady } from "./agent-ready.js";
 import { REMOTE_CLEANUP_ITEMS } from "./card-events.js";
+import { disconnectedMachineFromReason } from "./autopick.js";
 import { assertFreshProfile } from "./card-role-assignment.js";
 import { settleWorkingAgent } from "./lead-settle.js";
 import { assertReadyIdentity, type RoleCleanupReason } from "./card-role-session.js";
@@ -16,6 +17,7 @@ import { remoteTrustEditor } from "./remote-agy-trust.js";
 import { applyRemoteResult, assertCleanBase, fetchRemoteResult, type RemoteFetch } from "./remote-write-result.js";
 import { GIT, LONG_MS, MARKER_FILE, RemoteFailure, SHA, SHORT_MS, assertRemoteValue, cardHash, githubOriginRepo, markerContent, must } from "./remote-checkout.js";
 import { remoteCheckoutDir, remoteFingerprint, removeRemoteCheckout, verifyCheckoutPath, type RemoteExec, type RemoteReviewDeps } from "./remote-checkout.js";
+import type { PendingRemoteCleanup } from "./remote-cleanup-queue.js";
 import type { MachineConfig } from "./machines.js";
 import type { AgentRecord } from "./types.js";
 
@@ -117,7 +119,7 @@ export async function prepareRemoteSnapshot(
   await must(exec, ["rm", "-f", "--", file], "bundle 刪除失敗");
 }
 
-export type RemoteRoleDeps = Pick<RemoteReviewDeps, "machine" | "exec" | "originUrl" | "createWorkspace" | "closeWorkspace" | "closeWorkspaceLabeled" | "panePort" | "startAgent" | "sleep"> & {
+export type RemoteRoleDeps = Pick<RemoteReviewDeps, "machine" | "exec" | "originUrl" | "createWorkspace" | "closeWorkspace" | "closeWorkspaceLabeled" | "panePort" | "startAgent" | "sleep" | "onCleanupPending"> & {
   snapshot?(cwd: string): LocalSnapshot;
   treeDigest?(cwd: string): string;
   /** implement（寫入模式）取回遠端改動用；沒給就不能派 implement。 */
@@ -140,7 +142,7 @@ export function remoteCleanupPendingItems(note: unknown): string[] {
 /** 失敗不 fallback 本機。cleanup：blocked／timeout／uncertain 保留（與 card-role-session 對同一 RoleCleanupReason 一致）；workspace 沒關成不刪目錄，記 cleanup_pending。 */
 export async function startRemoteRole(
   deps: RemoteRoleDeps,
-  input: { machineId: string; role: string; key: string; cwd: string; profile: AgentProfile; name: string; signal?: AbortSignal },
+  input: { machineId: string; cardId?: string; role: string; key: string; cwd: string; profile: AgentProfile; name: string; signal?: AbortSignal },
 ): Promise<{ agent: AgentRecord; continuity: "new-session"; cleanup(reason?: RoleCleanupReason): Promise<string | void>; afterTurn(): Promise<void> }> {
   const { machineId: id, profile } = input;
   const fail = (label: string, detail: unknown = label): Error => {
@@ -184,7 +186,7 @@ export async function startRemoteRole(
         console.error(`remote role ${id}: cleanup_pending workspace ${st.workspace} directory ${dir}: ${reason}，保留給人處理`);
         return `（cleanup_pending：workspace、${st.trust || st.trustUnknown ? "trust、" : ""}directory）`;
       }
-      const pending: string[] = [];
+      const pending: PendingRemoteCleanup["pending"][number][] = [];
       let closed = true;
       const byLabel = async () => {
         for (let i = 0; i < 3; i++) {
@@ -196,10 +198,24 @@ export async function startRemoteRole(
       const close = st.workspace ? deps.closeWorkspace(id, st.workspace, { label, path: dir }) : st.attempted ? byLabel() : undefined;
       await close?.catch(() => (closed = false));
       if (!closed) pending.push("workspace");
-      if (editTrust && (st.trust || st.trustUnknown)) await editTrust(exec, trust, false).catch(() => void pending.push("trust"));
+      if (editTrust && (st.trust || st.trustUnknown)) {
+        if (!closed && deps.onCleanupPending) pending.push("trust");
+        else await editTrust(exec, trust, false).catch(() => void pending.push("trust"));
+      }
       if (st.trustUnknown && !pending.includes("trust")) pending.push("trust");
       if (st.owned && (st.uncertain || !closed)) pending.push("directory");
       else if (st.owned) await removeRemoteCheckout(exec, root, dir, hash).catch(() => void pending.push("directory"));
+      if (pending.length) {
+        try {
+          deps.onCleanupPending?.({
+            machineId: id, ...(input.cardId ? { cardId: input.cardId } : {}), ...(st.workspace ? { workspaceId: st.workspace } : {}),
+            label, path: dir, root, cardHash: hash, pending, trustKind: profile.kind,
+            trustUnknown: st.trustUnknown, directoryUncertain: st.uncertain,
+          });
+        } catch {
+          /* Reporting pending cleanup must not interrupt the original result. */
+        }
+      }
       if (pending.length) console.error(`remote role ${id}: cleanup_pending ${pending.join(",")} label ${label}${st.workspace ? ` workspace ${st.workspace}` : ""} directory ${dir}（${reason}）`);
       return pending.length ? `（cleanup_pending：${pending.join("、")}）` : "";
     })());
@@ -260,7 +276,10 @@ export async function startRemoteRole(
   } catch (error) {
     if (error instanceof RemoteFailure && error.uncertain) st.uncertain = true;
     const reason = error instanceof RemoteFailure ? error.label : input.signal?.aborted ? "已取消" : /身分已改變/.test(String(error)) ? "身分不符" : "準備失敗";
-    throw fail(`${reason}${await cleanup("before_dispatch_failure")}`, error);
+    const note = await cleanup("before_dispatch_failure");
+    const disconnected = error instanceof Error && error.message === "machine 已斷線"
+      ? id : disconnectedMachineFromReason(error);
+    throw fail(`${disconnected === id ? `machine 已斷線（${id}）` : reason}${note}`, error);
   }
   const afterTurn = async () => {
     if (write) {
