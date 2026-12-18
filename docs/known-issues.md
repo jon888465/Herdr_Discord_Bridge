@@ -83,7 +83,7 @@
 
 ## ISSUE-290：卡片指定的遠端 machine 在開始前斷線時，網路恢復後仍要人工接續
 
-更新日期：2026-12-18。狀態：**已修正、待驗收**（`REQ-20261218-wait-remote-machine-reconnect`，PR #535；2026-12-18 已部署，實機驗收未執行）。
+更新日期：2026-12-18。狀態：**已驗收（ready 卡開始前斷線、連回後自動撿卡，一個樣本，2026-12-18，bridge main `cb04528`，見下方「實機驗收」）**；自動／手動接續的等待、30 分鐘逾時未實機驗收。先前：已修正、待驗收（`REQ-20261218-wait-remote-machine-reconnect`，PR #535）。
 
 **使用者可見症狀：**2026-12-17 沙盒卡的 verify 指定另一台遠端 machine；該 machine 斷線時 `card resume` 以「卡片角色指定無效：verify：machine 已斷線（…），不會 fallback 到本機，連線後再重試」拒絕。網路恢復、bridge 偵測到連線後，要人再下一次 `card resume` 才接續。autopick 撿卡時遇到同樣的拒絕，會把卡記進「這個 bridge 程序試過不再撿」，要重啟 bridge 才會再撿（ISSUE-287 當次的 283 卡）。
 
@@ -97,7 +97,14 @@
 
 **部署與驗收：**本輪工作樹修改與測試未部署，執行中的 bridge 未重啟，舊通知無法補送。下一步在沙盒以看板斷線與重連驗證 ready、接續、逾時及 Discord 通知。
 
-**合併與部署（2026-12-18）：**PR #535 合併（`a86d7e9`，PR review 第 1 輪 F1 修正後第 2 輪通過），部署前本機 `npm test` 3,002 項：3,001 通過、0 失敗、1 略過，以 `a86d7e9` 重啟；之後隨 PR B 改為 `cb04528`。**實機驗收尚未執行**：開始前斷線（先手動斷線再把卡設 ready、連回後自動撿卡）、手動 `card resume` 的提示、30 分鐘逾時與 Discord 通知都還沒測。當天另一個觀察：使用者在看板重新連線後立刻 `card resume` 仍被拒「machine 已斷線」，約一分鐘內 machine 狀態更新後重試成功；這是狀態更新的時間差，不是本 issue 的等待路徑。
+**合併與部署（2026-12-18）：**PR #535 合併（`a86d7e9`，PR review 第 1 輪 F1 修正後第 2 輪通過），部署前本機 `npm test` 3,002 項：3,001 通過、0 失敗、1 略過，以 `a86d7e9` 重啟；之後隨 PR B 改為 `cb04528`。**實機驗收尚未執行**：開始前斷線（先手動斷線再把卡設 ready、連回後自動撿卡）、手動 `card resume` 的提示、30 分鐘逾時與 Discord 通知都還沒測。當天另一個觀察：使用者在看板重新連線後立刻 `card resume` 仍被拒「machine 已斷線」，約一分鐘內 machine 狀態更新後重試成功；這是狀態更新的時間差，不是本 issue 的等待路徑。該次被拒的回覆沒有附「machine 連回來後會自動接續」，當時的 task 是否符合自動接續資格沒有核對。
+
+**實機驗收（2026-12-18，本機 macOS，bridge main `cb04528`，沙盒卡 `REQ-20261218-s290-manual-disconnect`，verify 指定遠端 machine 的 pi）：通過。**
+- 07:52:49（UTC）使用者以 Card 看板手動斷開該 machine；07:52:54 主控 session 把卡片改為 ready。
+- 07:53:02 卡片流程紀錄寫入 `machine_waiting`（「等待遠端 machine … 重新連線（自動撿卡，上限 30 分鐘）」），Discord／Agent 通知送出一次；卡片沒有判失敗，也沒有被記成「同程序試過不再撿」。
+- 07:53:28 使用者以看板重新連線；07:54:49 bridge 自動撿起卡片（約 1 分 20 秒，machine 狀態約一分鐘更新一次，更新後下一次掃描撿卡），沒有人下指令、沒有重啟 bridge。
+- 之後 task 照常完成（遠端 verify 正常跑完並關閉 workspace），08:05:54 開 PR、PR review 第 1 輪 pass、08:06:49 自動 merge，worktree 清理完成；遠端沒有殘留。
+- **未驗證：**自動接續與手動 `card resume` 遇開始前斷線時的等待與提示；30 分鐘逾時（`machine_wait_expired`）與其通知。
 
 ## ISSUE-289：Agent profile 沒有限制可用的 machine，只能在本機跑的 profile 被派到遠端
 
