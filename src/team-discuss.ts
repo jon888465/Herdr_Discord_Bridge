@@ -246,7 +246,7 @@ type Port = Pick<
   | "waitAgent"
   | "readAgent"
   | "cancelAgent"
-> & { submitStuckImagePrompt?: (target: string) => Promise<boolean> };
+> & Partial<Pick<HerdrClient, "liveAgent">> & { submitStuckImagePrompt?: (target: string) => Promise<boolean> };
 
 interface Dependencies {
   port: Port;

@@ -1644,3 +1644,59 @@ for (const mode of [
     }
   });
 }
+
+test("ISSUE-288: a remote Worker returning to shell fails before send and uses failed cleanup", async () => {
+  const remote = { ...workerA, machine: "pod" };
+  const cleanupReasons: unknown[] = [];
+  const prompts: Array<[string, string]> = [];
+  const port: OrchestrationPort = {
+    liveAgent: async (paneId) =>
+      paneId === lead.pane_id ? lead : { ...remote, agent: "" },
+    promptAgent: async (target, prompt) => {
+      prompts.push([target, prompt]);
+    },
+    waitAgent: async (target) => (target === lead.pane_id ? lead : remote),
+    readAgent: async (target) => {
+      const prompt = latestPrompt(prompts, target);
+      if (!prompt) return "";
+      return framed(
+        prompt,
+        JSON.stringify({
+          assignments: [
+            {
+              id: "verify",
+              workerPaneId: remote.pane_id,
+              instruction: "Verify changes",
+            },
+          ],
+        }),
+      );
+    },
+  };
+  const result = await runTeamTask(
+    {
+      taskId: "shell-before-dispatch",
+      prompt: "Verify",
+      lead,
+      workers: [remote],
+      timeoutMs: 2350,
+      acquireWorker: async () => ({
+        agent: remote,
+        continuity: "new-session",
+        cleanup: async (reason) => {
+          cleanupReasons.push(reason);
+        },
+      }),
+    },
+    port,
+    () => {},
+  );
+  assert.equal(result.state, "failed");
+  assert.equal(result.reports[0]?.state, "failed");
+  assert.match(JSON.stringify(result.reports[0]), /Agent 未啟動或已結束/);
+  assert.equal(
+    prompts.filter(([target]) => target === remote.pane_id).length,
+    0,
+  );
+  assert.deepEqual(cleanupReasons, ["failed"]);
+});

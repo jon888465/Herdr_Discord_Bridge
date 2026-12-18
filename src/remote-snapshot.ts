@@ -6,7 +6,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { AgentProfile } from "./agent-pool.js";
-import { doneAsReady, waitUntilReady } from "./agent-ready.js";
+import { AGENT_ONLY_SHELL, doneAsReady, waitUntilReady } from "./agent-ready.js";
 import { REMOTE_CLEANUP_ITEMS } from "./card-events.js";
 import { assertFreshProfile } from "./card-role-assignment.js";
 import { settleWorkingAgent } from "./lead-settle.js";
@@ -236,15 +236,22 @@ export async function startRemoteRole(
     const port = deps.panePort(id);
     const readyRole = input.role === "lead" ? "Lead" : "Worker";
     const ready = await waitUntilReady({ panePort: doneAsReady(port), role: readyRole, expectedKind: profile.kind }, { paneId: started.pane_id, terminalId: started.terminal_id }, started.agent_status === "done" ? { ...started, agent_status: "idle" } : started);
-    if (!ready.ok) throw new RemoteFailure(`${readyRole} 沒有就緒`, ready.reason);
+    if (!ready.ok) {
+      const label = ready.reason.startsWith(`${readyRole} 的 ${AGENT_ONLY_SHELL}`)
+        ? AGENT_ONLY_SHELL
+        : `${readyRole} 沒有就緒`;
+      throw new RemoteFailure(label, ready.reason);
+    }
     const readWorker = async () =>
       (await port.listAgentsWithWorkspaceNames()).find((a) => a.pane_id === started.pane_id);
     const live = await readWorker();
     if (!live) throw new RemoteFailure("Worker 就緒後 pane 已不存在");
+    if (!live.agent?.trim()) throw new RemoteFailure(AGENT_ONLY_SHELL);
     assertReadyIdentity(started, live, profile.kind, ws.workspaceId, id);
     // ISSUE-214: startup can briefly report working after the readiness check.
     const settled = await settleWorkingAgent(readWorker, live);
     input.signal?.throwIfAborted();
+    if (!settled.agent?.trim()) throw new RemoteFailure(AGENT_ONLY_SHELL);
     assertReadyIdentity(live, settled, profile.kind, ws.workspaceId, id);
     if (profile.model && settled.model && settled.model !== profile.model) throw new RemoteFailure("身分不符", "model");
     agent = { ...settled, machine: id, profileId: profile.id, ...(profile.model ? { model: profile.model, modelEvidence: "launch" } : {}) };

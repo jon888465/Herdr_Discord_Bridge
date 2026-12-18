@@ -520,3 +520,8 @@ test("remote review cleanup leaves the workspace pending when lookup fails", asy
     });
   }
 });
+
+test("ISSUE-288: remote review keeps the fixed shell label and omits the diagnostic tail", () => {
+  const label = "reviewer 的 Agent 未啟動或已結束（pane 只有 shell）";
+  assert.equal(rc.fixedResultText(`${label}：startup diagnostic`), label);
+});

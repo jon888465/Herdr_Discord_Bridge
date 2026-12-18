@@ -204,7 +204,11 @@ import {
   parseDiscussion,
   startDiscussion,
 } from "./team-discuss.js";
-import { runTeamTurn } from "./team-turn.js";
+import {
+  AgentNotRunningError,
+  runTeamTurn,
+  verifyAgentBeforePrompt,
+} from "./team-turn.js";
 import { createTurnHookFinal } from "./turn-hook-final.js";
 import {
   configDirectory,
@@ -1214,11 +1218,7 @@ export async function handleCommand(
                             beforePromptAttempt: async () => {
                               // 遠端 fixer（ISSUE-171）的 agent 在遠端機器上：清單與 machine 都要跟著它，
                               // 否則會拿本機清單比對、誤判「machine local → agy-machine」。
-                              const live = (
-                                await liveAgentList(runtime.herdr, agent)
-                              ).find((a) => a.pane_id === agent.pane_id);
-                              if (!live)
-                                throw new Error("卡片角色送出前 pane 已不存在");
+                              const live = await liveRoleActor(runtime.herdr, agent);
                               assertReadyIdentity(
                                 agent,
                                 live,
@@ -1317,11 +1317,7 @@ export async function handleCommand(
                       ...(hasRoleGuard()
                         ? {
                             beforePromptAttempt: async () => {
-                              const live = (
-                                await liveAgentList(runtime.herdr, agent)
-                              ).find((a) => a.pane_id === agent.pane_id);
-                              if (!live)
-                                throw new Error("卡片角色送出前 pane 已不存在");
+                              const live = await liveRoleActor(runtime.herdr, agent);
                               assertReadyIdentity(
                                 agent,
                                 live,
@@ -2655,6 +2651,30 @@ export function liveAgentList(herdr: HerdrClient, agent: AgentRecord): Promise<A
   return herdr instanceof HerdrHub && machine !== "local" ? herdr.freshAgentsOn(machine) : herdr.listAgentsWithWorkspaceNames();
 }
 
+function notificationPanePort(herdr: HerdrClient, paneId: string) {
+  return {
+    listAgents: async () => {
+      const agent = await herdr.liveAgent(paneId);
+      return agent?.agent?.trim() ? [agent] : [];
+    },
+    readAgent: herdr.readAgent.bind(herdr),
+  };
+}
+
+async function liveRoleActor(
+  herdr: HerdrClient,
+  actor: AgentRecord,
+): Promise<AgentRecord> {
+  if (!actor.agent?.trim()) throw new AgentNotRunningError();
+  const live = await herdr.liveAgent(actor.pane_id).catch(() => {
+    throw new AgentNotRunningError("無法讀取即時 Agent 身分，已停止派送");
+  });
+  if (!live)
+    throw new AgentNotRunningError("Agent 未啟動或已結束（pane 已不存在）");
+  if (!live.agent?.trim()) throw new AgentNotRunningError();
+  return live;
+}
+
 /**
  * 遠端寫入角色（task 內 implement、PR 階段 fixer，ISSUE-171）需要的相依：遠端 reviewer 那一組，加上取回遠端改動的通道。
  * 與 exec 一樣，手動斷線的 machine 不開 SSH。
@@ -2939,9 +2959,20 @@ async function startTeamTask(
             roleSnapshot,
             validateRoleActor: async (actor: AgentRecord) => {
               const machine = machineOfActor(actor);
-              const live = (await liveAgentList(runtime.herdr, actor)).find((a) => a.pane_id === actor.pane_id);
-              if (!live) throw new Error("卡片角色送出前 pane 已不存在");
-              assertReadyIdentity(actor, live, actor.agent!, machine === "local" ? workspaceId : actor.workspace_id, machine);
+              const live = await liveRoleActor(runtime.herdr, actor);
+              try {
+                assertReadyIdentity(
+                  actor,
+                  live,
+                  actor.agent!,
+                  machine === "local" ? workspaceId : actor.workspace_id,
+                  machine,
+                );
+              } catch (error) {
+                throw new AgentNotRunningError(
+                  error instanceof Error ? error.message : "Agent 身分已改變",
+                );
+              }
               if (actor.model && live.model && actor.model !== live.model)
                 throw new Error("卡片角色送出前 model 已改變");
             },
@@ -4403,7 +4434,10 @@ function startAutopick(runtime: Runtime): () => void {
                   { threadOnly: true },
                 );
               else {
-                await assertNotificationTargetReady(runtime.herdr, target);
+                await assertNotificationTargetReady(
+                  notificationPanePort(runtime.herdr, target.pane),
+                  target,
+                );
                 await runtime.herdr.promptAgent(target.pane, message);
               }
             },
@@ -4662,6 +4696,7 @@ async function dispatchPrompt(
       .catch(() => "");
     const transcript = await CodexTranscript.connect(agent, prompt);
     validatePrompt(prompt);
+    await verifyAgentBeforePrompt(runtime.herdr, agent);
     await runtime.herdr.promptAgent(agent.pane_id, prompt);
     runtime.streamResume?.add({
       terminalId: agent.terminal_id,
@@ -5999,7 +6034,7 @@ function startCardNotifications(
       discord.postToOrigin({ channelId: thread, threadId: thread }, text, {
         threadOnly: true,
       }),
-    pane: (id) => readNotificationPane(herdr, id),
+    pane: (id) => readNotificationPane(notificationPanePort(herdr, id), id),
     agent: (pane, text) => herdr.promptAgent(pane, text),
     log: (text) => console.log(text),
   });

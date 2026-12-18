@@ -232,6 +232,12 @@ export class HerdrClient {
     return normalizeArray<AgentRecord>(result, "agents");
   }
 
+  async liveAgent(paneId: string): Promise<AgentRecord | undefined> {
+    return (await this.listAgentsWithWorkspaceNames()).find(
+      (agent) => agent.pane_id === paneId,
+    );
+  }
+
   async listAgentsWithWorkspaceNames(): Promise<AgentRecord[]> {
     const agents = await this.listAgents();
     const now = Date.now();
@@ -517,10 +523,12 @@ export class HerdrClient {
       await new Promise((resolve) => setTimeout(resolve, intervalMs));
       const text = await this.readAgent(target, "visible", 60).catch(() => "");
       if (!hasPendingImageInput(text)) continue;
-      const agent = (await this.listAgents().catch(() => [])).find(
-        (item) => item.pane_id === target,
-      );
-      if (agent?.agent_status === "working") return false;
+      const agent = await this.liveAgent(target).catch(() => undefined);
+      if (
+        !agent?.agent?.toLowerCase().includes("claude") ||
+        agent.agent_status === "working"
+      )
+        return false;
       await this.request(
         "agent.send_keys",
         { target, keys: ["enter"] },

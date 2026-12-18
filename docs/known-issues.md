@@ -36,7 +36,7 @@
 
 ## ISSUE-288：遠端 Agent 沒有啟動或啟動後立即結束時，bridge 仍把 prompt 送進 pane，被 shell 當成指令執行
 
-更新日期：2026-12-18。狀態：**待調查**（高優先；觀察到一次；未修正）。
+更新日期：2026-12-18。狀態：**已修正、待驗收**。
 
 **使用者可見症狀：**2026-12-18 沙盒卡 `REQ-20261217-s287-remote-disconnect` 以 `card resume` 接續，verify 派到遠端 machine 的 pi。pi 因 ISSUE-289 啟動後立即結束，pane 只剩 bash；bridge 仍送出 verify prompt（`agent.prompt prompt target=…`），整段文字被貼進 bash 逐行執行：多數行回「無此指令」，但 prompt 中以反引號包住的 `` `sleep 360` `` 被 bash 當成命令替換實際執行。約 12 秒後 `agent.wait` 回 `agent_not_found`，assignment 判失敗。主控 session 關閉該遠端 workspace，連同尚未執行的貼上內容一併丟棄。當次可被執行的其他內容都是唯讀檢查，沒有造成損害。
 
@@ -44,9 +44,13 @@
 
 **影響：**卡片描述、review 摘要等文字只要含反引號或 `$(…)`，就可能在該 machine 以 Agent 使用者身分執行。本機與遠端都可能受影響（本機未實測）。
 
-**已確認事實：**遠端角色由 `src/remote-checkout.ts` 約第 469 行以 `startAgentInPane` 啟動；`src/agent-ready.ts` 的 `waitUntilReady` 判斷就緒時，身分比對允許 `agent` 欄位為空（約第 210 行）。從 `agent.start` 回傳到送出 prompt 之間，是否有檢查 Agent 仍在、以及 pi 結束後的 pane 狀態如何被判讀，未讀碼確認。
+**確認缺口：**`waitUntilReady` 允許空 kind 通過身分比對，未指定 expected kind 時甚至可把 idle shell 回報為就緒。共用的 `runTeamTurn` 在本機及遠端送出前均未重讀即時 Agent，Discord 與本機 console 的直接送出亦有相同間隔。該次實機的 pi 精確退出時點仍未確認。
 
-**根因：**未確認。**修正範圍：**無。**暫時做法：**修正前不把角色派給遠端 pi；遠端角色只用已驗證能啟動的 codex、agy profile。
+**修正範圍：**啟動就緒要求辨識到非空 kind；已辨識的 Agent 退出到 shell 或逾時仍只剩 shell，回報遮蔽 ANSI／憑證後、最多 5 行與 400 字元的診斷尾端。送 prompt 前向目標機器重讀即時 Agent，核對 pane、terminal、workspace、kind、已知 session 與 idle／done；查詢失敗或任何條件不符均零送出且不重試。遠端對外回報固定標籤，診斷尾端留在 bridge console。遠端角色啟動失敗或 Worker 送出前守門失敗時，依 ISSUE-286／287 核對 label／path 後關閉 workspace，無法關閉則記 `cleanup_pending`。
+
+**自動化驗證（2026-12-18，本機）：**`npm run typecheck`、`npm run lint`、`npm run build` 通過。`node --test --test-name-pattern='ISSUE-288' dist/test/{agent-ready,team-turn,team-orchestration,remote-snapshot,remote-checkout}.test.js` 11 項全過；`HDB_TEST_CONCURRENCY=6 npm test` 2,972 項，2,971 通過、0 失敗、1 略過。初次新增的遠端測試替身未模擬符號連結與 HEAD 查詢，先在 checkout 前置檢查失敗。補齊替身後通過，既有測試維持原樣。
+
+**待驗收：**尚未部署或重啟 bridge，亦未做 Discord／Herdr 實機驗收。下一步是在沙盒分別以本機及遠端短命 Agent 驗證零送出、shell 診斷及遠端 workspace 清理。
 
 ## ISSUE-287：遠端 machine 跑長時間 verify 時連線中斷，task 判失敗，遠端 Agent 仍繼續執行
 

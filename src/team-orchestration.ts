@@ -28,6 +28,7 @@ import {
 } from "./coding-workflow.js";
 import { stripAnsi } from "./format.js";
 import {
+  isAgentNotRunningError,
   isRemoteTurnDisconnectError,
   isTurnDeadlineError,
   isTurnStoppedError,
@@ -86,6 +87,7 @@ export interface CodingHooks {
 }
 
 export interface OrchestrationPort {
+  liveAgent?(paneId: string): Promise<AgentRecord | undefined>;
   promptAgent(target: string, text: string): Promise<void>;
   promptAgentAndWait?(
     target: string,
@@ -843,8 +845,9 @@ async function runAssignment(
   } catch (error) {
     if (inTurn && error instanceof Error && isTurnDeadlineError(error))
       cleanupReason = "timeout";
-    // ISSUE-242：CLI 已回報回合結束，不是送達與否不明；依 `failed` 規則清理。
-    if (inTurn && isTurnStoppedError(error)) cleanupReason = "failed";
+    // ISSUE-242／288：已確認回合結束或守門擋下派送，依 `failed` 規則清理。
+    if (inTurn && (isTurnStoppedError(error) || isAgentNotRunningError(error)))
+      cleanupReason = "failed";
     const disconnected = isRemoteTurnDisconnectError(error);
     if (inTurn && disconnected) cleanupReason = "failed";
     if (input.signal?.aborted) throw error;
