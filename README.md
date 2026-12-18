@@ -363,7 +363,7 @@ Add `"cardReview": { "root": "/root/hdb-card-review", "kinds": ["agy"] }` to a m
 
 ## Agent profiles and quiet console
 
-Define `agentProfiles` in the plugin config (see [config.example.jsonc](config.example.jsonc)). Profiles configure CLI kind, optional model/arguments and capabilities; no model name is assumed valid for your account.
+Define `agentProfiles` in the plugin config (see [config.example.jsonc](config.example.jsonc)). Profiles configure CLI kind, optional model and arguments, capabilities, and optional `machines`. Model names must be valid for your CLI and account. Use `"machines": ["local"]` for a local-only profile or list configured machine IDs to restrict it. Omit the field to allow all machines.
 
 ```text
 agent use <lead-pane>
@@ -502,7 +502,7 @@ Six roles are supported: implement, diagnose, review, verify, reviewer, fixer.
 Each quoted value is `machine:agent:model[:level]`; omitted dimensions retain the existing
 selection/default (`":claude"`, `"::sonnet"`, `"local"`). `level` is the reasoning effort
 (`minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `ultra`), e.g. `remote-a:codex:gpt-6.2-astra:medium`; like `model`
-it must match an `agentProfiles` entry, which sets `"level"` (codex: `-c model_reasoning_effort=…`, claude: `--effort …`, agy: `--effort …`, pi: `--thinking …`; `pi` also defaults `modelFlag` to `--model` and supports `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`). Write the model as the CLI's slug (`gpt-6.2-astra`), not its display name (`GPT-6.2-Astra`): codex with a ChatGPT account rejects the display name with "model is not supported" (ISSUE-229). To avoid cards omitting `lead`/`roles` or `level` and accidentally launching high-cost models at high reasoning effort, you can also configure `cardDefaults` (`lead` and `roles`, using the same `machine:agent:model:level` syntax) and `"default": true` on at most one `agentProfiles` entry per `kind` in `config.json` (ISSUE-231; pending live acceptance). Cards without `roles` (and without `cardDefaults.roles`)
+it must match an `agentProfiles` entry, which sets `"level"` (codex: `-c model_reasoning_effort=…`, claude: `--effort …`, agy: `--effort …`, pi: `--thinking …`; `pi` also defaults `modelFlag` to `--model` and supports `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`). Write the model as the CLI's slug (`gpt-6.2-astra`), not its display name (`GPT-6.2-Astra`): codex with a ChatGPT account rejects the display name with "model is not supported" (ISSUE-229). To avoid cards omitting `lead`/`roles` or `level` and accidentally launching high-cost models at high reasoning effort, you can also configure `cardDefaults` (`lead` and `roles`, using the same `machine:agent:model:level` syntax) and `"default": true` on at most one `agentProfiles` entry per `kind` in `config.json` (ISSUE-231; pending live acceptance). A role inherits the default only if its target machine is allowed by the profile. An explicit model available only on another machine is rejected without switching machines. Cards without `roles` (and without `cardDefaults.roles`)
 keep existing behavior. Cards with roles require `card assign --coding`.
 Models must match an enabled configured profile of the same agent kind; its
 modelFlag/args are used. This is an administrator allowlist, not a provider model

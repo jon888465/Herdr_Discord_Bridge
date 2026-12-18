@@ -1,3 +1,4 @@
+import { isProfileAllowedOnMachine } from "./agent-pool.js";
 import {
   quotaWindowsPossiblyShared,
   type QuotaReport,
@@ -103,12 +104,14 @@ function constraint(agent: QuotaAgent): RoleConstraint {
 
 function roleCandidates(context: RoleContext): QuotaAgent[] {
   return ["local", ...context.machineIds].flatMap((machine) => [
-    ...context.profiles.map((p) => ({
-      machine,
-      agent: p.kind,
-      model: p.model,
-      level: p.level,
-    })),
+    ...context.profiles
+      .filter((p) => isProfileAllowedOnMachine(p, machine))
+      .map((p) => ({
+        machine,
+        agent: p.kind,
+        model: p.model,
+        level: p.level,
+      })),
     ...(context.remoteMachines?.find((r) => r.id === machine)?.kinds ?? [])
       .filter(
         (kind) =>

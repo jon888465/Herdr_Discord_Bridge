@@ -62,7 +62,11 @@ function applyDefaultProfile(
   if (!constraint.agent || constraint.model || constraint.level) {
     return { ...constraint };
   }
-  const def = defaultProfileFor(profiles, constraint.agent);
+  const def = defaultProfileFor(
+    profiles,
+    constraint.agent,
+    constraint.machine ?? "local",
+  );
   if (!def || !roleProfileEnabled(role, def) || (!def.model && !def.level))
     return { ...constraint };
   return {
@@ -132,7 +136,7 @@ export function effectiveCardLead(
 
   const machine = spec?.machine ?? "local";
   if (machine === "local" && !spec?.model && !spec?.effort) {
-    const def = defaultProfileFor(profiles, kind);
+    const def = defaultProfileFor(profiles, kind, "local");
     if (def && (def.model || def.level)) {
       spec = {
         ...(spec?.machine ? { machine: spec.machine } : {}),

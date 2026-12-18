@@ -2,6 +2,8 @@
 // 實作」又「只能指派清單上的目標、不可指派自己」，而且 review 必須是與作者不同的 session。沒有 Worker 時 Lead 只會
 // 回空計畫（任務失敗），或回沒有傳輸標記的說明而讓任務一直停在 planning，所以在啟動前就拒絕並說明原因。
 
+import { isProfileAllowedOnMachine } from "./agent-pool.js";
+
 /**
  * E14：`--coding` 沒有指定任何 Worker 時，由 bridge 自動補上候選，誰寫、誰審交給 Lead。
  * 預設候選為已驗證的 claude、codex 與使用者已確認可用於 coding 的 pi。agy（ISSUE-107）仍是選用：
@@ -45,11 +47,13 @@ interface AutoPool {
     id: string;
     kind: string;
     capabilities?: readonly string[];
+    machines?: readonly string[];
   }>;
   select(workspace: string, id: string, enabled: boolean): void;
 }
 
 function autoCodingCandidate(profile: AutoPool["profiles"][number]): boolean {
+  if (!isProfileAllowedOnMachine(profile, "local")) return false;
   if (AUTO_CODING_KINDS.includes(profile.kind)) return true;
   return (
     profile.kind === OPT_IN_CODING_KIND &&

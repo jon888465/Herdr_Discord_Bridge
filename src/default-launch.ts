@@ -1,4 +1,4 @@
-import type { AgentProfile } from "./agent-pool.js";
+import { isProfileAllowedOnMachine, type AgentProfile } from "./agent-pool.js";
 
 /**
  * ISSUE-202：沒有 `roles` 的卡，PR review 與 `card fix` 只用種類啟動 Agent，不帶 model。
@@ -11,10 +11,15 @@ import type { AgentProfile } from "./agent-pool.js";
 export function withDefaultModel<T extends { kind: string; args?: string[] }>(
   profiles: readonly AgentProfile[],
   input: T,
+  machine = "local",
 ): T {
   if (input.args !== undefined) return input;
   const profile = profiles.find(
-    (p) => p.kind === input.kind && p.model && p.modelFlag,
+    (p) =>
+      p.kind === input.kind &&
+      p.model &&
+      p.modelFlag &&
+      isProfileAllowedOnMachine(p, machine),
   );
   if (!profile) return input;
   return { ...input, args: [profile.modelFlag!, profile.model!] };

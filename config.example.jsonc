@@ -55,6 +55,7 @@
       "default": true,
       "args": [],
       "capabilities": ["implementation", "analysis"],
+      // "machines": ["local"], // Omit this field to allow all machines.
     },
     {
       "id": "reviewer",

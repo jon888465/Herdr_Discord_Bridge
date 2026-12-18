@@ -1,3 +1,4 @@
+import { isProfileAllowedOnMachine } from "./agent-pool.js";
 import {
   preflightRoles,
   resolveFlowRole,
@@ -165,6 +166,12 @@ export async function reviewCardPullRequest(
   // 舊快照允許的 kind，目前配置可能已不開放：啟動前重驗。
   if (remote && !deps.roleContext?.remoteMachines?.find((m) => m.id === remote)?.kinds.includes(flowInput.launch?.kind ?? ""))
     throw new Error("遠端 review 失敗：machine 目前未開放這個 agent 種類");
+  const launch = flowInput.launch;
+  if (remote && launch) {
+    const current = deps.roleContext?.profiles.find((p) => p.id === launch.id);
+    if (!isProfileAllowedOnMachine(launch, remote) || (current && !isProfileAllowedOnMachine(current, remote)))
+      throw new Error("遠端 review 失敗：profile 不可在這個 machine 使用");
+  }
   const result = remote
     ? await trackRemoteWork(remoteRoleWork, `card-review:${pr.repo}#${pr.number}`, remote, () => {
         // 先登記再用即時狀態重驗：fetchMaterial 期間 machine 可能已被斷線（review F9）。

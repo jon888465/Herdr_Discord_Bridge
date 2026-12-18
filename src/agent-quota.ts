@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import type { AgentProfile } from "./agent-pool.js";
+import { isProfileAllowedOnMachine, type AgentProfile } from "./agent-pool.js";
 import type { MachineConfig } from "./machines.js";
 import type { RemoteExec } from "./remote-checkout.js";
 import { remoteQuotaCommand } from "./agent-quota-remote.js";
@@ -353,7 +353,9 @@ export function collectAgentQuota(options: Options = {}): QuotaReport {
     const home = options.home ?? homedir();
     const profiles = options.profiles ?? [];
     function add(machine: string, kind: string) {
-      const matching = profiles.filter((p) => p.kind === kind);
+      const matching = profiles.filter(
+        (p) => p.kind === kind && isProfileAllowedOnMachine(p, machine),
+      );
       const groups =
         kind === "pi" && matching.length
           ? matching.map((p) => [p])

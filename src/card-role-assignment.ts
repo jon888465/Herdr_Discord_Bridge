@@ -1,5 +1,5 @@
 /** Card-only constraints. Legacy cards never enter this resolver. */
-import { validateProfiles, type AgentProfile } from "./agent-pool.js";
+import { isProfileAllowedOnMachine, validateProfiles, type AgentProfile } from "./agent-pool.js";
 import { levelArgsFor } from "./cli-adapter.js";
 import type { AgentRecord } from "./types.js";
 import type { RoleIdentity } from "./card-events.js";
@@ -161,13 +161,17 @@ function implicitRemoteProfiles(context: RoleContext, machine: RemoteReviewMachi
     .filter((kind) => KINDS.includes(kind) && !context.profiles.some((p) => p.kind === kind || p.id === kind))
     .map((kind) => ({ id: kind, kind, args: [], capabilities: ["analysis", "implementation", "review"] }));
 }
-/** 這台遠端機器可用的 profile：本機符合 kind 且在 Team 選取內的，加上隱含的（不受本機 Team 選取影響）。 */
-function remoteProfilesFor(context: RoleContext, machine: RemoteReviewMachine): AgentProfile[] {
+/** 先套用 kind 與 Team 選取，保留 machine 範圍不符的 profile 以提供拒絕原因。 */
+function remoteProfilesBeforeScope(context: RoleContext, machine: RemoteReviewMachine): AgentProfile[] {
   return [
     ...context.profiles.filter((p) => machine.kinds.includes(p.kind) && (context.enabledProfileIds?.includes(p.id) ?? true)),
     ...implicitRemoteProfiles(context, machine),
   ];
 }
+function remoteProfilesFor(context: RoleContext, machine: RemoteReviewMachine): AgentProfile[] {
+  return remoteProfilesBeforeScope(context, machine).filter((p) => isProfileAllowedOnMachine(p, machine.id));
+}
+
 export function preflightRoles(
   roles: CardRoles,
   context: RoleContext,
@@ -197,32 +201,45 @@ export function preflightRoles(
     )
       roleError(role, `不存在 machine ${c.machine}`);
     const remote = c.machine?.replace(/^local$/, "") && remoteReviewMachine(role, c, context);
-    const kindProfiles = remote
-      ? remoteProfilesFor(context, remote).filter((p) => !c.agent || p.kind === c.agent)
+    const targetMachine = c.machine ?? "local";
+    const rawKindProfiles = remote
+      ? remoteProfilesBeforeScope(context, remote).filter((p) => !c.agent || p.kind === c.agent)
       : context.profiles.filter(
           (p) =>
             (!c.agent || p.kind === c.agent) &&
             (!context.enabledProfileIds ||
               context.enabledProfileIds.includes(p.id)),
         );
-    const enabled = kindProfiles.filter((p) => roleProfileEnabled(role, p));
-    if (!enabled.length)
+    const rawEnabled = rawKindProfiles.filter((p) => roleProfileEnabled(role, p));
+    if (!rawEnabled.length)
       roleError(
         role,
         `agent ${c.agent ?? "候選"} 未開放（需要已配置且符合角色開放條件的 profile）`,
       );
+    const enabled = rawEnabled.filter((p) => isProfileAllowedOnMachine(p, targetMachine));
+    const excluded = rawEnabled.filter((p) => !isProfileAllowedOnMachine(p, targetMachine));
     const modelMatches = enabled.filter((p) => !c.model || p.model === c.model);
-    if (!modelMatches.length)
+    if (!modelMatches.length) {
+      const disallowed = excluded.filter((p) => !c.model || p.model === c.model);
+      if (disallowed.length) {
+        const selection = c.model ? `model ${c.model}` : "沒有可用的 profile";
+        roleError(role, `${selection}（machine ${targetMachine} 排除 profile ${disallowed.map((p) => p.id).join(", ")}，不會切換 machine）`);
+      }
       roleError(
         role,
         `不合法 model ${c.model}（須在同 kind 已開放 profile 的配置允許清單）`,
       );
+    }
     const matches = modelMatches.filter((p) => !c.level || p.level === c.level);
-    if (!matches.length)
+    if (!matches.length) {
+      const disallowed = excluded.filter((p) => (!c.model || p.model === c.model) && p.level === c.level);
+      if (disallowed.length)
+        roleError(role, `level ${c.level}（machine ${targetMachine} 排除 profile ${disallowed.map((p) => p.id).join(", ")}，不會切換 machine）`);
       roleError(
         role,
         `不合法 level ${c.level}（須有同 kind 已開放、model 相符且設了 level: ${c.level} 的 profile；agentProfiles 要加 level 欄位）`,
       );
+    }
     for (const p of matches) {
       assertFreshProfile(p);
       if (p.model && (!CARD_MODEL.test(p.model) || !p.modelFlag))
@@ -398,7 +415,7 @@ export function resolveFlowRole(
   if (c?.agent && cli && cli !== c.agent)
     roleError(role, `CLI agent ${cli} 與卡片 ${c.agent} 衝突`);
   const kind = c?.agent ?? cli ?? fallbackKind;
-  const pool = snapshot.candidates[role] ?? [];
+  const pool = (snapshot.candidates[role] ?? []).filter((p) => isProfileAllowedOnMachine(p, c?.machine ?? "local"));
   const p =
     pool.find((p) => !kind || p.kind === kind) ??
     (!cli && !c?.agent ? pool[0] : undefined);
@@ -430,6 +447,9 @@ export function validateRoleSnapshot(snapshot: RoleSnapshot): void {
       const c = snapshot.roles[role as CardRole]!;
       if ((c.agent && p.kind !== c.agent) || (c.model && p.model !== c.model))
         throw new Error("role candidate conflicts with constraint");
+      const machine = c.machine ?? "local";
+      if (!isProfileAllowedOnMachine(validated, machine))
+        roleError(role, `profile ${validated.id} 不可在 machine ${machine} 使用，不會切換 machine`);
       flattened.push(validated);
     }
   }

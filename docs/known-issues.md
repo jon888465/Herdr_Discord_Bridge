@@ -34,7 +34,7 @@
 
 ## ISSUE-289：Agent profile 沒有限制可用的 machine，只能在本機跑的 profile 被派到遠端
 
-更新日期：2026-12-18。狀態：**待調查**（觀察到一次；原因已實測確認；未修正）。
+更新日期：2026-12-18。狀態：**已修正、待驗收**。
 
 **使用者可見症狀：**卡片 verify 寫成 `"<遠端 machine>:pi:"`（未指定模型）時，bridge 選了 pi 的第一個 profile `pi-inkling-local`。它帶 `--provider lmstudio`，只在本機有 LM Studio；在遠端 machine 啟動時 pi 立刻以 `Error: Unknown provider "lmstudio"` 結束，接著發生 ISSUE-288。
 
@@ -42,7 +42,13 @@
 
 **重現（2026-12-18，遠端 machine，實測）：**`pi --model thinkingmachines/inkling-2-mini --provider lmstudio --no-skills --thinking medium -p …` 回 `Unknown provider "lmstudio"`；同一台以另一個遠端用 pi profile 的參數（不同 provider，模型 `gpt-6-sol`、`--thinking low`）啟動正常。
 
-**根因：**profile 設定沒有 machine 範圍，模型留空時依 profile 順序選取（細節未讀碼確認）。**修正範圍：**無。**暫時做法：**遠端 pi 角色明確寫模型（例如 `<遠端 machine>:pi:gpt-6-sol`）。
+**已確認根因：**profile 設定沒有 machine 範圍。遠端角色在 model 留空時依 profile 順序選取，遠端 Lead 同樣直接取同 kind 第一項，也可能帶上只在本機有效的 provider 參數。修正前可在遠端角色明確指定可用模型。
+
+**修正範圍：**新增 `agentProfiles[].machines` 並在載入時驗證已知 machine ID。角色、Lead、review／fix、預設模型、自動 coding roster、quota 候選及遠端啟動均套用 machine 限制。明確模型或 level 被排除時回報原因，不切換 machine。
+
+**自動化驗證（2026-12-18，本機 macOS）：**`npm run build`、`npm run typecheck`、`npm run lint` 通過。完整 `npm test` 與最終版本的 `HDB_TEST_CONCURRENCY=6 npm test` 均通過，各 2,995 項，2,994 通過、0 失敗、1 項 Linux 專用測試略過。新增 `node --test dist/test/profile-machine-scope.test.js` 共 12 項通過，涵蓋舊設定相容、設定與快照驗證、角色／Lead／quota 選擇、遠端啟動前拒絕及本機啟動路徑。初次 build 發現兩個測試替身缺少必要欄位，補齊後通過。初次 lint 因測試名稱含專案檢查禁止的單字而失敗，調整名稱後通過。
+
+**待驗收：**原始碼已修正，執行中的 bridge 尚未部署或重啟。下一步是在驗收用設定為 `pi-inkling-local` 加上 `"machines": ["local"]`，在遠端 machine 上實際跑一張 model 留空的 pi verify 卡，確認可用 profile 成功啟動，再移除遠端合格候選確認拒絕且未啟動 Agent。Bridge 不會修改使用者的 `config.json`。
 
 ## ISSUE-288：遠端 Agent 沒有啟動或啟動後立即結束時，bridge 仍把 prompt 送進 pane，被 shell 當成指令執行
 

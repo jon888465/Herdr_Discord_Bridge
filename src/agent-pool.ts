@@ -20,6 +20,7 @@ export interface AgentProfile {
   default?: boolean;
   args?: string[];
   capabilities?: string[];
+  machines?: string[];
 }
 interface Binding {
   paneId?: string;
@@ -38,12 +39,24 @@ export interface Acquisition {
   continuity: "same-session" | "new-session" | "unknown";
 }
 
-export function validateProfiles(value: unknown): AgentProfile[] {
+export function isProfileAllowedOnMachine(
+  profile: { readonly machines?: readonly string[] },
+  machine: string = "local",
+): boolean {
+  return !profile.machines || profile.machines.includes(machine);
+}
+
+export function validateProfiles(
+  value: unknown,
+  options?: { knownMachineIds?: readonly string[] },
+): AgentProfile[] {
   if (value === undefined) return [];
   if (!Array.isArray(value) || value.length > 64)
     throw new Error("agentProfiles must be an array of at most 64 profiles");
   const ids = new Set<string>();
   const defaultKinds = new Set<string>();
+  const knownMachineIds =
+    options?.knownMachineIds && new Set(["local", ...options.knownMachineIds]);
   return value.map((raw) => {
     if (!raw || typeof raw !== "object")
       throw new Error("invalid Agent profile");
@@ -62,6 +75,18 @@ export function validateProfiles(value: unknown): AgentProfile[] {
       if (defaultKinds.has(p.kind))
         throw new Error(`duplicate default Agent profile for kind ${p.kind}`);
       defaultKinds.add(p.kind);
+    }
+    let machines: string[] | undefined;
+    if (p.machines !== undefined) {
+      if (!Array.isArray(p.machines) || p.machines.length < 1 || p.machines.length > 32)
+        throw new Error(`invalid machines for profile ${p.id}: expected an array of 1 to 32 machine ids`);
+      for (const m of p.machines) {
+        if (typeof m !== "string" || !/^[A-Za-z][A-Za-z0-9_-]{1,31}$/.test(m))
+          throw new Error(`invalid machines for profile ${p.id}: invalid machine id format`);
+        if (knownMachineIds && !knownMachineIds.has(m))
+          throw new Error(`invalid machines for profile ${p.id}: unknown machine id "${m}"`);
+      }
+      machines = [...new Set(p.machines)];
     }
     for (const list of [p.args, p.capabilities])
       if (
@@ -139,6 +164,7 @@ export function validateProfiles(value: unknown): AgentProfile[] {
       ...(p.default ? { default: true } : {}),
       args,
       capabilities: p.capabilities ?? [],
+      ...(machines ? { machines } : {}),
     };
   });
 }
@@ -147,8 +173,14 @@ export function validateProfiles(value: unknown): AgentProfile[] {
 export function defaultProfileFor(
   profiles: readonly AgentProfile[],
   kind: string,
+  machine?: string,
 ): AgentProfile | undefined {
-  return profiles.find((p) => p.kind === kind && p.default);
+  return profiles.find(
+    (p) =>
+      p.kind === kind &&
+      p.default &&
+      (machine === undefined || isProfileAllowedOnMachine(p, machine)),
+  );
 }
 
 /** Persisted team permissions and session identities; release preserves CLI context. */
@@ -241,23 +273,25 @@ export class AgentPool {
   roster(workspace: string): AgentRecord[] {
     // ISSUE-217：Herdr 會重用 workspace id，狀態檔裡舊 team 可能列了現在 config 已沒有的 profile；
     // 這些 id 略過並記錄，不讓整個任務因 `unknown Agent profile` 啟動失敗。
-    const known = this.members(workspace).filter((id) => {
-      const exists = this.profiles.some((p) => p.id === id);
-      if (!exists) console.error(`agent pool: workspace ${workspace} 的 team 含已不存在的 profile ${id}，略過`);
-      return exists;
-    });
-    return known.map((id) => {
-      const p = this.profile(id);
-      return {
-        pane_id: `profile:${id}`,
-        terminal_id: `profile:${id}`,
-        workspace_id: workspace,
-        tab_id: "",
-        agent: p.kind,
-        agent_name: id,
-        agent_status: "idle",
-        profile: p,
-      };
+    return this.members(workspace).flatMap((id) => {
+      const p = this.profiles.find((profile) => profile.id === id);
+      if (!p) {
+        console.error(`agent pool: workspace ${workspace} 的 team 含已不存在的 profile ${id}，略過`);
+        return [];
+      }
+      if (!isProfileAllowedOnMachine(p, "local")) return [];
+      return [
+        {
+          pane_id: `profile:${id}`,
+          terminal_id: `profile:${id}`,
+          workspace_id: workspace,
+          tab_id: "",
+          agent: p.kind,
+          agent_name: id,
+          agent_status: "idle",
+          profile: p,
+        },
+      ];
     });
   }
   /** Read-only profile lookup; uncertain/stale identities must not supply usage. */
@@ -343,6 +377,8 @@ export class AgentPool {
   ): Promise<Acquisition> {
     this.authorize(workspace);
     const p = this.profile(id);
+    if (!isProfileAllowedOnMachine(p, "local"))
+      throw new Error(`profile ${id} is not allowed on machine local`);
     const key = `${workspace}/${id}`;
     if (!this.members(workspace).includes(id))
       throw new Error("profile is not enabled for this Team");

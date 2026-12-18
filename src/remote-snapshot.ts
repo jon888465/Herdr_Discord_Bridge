@@ -5,7 +5,7 @@ import { randomBytes } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import type { AgentProfile } from "./agent-pool.js";
+import { isProfileAllowedOnMachine, type AgentProfile } from "./agent-pool.js";
 import { AGENT_ONLY_SHELL, doneAsReady, waitUntilReady } from "./agent-ready.js";
 import { REMOTE_CLEANUP_ITEMS } from "./card-events.js";
 import { assertFreshProfile } from "./card-role-assignment.js";
@@ -152,6 +152,8 @@ export async function startRemoteRole(
   } catch (error) {
     throw fail("profile 不可續接既有 session", error);
   }
+  if (!isProfileAllowedOnMachine(profile, id))
+    throw fail("profile 不可在這個 machine 使用", profile.id);
   const machine = deps.machine(id);
   const open = machine?.cardReview;
   if (!machine || !open?.kinds.includes(profile.kind)) throw fail("machine 未開放這個 agent 種類");
