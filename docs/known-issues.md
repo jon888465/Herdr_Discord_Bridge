@@ -1,5 +1,41 @@
 # Known Issues
 
+## ISSUE-295：遠端待清理佇列只在記憶體，bridge 重啟後重新連線不會自動清理
+
+更新日期：2026-12-18。狀態：**待調查**（已知限制在實機發生一次；未修正）。
+
+**使用者可見症狀：**2026-12-18 07:11（UTC）取消一個卡住的沙盒 task 時，卡片記下 `remote_cleanup_pending`（遠端 machine 的 workspace、directory）。07:12 為了套用 config 重啟 bridge；之後該 machine 兩次重新連線（07:13、07:31），該 workspace 與裡面的 pi 都沒有被清理，要主控 session 手動關閉。
+
+**預期行為：**記為 `cleanup_pending` 的遠端項目在 bridge 重啟後仍保留，machine 重新連線時照 ISSUE-287 的規則（依 ISSUE-286 核對身分）自動清理並寫流程紀錄。
+
+**已確認事實：**`src/remote-cleanup-queue.ts` 的佇列是 `new Map`，只存在執行中的 bridge 記憶體。ISSUE-287 的「重連收尾」已把這寫成限制（「重啟前未完成的項目須依原始待清理紀錄人工處理」），本 issue 是該限制實際造成的影響。**未確認：**取消 task（`team cancel`）產生的 `cleanup_pending` 在 bridge 未重啟時是否會進入佇列，沒有讀程式核對。
+
+**影響範圍：**任何在 `cleanup_pending` 之後、重新連線之前重啟 bridge 的情況（部署、改 config）都會留下遠端 workspace、checkout 與可能仍在跑的 Agent。12-17、12-18 先前的待清理紀錄也同樣殘留，當天一併由主控 session 經使用者同意後手動清除（11 個 checkout 目錄、1 個 workspace）。
+
+**修正範圍：**無。方向：佇列持久化到 state 目錄，或啟動時從卡片流程紀錄的 `remote_cleanup_pending`（尚無對應 `remote_cleanup_result`）重建。
+
+**測試命令與結果：**無（實機觀察）。
+
+**下一步：**由使用者決定是否開修正卡。
+
+## ISSUE-294：遠端 Agent 已啟動但第一個回合就報錯（例如 provider 未登入），bridge 沒有察覺、一直等回應
+
+更新日期：2026-12-18。狀態：**待調查**（觀察到一次；未修正）。
+
+**使用者可見症狀：**2026-12-18 沙盒卡的 verify 派到遠端 machine 的 pi（profile 指定的 provider 已登出）。pi 正常啟動，bridge 06:52（UTC）送出 prompt；pi 畫面顯示 `Error: No API key found for <provider>` 後回到 idle，prompt 沒有被執行。bridge 的 task 停在 `turn_dispatched`，10 分鐘後仍在等，由主控 session 以 `team cancel` 取消。
+
+**預期行為：**Agent 在回合開始就報錯、沒有產出報告時，bridge 能在合理時間內偵測（例如回到 idle 卻沒有報告結束標記），以明確原因判失敗，不必等到回合逾時。
+
+**已知事實：**ISSUE-288 的送出前守門通過（Agent 在、身分相符、idle），所以 prompt 照常送出；問題在送出之後。沒有核對這種情況下 bridge 最終會在多久後逾時，也沒有核對 pi 是否觸發 Stop hook。
+
+**當次處理：**使用者把遠端 pi 切到已登入的 provider；主控 session 經使用者同意，修改 config 的遠端 pi profile（改用已登入的 provider、模型 `gpt-6.1-sol`，不再使用已登出的 provider，修改前備份），重啟 bridge 後以 `card resume` 接續，之後正常完成。
+
+**修正範圍：**無。
+
+**測試命令與結果：**無（實機觀察）。
+
+**下一步：**讀回合等待與 Stop hook 處理，確認 pi 報錯時的事件；由使用者決定是否開修正卡。
+
 ## ISSUE-293：設計文件型的卡片在 PR review 不會收斂，reviewer 每輪都挖出新的設計細節
 
 更新日期：2026-12-18。狀態：**待調查**（觀察到一次；未修正）。
@@ -47,7 +83,7 @@
 
 ## ISSUE-290：卡片指定的遠端 machine 在開始前斷線時，網路恢復後仍要人工接續
 
-更新日期：2026-12-18。狀態：**已修正、待驗收**（`REQ-20261218-wait-remote-machine-reconnect`）。
+更新日期：2026-12-18。狀態：**已修正、待驗收**（`REQ-20261218-wait-remote-machine-reconnect`，PR #535；2026-12-18 已部署，實機驗收未執行）。
 
 **使用者可見症狀：**2026-12-17 沙盒卡的 verify 指定另一台遠端 machine；該 machine 斷線時 `card resume` 以「卡片角色指定無效：verify：machine 已斷線（…），不會 fallback 到本機，連線後再重試」拒絕。網路恢復、bridge 偵測到連線後，要人再下一次 `card resume` 才接續。autopick 撿卡時遇到同樣的拒絕，會把卡記進「這個 bridge 程序試過不再撿」，要重啟 bridge 才會再撿（ISSUE-287 當次的 283 卡）。
 
@@ -60,6 +96,8 @@
 **自動化驗證（2026-12-18，本機 macOS、Node v26.12.0）：**`npm run typecheck`、`npm run lint`（339 個 TypeScript 檔）、`npm run build`、`git diff --check` 通過。定向測試 `node --test dist/test/autopick.test.js dist/test/card-resume.test.js dist/test/card-notify.test.js` 共 113 項，113 通過、0 失敗、0 取消、0 略過，涵蓋等待通知、重連後撿卡、接續上限與逾時。
 
 **部署與驗收：**本輪工作樹修改與測試未部署，執行中的 bridge 未重啟，舊通知無法補送。下一步在沙盒以看板斷線與重連驗證 ready、接續、逾時及 Discord 通知。
+
+**合併與部署（2026-12-18）：**PR #535 合併（`a86d7e9`，PR review 第 1 輪 F1 修正後第 2 輪通過），部署前本機 `npm test` 3,002 項：3,001 通過、0 失敗、1 略過，以 `a86d7e9` 重啟；之後隨 PR B 改為 `cb04528`。**實機驗收尚未執行**：開始前斷線（先手動斷線再把卡設 ready、連回後自動撿卡）、手動 `card resume` 的提示、30 分鐘逾時與 Discord 通知都還沒測。當天另一個觀察：使用者在看板重新連線後立刻 `card resume` 仍被拒「machine 已斷線」，約一分鐘內 machine 狀態更新後重試成功；這是狀態更新的時間差，不是本 issue 的等待路徑。
 
 ## ISSUE-289：Agent profile 沒有限制可用的 machine，只能在本機跑的 profile 被派到遠端
 
@@ -114,7 +152,7 @@
 
 ## ISSUE-287：遠端 machine 跑長時間 verify 時連線中斷，task 判失敗，遠端 Agent 仍繼續執行
 
-更新日期：2026-12-18。狀態：**已修正、待驗收**（2026-12-17 以 main `887af8e` 部署，2026-12-18 隨 ISSUE-288 改為 `6b504c4`；部署前本機 `npm test` 2,961 項：2,960 通過、0 失敗、1 略過。2026-12-17／18 兩次沙盒實機驗收都沒走到中途斷線：第一次遠端 codex 額度用完（ISSUE-291），第二次遠端 pi 沒啟動、prompt 被貼進 shell（ISSUE-288）；中途斷線路徑尚未實機驗收）。
+更新日期：2026-12-18。狀態：**已驗收（網路中途斷線、執行中手動斷線各一個樣本，2026-12-18，bridge main `cb04528`，見下方「實機驗收」）**；期限用盡的失敗清理與重連後自動清理未實機驗收（後者見 ISSUE-295）。先前：已修正、待驗收（2026-12-17 以 main `887af8e` 部署，2026-12-18 隨 ISSUE-288 改為 `6b504c4`；兩次沙盒因 ISSUE-291、ISSUE-288 沒走到中途斷線）。
 
 **使用者可見症狀：**`REQ-20261217-issue282-loop-review-head` 第一輪 task 的 verify 派給另一台遠端 machine 的 codex。約 13 分鐘後 bridge 記下 verify assignment 失敗（`herdr agent.prompt socket closed before response`），task 以「one or more Assignments failed; synthesis is partial; no successful verification for the current version」結束，autopick 停下並通知。遠端的 verify Agent 沒有收到停止，仍在跑完整 `npm test`（第一次預設平行數有 16 項逾時失敗，Agent 自行把平行數降到 3 重跑），結果不會被採用。同時 autopick 改撿下一張 ready 卡，因同一台 machine 當下判定斷線，以「卡片角色指定無效：verify：machine 已斷線」拒絕；依「同一個 bridge 程序試過的卡不重試」，該卡要等重啟後才會再被撿。
 
@@ -150,6 +188,14 @@
 **本輪自動化驗證（2026-12-18，本機 macOS，Node v26.12.0）：**`npm run typecheck`、`npm run lint`（341 個 TypeScript 檔）、`npm run build` 均通過。`node --test dist/test/{team-turn,remote-cleanup-queue,card-events,remote-checkout,remote-snapshot,team-orchestration,machines,card-fix-remote}.test.js` 共 285 項，285 通過、0 失敗、0 取消、0 略過。 `HDB_TEST_CONCURRENCY=6 npm test` 共 3,013 項，3,012 通過、0 失敗、0 取消、1 略過。`git diff --check` 通過。
 
 **本輪待驗收：**原始碼與本機 build 已完成。尚未部署或重啟執行中的 bridge，Discord／Herdr／CLI 實機驗收尚未執行，舊通知無法補送。部署後以沙盒卡驗證兩條路徑：期限內手動重連後讀取原回合報告，以及期限用盡後手動重連，確認正確 workspace 與 checkout 結清並寫入流程紀錄。
+
+**部署（2026-12-18）：**PR B（#538）合併後以 main `cb04528` 重啟 bridge（部署前本機 `npm test` 3,013 項：3,012 通過、0 失敗、1 略過；active-streams 為 0、沒有進行中的 task）。之後為改用已登入的遠端 pi provider 修改使用者 config，再重啟一次（程式版本不變）。
+
+**實機驗收（2026-12-18，本機 macOS，bridge main `cb04528`，沙盒卡 `REQ-20261217-s287-remote-disconnect`，task `task-856f930b…`，verify 為遠端 machine 的 pi、第一條指令 `sleep 360`）：**
+- **網路中途斷線：通過。**07:16:33（UTC）verify prompt 送達，遠端開始 `sleep 360`。使用者在遠端停用 VPN 連線 90 秒；07:20:49 bridge 記該 machine `unreachable`，hook tunnel 逾時後每秒重試；斷線期間遠端 `sleep` 跑完、三項檢查 exit 0；07:23:24 machine 回到 `connected`（斷線約 2 分 35 秒，在 3 分鐘期限內）；07:23:49 同一回合 `turn_settled`、verify assignment `completed`。console 對該遠端 pane 只有一次 `agent.prompt`，task 只有一筆 `turn_dispatched`。
+- **執行中手動斷線：通過。**同一 task 的 Lead 另派第二次 verify（07:26:52 送達、遠端再跑 `sleep 360`）。使用者約 07:29:55 以 Card 看板手動斷線（`machine-disconnected.json` 記下該 machine），07:31:06 以看板重新連線；期間 task 維持 `turn_dispatched`、沒有判失敗，bridge 沒有自行解除斷線。07:33:42 同一回合 `turn_settled`、assignment `completed`；對該遠端 pane 只有一次 `agent.prompt`。task 07:34:21 完成，沙盒 PR 自動 merge。
+- **重連後自動清理：未驗到。**當天 07:11 的 `remote_cleanup_pending`（取消卡住 task 留下的遠端 workspace，見 ISSUE-294）在 07:12 重啟 bridge 後遺失於記憶體佇列，之後兩次重新連線都沒有清理（新增 ISSUE-295）。兩個 verify 的遠端 workspace 完成後都有正常關閉。殘留 workspace 與 12-17／12-18 先前留下的 11 個 checkout 目錄由主控 session 經使用者同意後手動清除。
+- **未驗證：**期限用盡仍未重連的失敗與清理路徑；重連後自動清理（bridge 未重啟的情況）。
 
 ## ISSUE-286：workspace id 重用可能影響 team cancel、Team 路由與遠端 review 清理
 
