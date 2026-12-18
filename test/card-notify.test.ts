@@ -590,3 +590,26 @@ test("ISSUE-287: failed remote disconnect notices include manual cleanup when pe
     "遠端連線中斷，遠端 workspace 請人工清理（cleanup_pending）",
   );
 });
+
+test("machine waiting is progress and machine wait expiry remains actionable", async (t) => {
+  const { machineWaitExpiredEvent } = await import("../src/autopick.js");
+  const { store, deps, agent } = setup(t, "agent:w4:p2:term:codex");
+  const time = deps.now();
+  const wait = {
+    event: "machine_waiting", eventId: "wait-pod", time,
+    machine: "pod", mode: "resume", timeoutMinutes: 30,
+  } as const;
+  const expired = machineWaitExpiredEvent("pod", 30 * 60_000, time, "expired-pod");
+  const waiting = buildLogEntry(wait);
+  const failed = buildLogEntry(expired);
+  assert.ok(waiting.ok && failed.ok);
+  assert.equal(notificationReason(waiting.entry), "等待遠端 machine pod 重新連線（自動接續，上限 30 分鐘），連回後自動處理");
+  assert.equal(notificationReason(failed.entry), "等待遠端 machine pod 重新連線逾時（已等 30 分鐘），請連線後人工處理");
+  assert.equal(notificationReason({ ...waiting.entry, text: "untrusted payload" }), "等待遠端 machine 重新連線，連回後自動處理");
+  assert.equal(notificationReason({ ...failed.entry, text: "machine_wait_expired；untrusted payload" }), "等待遠端 machine 重新連線逾時，請連線後人工處理");
+  assert.ok(store.recordEvent(id, wait).ok);
+  assert.ok(store.recordEvent(id, expired).ok);
+  await createCardNotifier({ ...deps, now: () => "2026-11-07T01:00:00Z" }).tick();
+  assert.equal(agent.length, 1);
+  assert.match(agent[0]?.[1] ?? "", /請連線後人工處理/);
+});

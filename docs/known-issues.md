@@ -24,13 +24,19 @@
 
 ## ISSUE-290：卡片指定的遠端 machine 在開始前斷線時，網路恢復後仍要人工接續
 
-更新日期：2026-12-18。狀態：**待調查**（觀察到一次；需求卡 `REQ-20261218-wait-remote-machine-reconnect` 已開，draft）。
+更新日期：2026-12-18。狀態：**已修正、待驗收**（`REQ-20261218-wait-remote-machine-reconnect`）。
 
 **使用者可見症狀：**2026-12-17 沙盒卡的 verify 指定另一台遠端 machine；該 machine 斷線時 `card resume` 以「卡片角色指定無效：verify：machine 已斷線（…），不會 fallback 到本機，連線後再重試」拒絕。網路恢復、bridge 偵測到連線後，要人再下一次 `card resume` 才接續。autopick 撿卡時遇到同樣的拒絕，會把卡記進「這個 bridge 程序試過不再撿」，要重啟 bridge 才會再撿（ISSUE-287 當次的 283 卡）。
 
-**預期行為（使用者 2026-12-17 決定做法 1）：**等 machine 連回來就自動撿卡或接續，不換 Agent、不 fallback 到本機；等待有上限，超過才通知。
+**預期行為（使用者 2026-12-17 決定做法 1）：**等 machine 連回來就自動撿卡或接續，不換 Agent、不 fallback 到本機；開始等待時通知一次，逾時另發人工處理通知。
 
-**已確認的程式行為：**拒絕來自 `src/card-role-assignment.ts` 約第 242 行與 `src/card-lead.ts` 約第 98 行；autopick 的 `attempted` 集合在 `src/autopick.ts` 約第 417 行。**修正範圍：**無（見需求卡）。
+**已確認根因：**Lead 與角色預檢的斷線錯誤未區分可恢復的等待與一般拒絕。派工階段遇到斷線會留在 autopick 的 `attempted` 集合，手動接續沒有排隊入口，自動接續預先寫入嘗試紀錄。
+
+**修正範圍（2026-12-18）：**ready 卡及符合自動接續資格的卡在開始前首次遇到斷線（含使用者手動斷線）時排隊，寫一筆 `machine_waiting`，同程序使用同一個 30 分鐘期限。等待釋放執行位置，連回後依原指派撿卡或接續，逾時以 `machine_wait_expired` 通知並停止自動嘗試。自動接續在預檢斷線時保留原本的嘗試額度。
+
+**自動化驗證（2026-12-18，本機 macOS、Node v26.12.0）：**`npm run typecheck`、`npm run lint`（339 個 TypeScript 檔）、`npm run build`、`git diff --check` 通過。定向測試 `node --test dist/test/autopick.test.js dist/test/card-resume.test.js dist/test/card-notify.test.js` 共 113 項，113 通過、0 失敗、0 取消、0 略過，涵蓋等待通知、重連後撿卡、接續上限與逾時。
+
+**部署與驗收：**本輪工作樹修改與測試未部署，執行中的 bridge 未重啟，舊通知無法補送。下一步在沙盒以看板斷線與重連驗證 ready、接續、逾時及 Discord 通知。
 
 ## ISSUE-289：Agent profile 沒有限制可用的 machine，只能在本機跑的 profile 被派到遠端
 

@@ -18,7 +18,7 @@ import { autopickFor, levelFor, type LoadedPolicy, type Policy, type PolicyLevel
 import type { AgentStartPort } from "./agent-start.js";
 import { startAgentInPane } from "./agent-start.js";
 import type { CardAssignment } from "./card-assignments.js";
-import { continueAfterCodingTask, type AutopickReport, type AutopickSteps } from "./autopick.js";
+import { continueAfterCodingTask, disconnectedMachineFromReason, type AutopickReport, type AutopickSteps } from "./autopick.js";
 import type { TeamTaskEngine } from "./team-task-engine.js";
 
 export { continueAfterCodingTask };
@@ -408,37 +408,45 @@ export interface PickAutoResumeInput {
   maxAttempts?: number;
 }
 
+export function resolveAutoResumeJob(
+  card: Card,
+  input: Omit<PickAutoResumeInput, "cards" | "skip">,
+): AutoResumeJob | undefined {
+  if (input.policy.autoResume === false || card.status !== "in_progress" ||
+      card.mode === "readonly" || input.isBusy?.(card.id)) return undefined;
+  const max = input.maxAttempts ?? AUTO_RESUME_MAX_ATTEMPTS;
+  const lastId = card.tasks?.at(-1);
+  if (!lastId) return undefined;
+  const task = input.task(lastId);
+  if (!(task && task.codingMode && task.state === "blocked" && Boolean(task.recovery))) return undefined;
+  const worktree = input.worktree(card.id);
+  if (!worktree) return undefined;
+  try {
+    if (directoryMissing(worktree.path)) return undefined;
+  } catch {
+    return undefined;
+  }
+  const project = projectName("local", path.basename(worktree.repoPath));
+  if (!project || !autopickFor(input.policy, project)) return undefined;
+  const entries = input.entries(card.id);
+  if (!entries || !wasAutopickTask(entries, lastId) || autoResumeCount(entries) >= max) return undefined;
+  return { card, project, repoPath: worktree.repoPath, level: levelFor(input.policy, project), fromTaskId: lastId };
+}
+
 export function pickAutoResumeCandidate(input: PickAutoResumeInput): AutoResumeJob | undefined {
   if (input.policy.autoResume === false) return undefined;
-  const max = input.maxAttempts ?? AUTO_RESUME_MAX_ATTEMPTS;
   const candidates = input.cards
-    .filter(
-      (card) =>
-        card.status === "in_progress" && card.mode !== "readonly" && !input.skip.has(card.id) && !input.isBusy?.(card.id),
-    )
+    .filter((card) => !input.skip.has(card.id))
     .sort((a, b) => (a.created === b.created ? a.id.localeCompare(b.id) : a.created < b.created ? -1 : 1));
   for (const card of candidates) {
-    const lastId = card.tasks?.at(-1);
-    if (!lastId) continue;
-    const task = input.task(lastId);
-    if (!(task && task.codingMode && task.state === "blocked" && Boolean(task.recovery))) continue;
-    const worktree = input.worktree(card.id);
-    if (!worktree) continue;
-    try {
-      if (directoryMissing(worktree.path)) continue;
-    } catch {
-      continue;
-    }
-    const project = projectName("local", path.basename(worktree.repoPath));
-    if (!project || !autopickFor(input.policy, project)) continue;
-    const entries = input.entries(card.id);
-    if (!entries || !wasAutopickTask(entries, lastId) || autoResumeCount(entries) >= max) continue;
-    return { card, project, repoPath: worktree.repoPath, level: levelFor(input.policy, project), fromTaskId: lastId };
+    const job = resolveAutoResumeJob(card, input);
+    if (job) return job;
   }
   return undefined;
 }
 
 export interface AutoResumeIo {
+  preflight?(job: AutoResumeJob): void;
   recordAutoResumed(job: AutoResumeJob): boolean;
   resume(job: AutoResumeJob): Promise<unknown>;
   steps: AutopickSteps;
@@ -455,6 +463,18 @@ export async function runAutoResume(job: AutoResumeJob, io: AutoResumeIo): Promi
     reason,
     log: [],
   });
+  const resumeFailure = (error: unknown): AutopickReport => {
+    const disconnectedMachine = disconnectedMachineFromReason(error);
+    return {
+      ...failed(`自動接續失敗：${error instanceof Error ? error.message : String(error)}`),
+      ...(disconnectedMachine ? { disconnectedMachine } : {}),
+    };
+  };
+  try {
+    io.preflight?.(job);
+  } catch (error) {
+    return resumeFailure(error);
+  }
   let recorded = false;
   try {
     recorded = io.recordAutoResumed(job);
@@ -466,7 +486,7 @@ export async function runAutoResume(job: AutoResumeJob, io: AutoResumeIo): Promi
   try {
     await io.resume(job);
   } catch (error) {
-    return failed(`自動接續失敗：${error instanceof Error ? error.message : String(error)}`);
+    return resumeFailure(error);
   }
   log.push("resume");
   return continueAfterCodingTask(job, io.steps, undefined, log);

@@ -5,6 +5,8 @@ import os from "node:os";
 import path from "node:path";
 import {
   createAutopicker,
+  MACHINE_WAIT_TIMEOUT_MS,
+  machineWaitExpiredEvent,
   leadRejection,
   loopStopReason,
   NOT_STARTED,
@@ -702,4 +704,99 @@ test("a task that fails to start is reported at assign", async () => {
   assert.doesNotMatch(report.reason ?? "", /找不到這張卡的 task/);
   const ok = await runAutopick(job("L1"), fakeSteps({ command: async (text) => `已指派 ${text}` }).steps);
   assert.deepEqual([ok.outcome, ok.log], ["reached", ["lead", "assign", "task", "card_done", "commit", "pr"]]);
+});
+
+test("a ready card waits for its remote Lead while another card runs", async () => {
+  const remote = card("REQ-remote", {
+    mode: "readonly", lead: "codex", leadSpec: { agent: "codex", machine: "pod" },
+  });
+  const local = card("REQ-local");
+  let now = 0;
+  let disconnected = true;
+  let cards = [remote];
+  let finish!: () => void;
+  const runningTask = new Promise<void>((resolve) => { finish = resolve; });
+  const waits: string[] = [];
+  const starts: string[][] = [];
+  const fixture = fakeSteps({
+    startLead: async (job) => {
+      starts.push([job.card.id, job.lead, job.leadSpec?.machine ?? "local"]);
+      return { close: async () => {} };
+    },
+    waitTask: async (id) => {
+      if (id === local.id) await runningTask;
+      return { completed: true, detail: "" };
+    },
+  });
+  const picker = createAutopicker({
+    policy: () => loaded(policyFor("L0", "codex, claude")),
+    now: () => now,
+    readyCards: () => cards,
+    isMachineDisconnected: () => disconnected,
+    roleGate: (_card, lead) => lead?.machine === "pod" && disconnected ? "machine 已斷線（pod）" : undefined,
+    steps: fixture.steps,
+    onMachineWait: (_card, info) => waits.push(info.machine),
+    onMachineWaitExpired: () => assert.fail("reconnect must be checked before expiry"),
+    onRejected: () => assert.fail("disconnect uses the wait queue"),
+    onReport: () => {},
+  });
+  assert.equal(picker.tick(), undefined);
+  assert.equal(picker.tick(), undefined);
+  cards = [remote, local];
+  const first = picker.tick();
+  assert.ok(first);
+  disconnected = false;
+  now = MACHINE_WAIT_TIMEOUT_MS;
+  assert.equal(picker.tick(), undefined);
+  await Promise.resolve();
+  assert.deepEqual(starts, [[local.id, "codex", "local"]]);
+  finish();
+  await first;
+  await picker.tick();
+  assert.deepEqual(starts, [[local.id, "codex", "local"], [remote.id, "codex", "pod"]]);
+  assert.deepEqual(waits, ["pod"]);
+  assert.equal(picker.tick(), undefined);
+});
+
+test("a late assign rejection keeps the first wait deadline across machines", async () => {
+  const ready = card("REQ-remote");
+  let machine = "pod";
+  let now = 0;
+  const offline = new Set(["pod", "m1"]);
+  const waits: string[] = [];
+  const expired: ReturnType<typeof machineWaitExpiredEvent>[] = [];
+  let assigns = 0;
+  const fixture = fakeSteps({
+    command: async () => {
+      assigns++;
+      machine = "m1";
+      throw new Error("machine 已斷線（m1）");
+    },
+  });
+  const picker = createAutopicker({
+    policy: () => loaded(policyFor("L0")),
+    readyCards: () => [ready],
+    now: () => now,
+    isMachineDisconnected: (id) => offline.has(id),
+    roleGate: () => offline.has(machine) ? `machine 已斷線（${machine}）` : undefined,
+    steps: fixture.steps,
+    onMachineWait: (_card, info) => waits.push(info.machine),
+    onMachineWaitExpired: (_card, info) => expired.push(machineWaitExpiredEvent(info.machine, info.waitedMs, "2026-12-18T00:00:00Z", "expired")),
+    onReport: () => {},
+  });
+  picker.tick();
+  now = MACHINE_WAIT_TIMEOUT_MS - 60_000;
+  offline.delete("pod");
+  await picker.tick();
+  now = MACHINE_WAIT_TIMEOUT_MS;
+  picker.tick();
+  offline.clear();
+  assert.equal(picker.tick(), undefined);
+  assert.equal(assigns, 1);
+  assert.deepEqual(waits, ["pod"]);
+  assert.deepEqual(expired, [{
+    event: "failed", code: "machine_wait_expired",
+    reason: "等待遠端 machine m1 重新連線逾時（已等 30 分鐘）",
+    time: "2026-12-18T00:00:00Z", eventId: "expired",
+  }]);
 });

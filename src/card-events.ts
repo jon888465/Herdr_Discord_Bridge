@@ -139,6 +139,7 @@ export type CardEvent = { time: string; eventId: string } & (
       paneId: string;
       key: string;
     }
+  | { event: "machine_waiting"; machine: string; timeoutMinutes: number; mode: "pick" | "resume" }
   | { event: "cleanup_pending"; reason: (typeof CLEANUP_PENDING)[number] }
   | {
       /**
@@ -580,6 +581,17 @@ function render(fields: Fields): { text: string; suspicious: boolean } {
       const kind = text(fields, "replacementAgent", AGENT, "agent kind");
       return {
         text: `額度低於門檻，改派：${original} → ${next}/${kind}${model("replacementModel")}（最低剩 ${percent("replacementRemainingPercent")}%）`,
+        suspicious: false,
+      };
+    }
+    case "machine_waiting": {
+      const machine = text(fields, "machine", MACHINE, "machine id");
+      const mode = oneOf(fields, "mode", ["pick", "resume"] as const);
+      const minutes = fields.timeoutMinutes;
+      if (typeof minutes !== "number" || !Number.isSafeInteger(minutes) || minutes < 1)
+        bad("timeoutMinutes", "positive integer");
+      return {
+        text: `等待遠端 machine ${machine} 重新連線（${mode === "resume" ? "自動接續" : "自動撿卡"}，上限 ${minutes} 分鐘）`,
         suspicious: false,
       };
     }

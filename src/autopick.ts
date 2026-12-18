@@ -25,6 +25,26 @@ import {
   type PolicyLevel,
 } from "./policy.js";
 
+export const MACHINE_WAIT_TIMEOUT_MS = 30 * 60 * 1000;
+export const MACHINE_WAIT_EXPIRED_CODE = "machine_wait_expired";
+
+export function disconnectedMachineFromReason(reason: unknown): string | undefined {
+  const message = reason instanceof Error ? reason.message : reason;
+  return typeof message === "string"
+    ? /machine 已斷線（([A-Za-z][A-Za-z0-9_-]{0,31})）/.exec(message)?.[1]
+    : undefined;
+}
+
+export function machineWaitExpiredEvent(machine: string, waitedMs: number, time: string, eventId: string): CardEvent {
+  return {
+    event: "failed",
+    code: MACHINE_WAIT_EXPIRED_CODE,
+    reason: `等待遠端 machine ${machine} 重新連線逾時（已等 ${Math.max(1, Math.round(waitedMs / 60_000))} 分鐘）`,
+    time,
+    eventId,
+  };
+}
+
 export interface AutopickJob {
   card: Card;
   project: string;
@@ -169,6 +189,7 @@ export interface AutopickReport {
   outcome: "reached" | "stopped" | "failed";
   lastStep: AutopickStep;
   reason?: string;
+  disconnectedMachine?: string;
   quotaBlocked?: true;
   log: string[];
 }
@@ -257,14 +278,14 @@ export async function runAutopick(
     ...(reason ? { reason } : {}),
     log,
   });
-  const fail = (step: AutopickStep, error: unknown) => ({
-    ...report(
-      "failed",
-      step,
-      error instanceof Error ? error.message : String(error),
-    ),
-    ...(error instanceof QuotaBlockedError ? { quotaBlocked: true as const } : {}),
-  });
+  const fail = (step: "lead" | "assign", error: unknown): AutopickReport => {
+    const disconnectedMachine = disconnectedMachineFromReason(error);
+    return {
+      ...report("failed", step, error instanceof Error ? error.message : String(error)),
+      ...(error instanceof QuotaBlockedError ? { quotaBlocked: true as const } : {}),
+      ...(disconnectedMachine ? { disconnectedMachine } : {}),
+    };
+  };
 
   let lead: LeadHandle;
   let leadStarted = false;
@@ -284,7 +305,6 @@ export async function runAutopick(
     return reply;
   };
 
-  let step: AutopickStep = "assign";
   try {
     // ISSUE-142：回覆含本機路徑，只回報固定摘要。
     const readonly = job.card.mode === "readonly";
@@ -298,7 +318,7 @@ export async function runAutopick(
     }
   } catch (error) {
     await cleanup(mappedReason(error instanceof Error ? error.message : String(error)));
-    return fail(step, error);
+    return fail("assign", error);
   }
   return continueAfterCodingTask(job, steps, lead, log);
 }
@@ -387,7 +407,14 @@ export async function continueAfterCodingTask(
   }
 }
 
+type MachineWait = { card: Card; mode: "pick" | "resume"; machine: string; since: number; notified: boolean };
+
 export interface AutopickerDeps {
+  now?: () => number;
+  machineWaitTimeoutMs?: number;
+  isMachineDisconnected?: (machineId: string) => boolean;
+  onMachineWait?: (card: Card, info: { machine: string; mode: MachineWait["mode"]; timeoutMinutes: number }) => unknown;
+  onMachineWaitExpired?: (card: Card, info: { machine: string; mode: MachineWait["mode"]; waitedMs: number }) => unknown;
   onPicked?(job: AutopickJob): void | Promise<void>;
   policy(): LoadedPolicy;
   readyCards(): Card[];
@@ -404,6 +431,8 @@ export interface AutopickerDeps {
   onRejected?(card: Card, reason: string): unknown;
   /** 重啟後自動接續中斷的 autopick 卡；與撿卡共用同一個單卡佇列。 */
   autoResume?: {
+    roleGate?: (card: Card) => string | undefined;
+    canWait?: (policy: Policy, cardId: string) => boolean;
     pick(policy: Policy, skip: ReadonlySet<string>): AutoResumeJob | undefined;
     run(job: AutoResumeJob): Promise<AutopickReport>;
   };
@@ -418,64 +447,138 @@ export function createAutopicker(deps: AutopickerDeps) {
   const quotaBlocked = new Set<string>();
   const rejected = new Set<string>();
   const resumeAttempted = new Set<string>();
+  const machineBlocked = new Map<string, MachineWait>();
+  const waitStartedAt = new Map<string, number>();
+  const waitNotified = new Set<string>();
+  const machineWaitExpired = new Set<string>();
+  const now = deps.now ?? Date.now;
+  const timeoutMs = deps.machineWaitTimeoutMs ?? MACHINE_WAIT_TIMEOUT_MS;
   let running: Promise<void> | undefined;
+
+  const clearWait = (id: string) => {
+    machineBlocked.delete(id);
+    waitStartedAt.delete(id);
+    waitNotified.delete(id);
+  };
+  const expire = ({ card, machine, mode }: MachineWait, waitedMs: number) => {
+    clearWait(card.id);
+    machineWaitExpired.add(card.id);
+    (mode === "pick" ? attempted : resumeAttempted).add(card.id);
+    deps.onMachineWaitExpired?.(card, { machine, mode, waitedMs });
+  };
+  const enqueue = (card: Card, machine: string, mode: MachineWait["mode"], notify = true) => {
+    const time = now();
+    const since = waitStartedAt.get(card.id) ?? time;
+    const entry = { card, machine, mode, since, notified: waitNotified.has(card.id) };
+    if (time - since >= timeoutMs && deps.isMachineDisconnected?.(machine) !== false) {
+      expire(entry, time - since);
+      return false;
+    }
+    waitStartedAt.set(card.id, since);
+    machineBlocked.set(card.id, entry);
+    if (notify && !entry.notified && deps.onMachineWait?.(card, {
+      machine, mode, timeoutMinutes: Math.max(1, Math.round(timeoutMs / 60_000)),
+    }) !== false) {
+      entry.notified = true;
+      waitNotified.add(card.id);
+    }
+    return true;
+  };
+  const skipWaiting = (tried: Set<string>, mode: MachineWait["mode"]) => new Set([
+    ...tried, ...machineWaitExpired,
+    ...[...machineBlocked.values()].filter((entry) => entry.mode === mode).map((entry) => entry.card.id),
+  ]);
   return {
     get busy(): boolean {
       return running !== undefined;
+    },
+    waitForMachineResume(card: Card, machine: string, options?: { notify?: boolean }): boolean {
+      if (machineWaitExpired.has(card.id) || resumeAttempted.has(card.id)) return false;
+      return enqueue(card, machine, "resume", options?.notify);
     },
     tick(): Promise<void> | undefined {
       if (running) return undefined;
       const loaded = deps.policy();
       if (loaded.status !== "loaded") return undefined;
       const cards = deps.readyCards();
-      for (const card of cards) {
-        if (card.quota === "ignore" && quotaBlocked.delete(card.id))
-          attempted.delete(card.id);
-      }
       const cardDefaults = deps.defaults?.defaultLead
         ? { leadKind: deps.defaults.defaultLead.agent, lead: deps.defaults.defaultLead }
         : undefined;
-      for (const card of cards) {
-        const picked = eligibleAutopickProject(loaded.policy, card);
-        if (!picked) continue;
-        const effective = effectiveCardLead(
-          card,
-          picked.lead,
-          cardDefaults,
-          deps.defaults?.profiles ?? [],
-        );
-        const reason =
-          leadRejection(
-            loaded.policy,
-            card,
-            deps.leadGate,
-            deps.defaults?.defaultLead?.agent,
-          ) ?? deps.roleGate?.(card, effective.spec);
-        // 以卡片加原因當 key：政策每次掃描都重讀，原因換了要重新通報。
-        const key = `${card.id}\n${reason}`;
-        if (reason && !rejected.has(key)) {
-          if (deps.onRejected?.(card, reason) !== false) rejected.add(key);
+      const ready = new Map(cards.filter((card) => eligibleAutopickProject(loaded.policy, card)).map((card) => [card.id, card]));
+      const rejection = (card: Card) => {
+        const picked = eligibleAutopickProject(loaded.policy, card)!;
+        const effective = effectiveCardLead(card, picked.lead, cardDefaults, deps.defaults?.profiles ?? []);
+        return leadRejection(loaded.policy, card, deps.leadGate, deps.defaults?.defaultLead?.agent)
+          ?? deps.roleGate?.(card, effective.spec);
+      };
+      for (const [id, entry] of machineBlocked) {
+        const card = entry.mode === "pick" ? ready.get(id) : entry.card;
+        if (!card || (entry.mode === "resume" && deps.autoResume?.canWait?.(loaded.policy, id) === false)) {
+          clearWait(id);
+          continue;
         }
+        const reason = entry.mode === "pick" ? rejection(card) : deps.autoResume?.roleGate?.(card);
+        const disconnected = deps.isMachineDisconnected?.(entry.machine)
+          ?? (reason ? disconnectedMachineFromReason(reason) === entry.machine
+            : entry.mode === "pick" ? !deps.roleGate : !deps.autoResume?.roleGate);
+        if (!disconnected || (reason && disconnectedMachineFromReason(reason) !== entry.machine)) {
+          machineBlocked.delete(id);
+          continue;
+        }
+        const waitedMs = now() - entry.since;
+        if (waitedMs >= timeoutMs) expire(entry, waitedMs);
+        else if (!entry.notified) enqueue(card, entry.machine, entry.mode);
       }
-      const resume = deps.autoResume?.pick(loaded.policy, resumeAttempted);
-      if (resume) {
-        resumeAttempted.add(resume.card.id);
-        const resumeRun = deps.autoResume!.run;
-        running = (async () => {
-          try {
-            await deps.onReport(await resumeRun(resume));
-          } catch (error) {
-            deps.onError?.(error);
-          } finally {
-            running = undefined;
+      for (const card of cards) {
+        if (card.quota === "ignore" && quotaBlocked.delete(card.id)) attempted.delete(card.id);
+      }
+      for (const card of ready.values()) {
+        if (machineWaitExpired.has(card.id)) continue;
+        const reason = rejection(card);
+        const machine = disconnectedMachineFromReason(reason);
+        if (machine) {
+          if (!attempted.has(card.id) && !machineBlocked.has(card.id)) enqueue(card, machine, "pick");
+          continue;
+        }
+        if (!reason) continue;
+        clearWait(card.id);
+        const key = `${card.id}\n${reason}`;
+        if (!rejected.has(key) && deps.onRejected?.(card, reason) !== false) rejected.add(key);
+      }
+      const autoResume = deps.autoResume;
+      if (autoResume) {
+        const skip = skipWaiting(resumeAttempted, "resume");
+        for (let resume = autoResume.pick(loaded.policy, skip); resume; resume = autoResume.pick(loaded.policy, skip)) {
+          const candidate = resume;
+          const { card } = candidate;
+          const machine = disconnectedMachineFromReason(autoResume.roleGate?.(card));
+          if (machine) {
+            enqueue(card, machine, "resume");
+            skip.add(card.id);
+            continue;
           }
-        })();
-        return running;
+          resumeAttempted.add(card.id);
+          running = (async () => {
+            try {
+              const report = await autoResume.run(candidate);
+              if (report.disconnectedMachine) {
+                resumeAttempted.delete(card.id);
+                enqueue(card, report.disconnectedMachine, "resume");
+              } else clearWait(card.id);
+              await deps.onReport(report);
+            } catch (error) {
+              deps.onError?.(error);
+            } finally {
+              running = undefined;
+            }
+          })();
+          return running;
+        }
       }
       const job = pickNext(
         loaded.policy,
         cards,
-        attempted,
+        skipWaiting(attempted, "pick"),
         deps.leadGate,
         deps.roleGate,
         deps.defaults,
@@ -490,6 +593,10 @@ export function createAutopicker(deps: AutopickerDeps) {
             /* notification failure cannot stop work */
           }
           const report = await runAutopick(job, deps.steps);
+          if (report.disconnectedMachine) {
+            attempted.delete(job.card.id);
+            enqueue(job.card, report.disconnectedMachine, "pick");
+          } else clearWait(job.card.id);
           if (report.quotaBlocked) quotaBlocked.add(job.card.id);
           await deps.onReport(report);
         } catch (error) {
