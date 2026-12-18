@@ -141,7 +141,15 @@
 
 **未驗證與下一步：**部署、重啟與實機驗收尚未執行，處理中的 bridge 仍使用原版本，舊通知無法補送。部署後用專用遠端 verify workspace 驗證短暫斷線後只送一次 prompt 並取回同一份報告。再驗證斷線耗盡期限時可達便關閉正確 workspace 並停止程序，不可達時會保留目錄且在 Discord／卡片流程帳本提示人工清理。
 
-**第三次沙盒驗收（2026-12-18，bridge main `6b504c4`）：未走到網路中途斷線。**verify 改為遠端 machine 的 pi（明確指定模型 `gpt-6-sol`），pi 正常啟動並執行 `sleep 360`。使用者在執行中以 Card 看板的 machine「斷線」按鈕斷開該 machine（`machine-disconnected.json` 記下該 machine），bridge 依手動斷線規則立即拒絕請求，verify 在數秒內以「machine 已斷線」失敗，沒有進入 3 分鐘重連等待；`isRemoteDisconnectError` 刻意不把手動斷線當成可重試的斷線，行為符合目前設計。該 task 的遠端 workspace 記為 `cleanup_pending`；使用者重新連線後 bridge 沒有自動清理，由主控 session 手動關閉（裡面的 pi 已是 done）。網路中途斷線（例如在遠端停用 VPN 連線）仍待實機驗收。
+**第三次沙盒驗收（2026-12-18，bridge main `6b504c4`）：未走到網路中途斷線。**verify 改為遠端 machine 的 pi（明確指定模型 `gpt-6-sol`），pi 正常啟動並執行 `sleep 360`。使用者在執行中以 Card 看板的 machine「斷線」按鈕斷開該 machine（`machine-disconnected.json` 記下該 machine），bridge 依手動斷線規則立即拒絕請求，verify 在數秒內以「machine 已斷線」失敗，沒有進入 3 分鐘重連等待；`isRemoteDisconnectError` 刻意不把手動斷線當成可重試的斷線，行為符合當時設計。該 task 的遠端 workspace 記為 `cleanup_pending`；使用者重新連線後 bridge 沒有自動清理，由主控 session 手動關閉（裡面的 pi 已是 done）。網路中途斷線（例如在遠端停用 VPN 連線）仍待實機驗收。
+
+**手動斷線與重連清理修正（2026-12-18，REQ-20261218-manual-disconnect-wait）：**在第三次沙盒的已送達情境，手動斷線現在沿用既有重連期限。使用者在期限內重新連線後，bridge 重驗 Agent 身分、讀取同一回合的報告，prompt 只送一次。bridge 不會自行呼叫 `connectMachine`。期限用盡仍未重連時，回合以 `RemoteTurnDisconnectError` 結束，清理未完成項目記為 `cleanup_pending`。
+
+**重連收尾（2026-12-18）：**手動重連探測或網路恢復後自動重試待清理項目。已知 workspace id 時依 ISSUE-286 核對 label／checkout 路徑，身分不符即保留紀錄與現場、停止自動重試。workspace 確認關閉後才移除待處理的 trust／checkout。blocked、timeout、uncertain 的保留現場不加入佇列。有對應卡片時，流程紀錄新增 `remote_cleanup_result`，記錄完成、部分完成或身分不符，只帶 machine 與固定清理項目標籤。佇列僅保存在執行中的 bridge 記憶體，重啟前未完成的項目須依原始待清理紀錄人工處理。
+
+**本輪自動化驗證（2026-12-18，本機 macOS，Node v26.12.0）：**`npm run typecheck`、`npm run lint`（341 個 TypeScript 檔）、`npm run build` 均通過。`node --test dist/test/{team-turn,remote-cleanup-queue,card-events,remote-checkout,remote-snapshot,team-orchestration,machines,card-fix-remote}.test.js` 共 285 項，285 通過、0 失敗、0 取消、0 略過。 `HDB_TEST_CONCURRENCY=6 npm test` 共 3,013 項，3,012 通過、0 失敗、0 取消、1 略過。`git diff --check` 通過。
+
+**本輪待驗收：**原始碼與本機 build 已完成。尚未部署或重啟執行中的 bridge，Discord／Herdr／CLI 實機驗收尚未執行，舊通知無法補送。部署後以沙盒卡驗證兩條路徑：期限內手動重連後讀取原回合報告，以及期限用盡後手動重連，確認正確 workspace 與 checkout 結清並寫入流程紀錄。
 
 ## ISSUE-286：workspace id 重用可能影響 team cancel、Team 路由與遠端 review 清理
 

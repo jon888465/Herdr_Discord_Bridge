@@ -2098,12 +2098,12 @@ test("ISSUE-287: classifies transient socket errors and excludes explicit stops"
     true,
   );
   assert.equal(isRemoteDisconnectError(new Error("socket hang up")), true);
+  assert.equal(isRemoteDisconnectError(new Error("machine 已斷線（pod）")), true);
   for (const error of [
     undefined,
     "socket closed",
     { code: "ECONNRESET" },
     new HerdrError("agent.wait", "timeout", "socket closed"),
-    new Error("machine 已斷線（pod）：socket closed"),
     Object.assign(new Error("socket closed"), { name: "AbortError" }),
   ]) {
     assert.equal(isRemoteDisconnectError(error), false);
@@ -2131,7 +2131,9 @@ function remoteTurnFixture(
   let prompt = "";
   let sent = 0;
   let atomic = 0;
-  const port: OrchestrationPort = {
+  let connects = 0;
+  const port: OrchestrationPort & { connectMachine(): void } = {
+    connectMachine() { connects++; },
     async promptAgent(_pane, text) {
       sent++;
       prompt = text;
@@ -2158,6 +2160,7 @@ function remoteTurnFixture(
     calls,
     sleeps,
     dispatches: () => [sent, atomic],
+    connects: () => connects,
     run: (timeout = 240_000, signal?: AbortSignal) =>
       runTeamTurn(agent, "verify", port, timeout, 20, {
         ...(signal ? { signal } : {}),
@@ -2282,15 +2285,14 @@ test("ISSUE-287: working confirms a stalled remote dispatch before disconnect", 
   );
 });
 
-test("ISSUE-287: reconnect stops on identity change, manual disconnect or abort", async () => {
-  for (const mode of ["identity", "manual", "abort"] as const) {
+test("ISSUE-287: reconnect stops on identity change or abort", async () => {
+  for (const mode of ["identity", "abort"] as const) {
     const ac = new AbortController();
     const stopped = new Error("cancelled by test");
     const h = remoteTurnFixture((index) => {
       if (!index) throw turnReset();
       if (mode === "identity")
         return { ...remoteTurnAgent, terminal_id: "replacement" };
-      if (mode === "manual") throw new Error("machine 已斷線（pod）");
       ac.abort(stopped);
       return new Promise(() => {});
     });
@@ -2298,13 +2300,31 @@ test("ISSUE-287: reconnect stops on identity change, manual disconnect or abort"
       h.run(240_000, ac.signal),
       mode === "identity"
         ? /Agent identity changed/
-        : mode === "manual"
-          ? /machine 已斷線/
-          : (error) => error === stopped,
+        : (error) => error === stopped,
     );
     assert.equal(h.calls.length, 2);
     assert.deepEqual(h.dispatches(), [1, 0]);
   }
+});
+
+test("ISSUE-287: manual reconnect retrieves the original remote report", async () => {
+  const h = remoteTurnFixture((index) => {
+    if (index < 2) throw new Error("machine 已斷線（pod）");
+    return { ...remoteTurnAgent, agent_status: "done" };
+  });
+  assert.equal((await h.run()).text, "verified report");
+  assert.deepEqual(h.sleeps, [2_000, 4_000]);
+  assert.deepEqual(h.dispatches(), [1, 0]);
+  assert.equal(h.connects(), 0);
+});
+
+test("ISSUE-287: manual disconnect uses the remote retry deadline", async () => {
+  const { RemoteTurnDisconnectError } = await import("../src/team-turn.js");
+  const h = remoteTurnFixture(() => { throw new Error("machine 已斷線（pod）"); });
+  await assert.rejects(h.run(5_000), RemoteTurnDisconnectError);
+  assert.deepEqual(h.sleeps, [2_000, 3_000]);
+  assert.deepEqual(h.dispatches(), [1, 0]);
+  assert.equal(h.connects(), 0);
 });
 
 test("ISSUE-287: local atomic dispatch and wait errors propagate without reconnect", async () => {

@@ -8,6 +8,7 @@ import { runCardReview, type ReviewFlowDeps, type ReviewFlowInput, type ReviewFl
 import { BLOCKED_AT_START } from "./agent-ready.js";
 import { defaultExec } from "./github.js";
 import { sshTargetArgs, shellQuote, unsafeRemoteValue, type HerdrHub, type MachineConfig } from "./machines.js";
+import type { PendingRemoteCleanup } from "./remote-cleanup-queue.js";
 import { remoteTrustEditor, type RemoteTrustEditor } from "./remote-agy-trust.js";
 import { matchesWorkspaceIdentity } from "./card-worktrees.js";
 import type { WorkspaceRecord } from "./types.js";
@@ -259,6 +260,7 @@ export interface RemoteWorkspaceIdentity {
 
 /** 任何失敗都不改在本機開 pane 或啟動 Agent。 */
 export interface RemoteReviewDeps {
+  onCleanupPending?(item: PendingRemoteCleanup): void;
   /** pod 端 agy 信任的寫入／移除結果，供卡片紀錄留痕（ISSUE-149）；丟錯誤不影響 review。 */
   onTrust?(event: { cardId: string; machine: string; path: string; action: "add" | "remove"; result: "added" | "removed" | "unchanged" | "error" }): void;
   machine(id: string): MachineConfig | undefined;
@@ -298,6 +300,7 @@ export async function reviewOnRemote(
   let trustAdded = false;
   let trustUncertain = false;
   // 啟動時依 agent 種類決定（agy、codex 才有）；清理時用同一個編輯器移除。
+  let trustKind: string | undefined;
   let trustEditor: RemoteTrustEditor | undefined;
   const trustEvent = (action: "add" | "remove", result: "added" | "removed" | "unchanged" | "error") => {
     try {
@@ -323,13 +326,15 @@ export async function reviewOnRemote(
     throw last ?? new Error(`workspace label ${label} 重查 ${LABEL_ATTEMPTS} 次都沒有找到，狀態不明，請人工確認 ${machineId} 上有沒有它`);
   };
   const cleanup = async (workspace?: string, uncertain = false): Promise<string> => {
-    const pending: string[] = [];
+    const pending: PendingRemoteCleanup["pending"][number][] = [];
     const close = workspace === label ? closeByLabel() : workspace && remote.closeWorkspace(machineId, workspace, { label, path: dir });
     await (close || undefined)?.catch((e) => {
       pending.push("workspace");
       console.error(`remote review ${machineId}: cleanup_pending workspace ${workspace} label ${label}: ${String(e)}`);
     });
-    if ((trustAdded || trustUncertain) && trustEditor)
+    const workspacePending = remote.onCleanupPending !== undefined && pending.includes("workspace");
+    if (trustAdded && workspacePending) pending.push("trust");
+    if (!workspacePending && (trustAdded || trustUncertain) && trustEditor)
       await trustEditor(exec, { root, dir, cardHash: hash }, false).then(
         (changed) => {
           trustAdded = false;
@@ -346,7 +351,8 @@ export async function reviewOnRemote(
       pending.push("trust");
       console.error(`remote review ${machineId}: cleanup_pending trust ${dir}: 信任寫入狀態不明，請人工確認`);
     }
-    if (owned && uncertain) {
+    // When the bridge can retry the whole cleanup, keep the checkout until the workspace closes.
+    if (owned && (uncertain || workspacePending)) {
       pending.push("directory");
       console.error(`remote review ${machineId}: cleanup_pending directory ${dir}: 未刪除（遠端狀態不明或工作樹不乾淨）`);
     } else if (owned)
@@ -354,6 +360,17 @@ export async function reviewOnRemote(
         pending.push("directory");
         console.error(`remote review ${machineId}: cleanup_pending directory ${dir}: ${(e as Partial<RemoteFailure>)?.detail ?? String(e)}`);
       });
+    if (pending.length) {
+      try {
+        remote.onCleanupPending?.({
+          machineId, ...(workspace && workspace !== label ? { workspaceId: workspace } : {}),
+          label, path: dir, root, cardHash: hash, pending, cardId: input.card.id, ...(trustKind ? { trustKind } : {}),
+          trustUnknown: trustUncertain, directoryUncertain: uncertain,
+        });
+      } catch {
+        /* Reporting pending cleanup must not interrupt the original result. */
+      }
+    }
     return pending.length ? `cleanup_pending：${pending.join("、")}` : "";
   };
   const fail = async (error: unknown, fallback: string, workspace?: string, flowUncertain = false): Promise<never> => {
@@ -386,6 +403,7 @@ export async function reviewOnRemote(
   };
   // 寫入信任：確定沒寫入不中止；狀態不明不啟動 reviewer。
   const startAgent: ReviewFlowDeps["startAgent"] = async (agent) => {
+    trustKind = agent.kind;
     trustEditor = remoteTrustEditor(agent.kind);
     if (trustEditor)
       try {
@@ -435,7 +453,7 @@ export function remoteReviewDeps(hub: Pick<HerdrHub, "request" | "requestOn" | "
     exec: (machine) => {
       const run = sshRemoteExec(machine);
       return (argv, timeoutMs, stdinFile) =>
-        hub.isDisconnected(machine.id) ? Promise.reject(new RemoteFailure("machine 已斷線")) : run(argv, timeoutMs, stdinFile);
+        hub.isDisconnected(machine.id) ? Promise.reject(new RemoteFailure(`machine 已斷線（${machine.id}）`)) : run(argv, timeoutMs, stdinFile);
     },
     originUrl: async (cwd) => (await defaultExec("git", ["remote", "get-url", "origin"], { cwd })).stdout,
     createWorkspace: async (machine, cwd, label) => {

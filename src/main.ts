@@ -162,7 +162,9 @@ import { resolveCardAuthor } from "./card-author.js";
 import { CardFixerStore } from "./card-fixers.js";
 import { localWorkspacePort } from "./card-workspace.js";
 import { reviewCardPullRequest } from "./card-review-wiring.js";
-import { RemoteFailure, remoteReviewDeps, sshRemoteExec, type RemoteReviewDeps } from "./remote-checkout.js";
+import { RemoteFailure, remoteReviewDeps, removeRemoteCheckout, sshRemoteExec, type RemoteReviewDeps } from "./remote-checkout.js";
+import { createRemoteCleanupQueue, type RemoteCleanupOutcome } from "./remote-cleanup-queue.js";
+import { remoteTrustEditor } from "./remote-agy-trust.js";
 import { sshRemoteFetch } from "./remote-write-result.js";
 import type { RemoteRoleDeps } from "./remote-snapshot.js";
 import { remoteCleanupPendingItems, startRemoteRole } from "./remote-snapshot.js";
@@ -458,6 +460,7 @@ async function startBridge(
   const disconnectedFile = machineDisconnectedFile();
   herdr.restoreDisconnected(loadDisconnectedMachines(disconnectedFile, herdr.machineIds()));
   herdr.setDisconnectedPersistence((ids) => void saveDisconnectedMachines(disconnectedFile, ids));
+  cleanupQueueFor(herdr);
   herdr.startTunnels();
   // 換過埠的 `ssh`＋`port` machine：Herdr 側邊欄存的舊埠也換掉（ISSUE-170）；背景執行，不擋啟動，結果只記一行。
   // Herdr 要求先重啟遠端 server 才肯存新埠時（需要使用者確認，ISSUE-177），記下來，等看板按 `o` 時請使用者確認。
@@ -2610,9 +2613,65 @@ async function teamRemove(
   );
 }
 
+const remoteCleanupQueues = new WeakMap<HerdrHub, ReturnType<typeof createRemoteCleanupQueue>>();
+
+export function recordRemoteCleanupResult(store: CardStore, { item, result, cleaned, remaining }: RemoteCleanupOutcome): void {
+  if (!item.cardId) return;
+  try {
+    const digest = createHash("sha256")
+      .update(JSON.stringify([item.cardId, item.machineId, item.workspaceId, item.label, item.path, result, cleaned, remaining]))
+      .digest("hex").slice(0, 40);
+    const logged = store.recordEvent(item.cardId, {
+      event: "remote_cleanup_result",
+      machine: item.machineId,
+      result,
+      ...(cleaned.length ? { cleaned: cleaned.join(",") } : {}),
+      ...(remaining.length ? { remaining: remaining.join(",") } : {}),
+      time: nowSeconds(),
+      eventId: `remote-cleanup-${digest}`,
+    });
+    if (!logged.ok) console.error(`遠端清理結果記錄失敗（${item.cardId}）：${logged.error}`);
+  } catch (error) {
+    console.error("遠端清理結果記錄失敗", error);
+  }
+}
+
+function cleanupQueueFor(hub: HerdrHub) {
+  const existing = remoteCleanupQueues.get(hub);
+  if (existing) return existing;
+  const remote = remoteReviewDeps(hub);
+  const execFor = (machineId: string) => {
+    const machine = remote.machine(machineId);
+    if (!machine) throw new Error("遠端清理：machine 不存在");
+    return remote.exec(machine);
+  };
+  const queue = createRemoteCleanupQueue({
+    isDisconnected: (machineId) => hub.isDisconnected(machineId),
+    closeWorkspace: remote.closeWorkspace,
+    closeWorkspaceLabeled: remote.closeWorkspaceLabeled,
+    removeTrust: async ({ machineId, trustKind, root, path: dir, cardHash }) => {
+      const editor = trustKind && remoteTrustEditor(trustKind);
+      if (editor) await editor(execFor(machineId), { root, dir, cardHash }, false);
+    },
+    removeCheckout: ({ machineId, root, path, cardHash }) =>
+      removeRemoteCheckout(execFor(machineId), root, path, cardHash),
+    onResult: (outcome) => {
+      if (!outcome.item.cardId) return;
+      recordRemoteCleanupResult(
+        new CardStore(join(stateDirectory(), "cards"), { maxFileBytes: LEDGER_MAX_FILE_BYTES }),
+        outcome,
+      );
+    },
+  });
+  remoteCleanupQueues.set(hub, queue);
+  hub.onMachineUp((machineId) => { void queue.flush(machineId); });
+  return queue;
+}
+
 export function remoteReviewInjection(herdr: HerdrClient): { remote?: RemoteReviewDeps } {
   if (!(herdr instanceof HerdrHub)) return {};
   const remote = remoteReviewDeps(herdr);
+  remote.onCleanupPending = cleanupQueueFor(herdr).enqueue;
   // pod 端信任寫入／移除留在卡片紀錄（固定標籤；ISSUE-149）。
   remote.onTrust = (e) => {
     const time = new Date().toISOString().replace(/\.\d{3}Z$/, "Z");
@@ -2686,10 +2745,11 @@ async function liveRoleActor(
 function remoteWriteDeps(hub: HerdrHub): RemoteRoleDeps {
   return {
     ...remoteReviewDeps(hub),
+    onCleanupPending: cleanupQueueFor(hub).enqueue,
     fetch: (machine) => {
       const run = sshRemoteFetch(machine);
       return (argv, timeoutMs, maxBytes) =>
-        hub.isDisconnected(machine.id) ? Promise.reject(new RemoteFailure("machine 已斷線")) : run(argv, timeoutMs, maxBytes);
+        hub.isDisconnected(machine.id) ? Promise.reject(new RemoteFailure(`machine 已斷線（${machine.id}）`)) : run(argv, timeoutMs, maxBytes);
     },
   };
 }
@@ -3045,8 +3105,17 @@ async function startTeamTask(
           if (typeof cwd !== "string") throw new Error("遠端角色失敗：Lead 沒有本機工作目錄");
           // 遠端角色不經 AgentPool，準備與執行期間都要算進該機器的進行中工作，普通斷線才會被擋下（ISSUE-166 review F2）。
           const hub = runtime.herdr; // 上面的檢查已把它窄化成 HerdrHub；放進 closure 前先取出來，型別才不會掉回 HerdrClient。
+          let owner = cardId;
+          if (!owner) {
+            try {
+              owner = lazyCardAssignments().list().find((item) => item.taskId === taskId)?.cardId;
+            } catch (error) {
+              console.error("遠端角色：無法查詢對應卡片", error);
+            }
+          }
           const acquired = await trackRemoteRole(remoteRoleWork, `${taskId}/${assignment.id}`, remote.machine, () => startRemoteRole(remoteWriteDeps(hub), {
             machineId: remote.machine,
+            ...(owner ? { cardId: owner } : {}),
             role: remote.role,
             key: `${taskId}/${assignment.id}`,
             cwd,
@@ -3061,9 +3130,6 @@ async function startTeamTask(
               const pending = remoteCleanupPendingItems(note);
               if (pending.length) {
                 try {
-                  const owner =
-                    cardId ??
-                    lazyCardAssignments().list().find((item) => item.taskId === taskId)?.cardId;
                   if (owner) {
                     const cleanupId = createHash("sha256")
                       .update(JSON.stringify([taskId, assignment.id]))
@@ -4198,7 +4264,7 @@ function buildAutopickSteps(
         const profile = allowedProfile ??
           { id: `remote-lead-${machine}-${job.lead}`.slice(0, 32), kind: job.lead };
         return trackRemoteRole(remoteRoleWork, `lead/${job.card.id}`, machine, () => startRemoteRole(remoteWriteDeps(runtime.herdr as HerdrHub), {
-          machineId: machine, role: "lead", key: `lead/${job.card.id}`, cwd: job.repoPath,
+          machineId: machine, cardId: job.card.id, role: "lead", key: `lead/${job.card.id}`, cwd: job.repoPath,
           profile, name: `hdb-lead-${randomUUID().slice(0, 8)}`,
         }));
       },
@@ -4272,6 +4338,8 @@ function recordAutopickPicked(store: CardStore, id: string): void {
 }
 
 function startAutopick(runtime: Runtime): () => void {
+  const hub = runtime.herdr instanceof HerdrHub ? runtime.herdr : undefined;
+  const remoteCleanupQueue = hub && cleanupQueueFor(hub);
   const rootDir = join(stateDirectory(), "cards");
   let output: string[] = [];
   const context = createConsoleContext(
@@ -4457,6 +4525,11 @@ function startAutopick(runtime: Runtime): () => void {
   autopickWaitForMachineResume = picker.waitForMachineResume;
   let sweeping = false;
   const sweep = async () => {
+    if (hub && remoteCleanupQueue) {
+      for (const machine of remoteCleanupQueue.machines()) {
+        if (!hub.isDisconnected(machine)) void remoteCleanupQueue.flush(machine);
+      }
+    }
     if (sweeping || picker.busy) return;
     sweeping = true;
     try {
