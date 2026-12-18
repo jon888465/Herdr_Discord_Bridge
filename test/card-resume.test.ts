@@ -763,6 +763,21 @@ test("a disconnect at auto-resume preflight leaves the ledger untouched", async 
   assert.equal(report.disconnectedMachine, "pod");
 });
 
+test("a disconnect after recording auto-resume is a regular failure", async () => {
+  const { steps, commands } = fakeSteps();
+  const entries: LogEntry[] = [];
+  const report = await runAutoResume(jobFor(), {
+    steps,
+    recordAutoResumed: () => (entries.push(entry("auto_resumed")), true),
+    resume: async () => { throw new Error("machine 已斷線（pod）"); },
+  });
+  assert.equal(autoResumeCount(entries), 1);
+  assert.equal(report.outcome, "failed");
+  assert.equal(report.reason, "自動接續失敗：machine 已斷線（pod）");
+  assert.equal(report.disconnectedMachine, undefined);
+  assert.deepEqual(commands, []);
+});
+
 test("manual resume releases its lock before offering eligible cards automatic continuation", async (t) => {
   const rootDir = tmp(t, "resume-wait-");
   const error = new Error("卡片角色指定無效：verify：machine 已斷線（pod），不會 fallback 到本機，連線後再重試");

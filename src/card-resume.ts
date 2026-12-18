@@ -463,17 +463,16 @@ export async function runAutoResume(job: AutoResumeJob, io: AutoResumeIo): Promi
     reason,
     log: [],
   });
-  const resumeFailure = (error: unknown): AutopickReport => {
-    const disconnectedMachine = disconnectedMachineFromReason(error);
-    return {
-      ...failed(`自動接續失敗：${error instanceof Error ? error.message : String(error)}`),
-      ...(disconnectedMachine ? { disconnectedMachine } : {}),
-    };
-  };
+  const failureReason = (error: unknown): string =>
+    `自動接續失敗：${error instanceof Error ? error.message : String(error)}`;
   try {
     io.preflight?.(job);
   } catch (error) {
-    return resumeFailure(error);
+    const disconnectedMachine = disconnectedMachineFromReason(error);
+    return {
+      ...failed(failureReason(error)),
+      ...(disconnectedMachine ? { disconnectedMachine } : {}),
+    };
   }
   let recorded = false;
   try {
@@ -486,7 +485,7 @@ export async function runAutoResume(job: AutoResumeJob, io: AutoResumeIo): Promi
   try {
     await io.resume(job);
   } catch (error) {
-    return resumeFailure(error);
+    return failed(failureReason(error));
   }
   log.push("resume");
   return continueAfterCodingTask(job, io.steps, undefined, log);
