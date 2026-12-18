@@ -235,7 +235,7 @@ import {
   routeConsoleCommand,
   createConsoleContext,
 } from "./console.js";
-import { defaultProfileFor } from "./agent-pool.js";
+import { defaultProfileFor, isProfileAllowedOnMachine } from "./agent-pool.js";
 import { leadLaunchArgs, LEAD_KINDS, preflightLead, type LeadKind, type LeadSpec } from "./card-lead.js";
 import { effectiveCardLead, effectiveCardRoles, sameCardRoles } from "./card-defaults.js";
 import { AUTOPICK_USER, createAutopickSteps, sourceLeadRecord, type WorktreeSource } from "./autopick-wiring.js";
@@ -1430,7 +1430,7 @@ export async function handleCommand(
           const live = (actor: AgentRecord): QuotaAgent => {
             const kind = actor.agent ?? "";
             const model = options.worktree
-              ? defaultProfileFor(ctx.profiles, kind)?.model
+              ? defaultProfileFor(ctx.profiles, kind, "local")?.model
               : typeof actor.model === "string" ? actor.model : undefined;
             return { agent: kind, machine: options.worktree ? "local" : machineOfActor(actor), model, session: actor.agent_session };
           };
@@ -1485,8 +1485,11 @@ export async function handleCommand(
             const kind = lead.agent;
             if (!kind || !(LEAD_KINDS as readonly string[]).includes(kind)) return undefined;
             const ctx = cardRoleContext(runtime);
-            const def = defaultProfileFor(ctx.profiles, kind);
-            if (!def || (!def.model && !def.level)) return undefined;
+            const def = defaultProfileFor(ctx.profiles, kind, "local");
+            if (!def || (!def.model && !def.level)) {
+              preflightLead({ agent: kind as LeadKind }, ctx);
+              return undefined;
+            }
             return leadLaunchArgs(
               {
                 agent: kind as LeadKind,
@@ -2752,10 +2755,12 @@ function quotaLeadSpec(agent: QuotaAgent): LeadSpec {
 function quotaLeadCandidates(ctx: RoleContext): QuotaAgent[] {
   return [
     ...LEAD_KINDS.map((agent) => {
-      const profile = defaultProfileFor(ctx.profiles, agent);
+      const profile = defaultProfileFor(ctx.profiles, agent, "local");
       return { machine: "local", agent, model: profile?.model, level: profile?.level };
     }),
-    ...ctx.profiles.map((p) => ({ machine: "local", agent: p.kind, model: p.model, level: p.level })),
+    ...ctx.profiles
+      .filter((p) => isProfileAllowedOnMachine(p, "local"))
+      .map((p) => ({ machine: "local", agent: p.kind, model: p.model, level: p.level })),
   ];
 }
 
@@ -3033,6 +3038,8 @@ async function startTeamTask(
           const current = remoteRoleTargets(cardRoleContext(runtime), workspaceId).find((t) => t.pane_id === target.pane_id);
           if (assignment?.coding?.role !== remote.role || !frozen || !current || (current.profile as AgentProfile).kind !== frozen.kind || !(runtime.herdr instanceof HerdrHub))
             throw new Error("遠端角色失敗：machine 目前未開放這個角色或 agent 種類");
+          if (!isProfileAllowedOnMachine(frozen, remote.machine))
+            throw new Error("遠端角色失敗：profile 不可在這個 machine 使用");
           const cwd = lead.foreground_cwd || lead.cwd;
           if (typeof cwd !== "string") throw new Error("遠端角色失敗：Lead 沒有本機工作目錄");
           // 遠端角色不經 AgentPool，準備與執行期間都要算進該機器的進行中工作，普通斷線才會被擋下（ISSUE-166 review F2）。
@@ -3103,6 +3110,8 @@ async function startTeamTask(
             (candidate) => candidate.id === profileId,
           );
           if (!profile) throw new Error("coding Worker profile is unavailable");
+          if (!isProfileAllowedOnMachine(profile, "local"))
+            throw new Error(`profile ${profile.id} is not allowed on machine local`);
           return startCardRoleSession(
             runtime.herdr,
             lead,
@@ -4000,7 +4009,7 @@ function resumeDepsFor(
         throw new Error("遠端 Lead 不支援接續（worktree 在本機）");
       const closed = leadGateFor(runtime.config.agentProfiles ?? [])(effective.kind);
       if (closed) throw new Error(`Lead「${effective.kind}」尚未開放：${closed}`);
-      if (effective.spec) preflightLead(effective.spec, ctx, { mode: card.mode });
+      preflightLead(effective.spec ?? { agent: effective.kind }, ctx, { mode: card.mode });
       return {
         kind: effective.kind,
         args: leadLaunchArgs(effective.spec, ctx, { mode: card.mode }),
@@ -4101,8 +4110,10 @@ function buildAutopickSteps(
           !currentEffective &&
           job.card.mode === "readonly" &&
           current?.lead === job.card.lead
-        )
+        ) {
+          preflightLead({ agent: job.lead }, ctx, { mode: job.card.mode });
           return;
+        }
         if (
           !current ||
           current.status !== "ready" ||
@@ -4113,7 +4124,7 @@ function buildAutopickSteps(
           current.quota !== job.card.quota
         )
           throw new Error("卡片角色宣告在 preflight 後改變，未啟動 Lead");
-        if (job.leadSpec) preflightLead(job.leadSpec, ctx, { mode: job.card.mode });
+        preflightLead(job.leadSpec ?? { agent: job.lead }, ctx, { mode: job.card.mode });
         if (currentEffective) preflightRoles(currentEffective, ctx);
         if (current.mode === "readonly") return;
         const allowed = loadPolicy(join(configDirectory(), "policy.yml")).policy.autopickLead ?? ["claude"];
@@ -4154,8 +4165,12 @@ function buildAutopickSteps(
           throw new Error(`machine 已斷線（${machine}），不會 fallback 到本機，連線後再重試`);
         const config = runtime.config.machines?.find((m) => m.id === machine);
         if (!config) throw new Error(`不存在 machine ${machine}`);
-        const profile = runtime.config.agentProfiles?.find((p) => p.kind === job.lead) ??
-          { id: `remote-lead-${machine}-${job.lead}`.slice(0, 32), kind: job.lead } as AgentProfile;
+        const kindProfiles = runtime.config.agentProfiles?.filter((p) => p.kind === job.lead) ?? [];
+        const allowedProfile = kindProfiles.find((p) => isProfileAllowedOnMachine(p, machine));
+        if (!allowedProfile && kindProfiles.length)
+          throw new Error(`遠端 Lead 失敗：${job.lead} 沒有可在 machine ${machine} 使用的 profile`);
+        const profile = allowedProfile ??
+          { id: `remote-lead-${machine}-${job.lead}`.slice(0, 32), kind: job.lead };
         return trackRemoteRole(remoteRoleWork, `lead/${job.card.id}`, machine, () => startRemoteRole(remoteWriteDeps(runtime.herdr as HerdrHub), {
           machineId: machine, role: "lead", key: `lead/${job.card.id}`, cwd: job.repoPath,
           profile, name: `hdb-lead-${randomUUID().slice(0, 8)}`,

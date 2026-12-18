@@ -311,16 +311,19 @@ export function loadConfig(): Config {
       `Discord 白名單 ${nonString.join("、")} 含有非字串項目，已被忽略（ID 要寫成加引號的字串，數字寫法會失真，ISSUE-159）。`,
     );
   const env = process.env;
+  const machines = validateMachines(source.machines);
   const cfg: Config = {
     ...DEFAULTS,
     ...source,
     runtime: resolveRuntimeKind({ env, config: source }),
     coreAllowedTerminals: stringArray(source.coreAllowedTerminals, []),
-    agentProfiles: validateProfiles(source.agentProfiles),
+    agentProfiles: validateProfiles(source.agentProfiles, {
+      knownMachineIds: ["local", ...machines.map((m) => m.id)],
+    }),
     cardDefaults: validateCardDefaults(source.cardDefaults),
     agyTrustedDirectories: stringArray(source.agyTrustedDirectories, []),
     autoOpenCardBoard: source.autoOpenCardBoard !== false,
-    machines: validateMachines(source.machines),
+    machines,
     hookTransport: validateHookTransport(source.hookTransport),
     notifyOn: stringArray(source.notifyOn, DEFAULTS.notifyOn),
     pollIntervalMs: positiveInt(

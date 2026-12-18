@@ -564,8 +564,14 @@ pane 的對話不會因此鏡像到 Discord。未知 thread 必須先在 Discord
 ## Agent Pool 與動態 Lead 分工（2026-09-18）
 
 詳見 [使用與架構](docs/agent-pool-console.md)。Profile、session、pane 與 conversation 分開管理。
-`config.json.agentProfiles` 定義 id/kind/model/modelFlag/args/capabilities，最多 64 個，不預設任何模型名稱。
+`config.json.agentProfiles` 定義 id/kind/model/modelFlag/args/capabilities 與選填的 `machines`，最多 64 個，不預設任何模型名稱。
 Codex modelFlag 預設 -m，Claude、Agy 與 Pi 預設 --model（顯式指定者以設定為準）；其他 CLI 指定 model 時需明確 modelFlag。args 直接經 socket 傳給 agent.start，不經 shell。
+
+ISSUE-289：`machines` 限定 profile 可用的 machine ID。省略即適用於所有 machine。若設定，須為 1 至 32 個字串的陣列，每項符合 `/^[A-Za-z][A-Za-z0-9_-]{1,31}$/`，並對應到 `local` 或 `config.json.machines[].id`（區分大小寫）。載入時先驗證 machines，再驗證 profile；重複 ID 按首次出現順序保留一份。格式錯誤或未知 ID 會拒絕載入並指出 profile 及原因。
+
+卡片角色、Lead、review／fix、本機 Agent Pool 與 coding roster、預設模型、quota-gate 替代者及 quota profile 清單均排除不適用於目標 machine 的 profile。模型留空時可選下一個合格的 profile。明確指定的模型或 level 如果只對應到被排除的 profile，會拒絕角色，指出 machine 與被排除的 profile；不會切換 machine。若已配置某 kind 的 profile，但全部被目標 machine 排除，該 kind 不會補隱含遠端 profile。
+
+建議在使用者自己的 `config.json` 中，為只使用本機 LM Studio 的 `pi-inkling-local` 加上 `"machines": ["local"]`。若遠端也要派 pi，請另外配置能在該遠端 machine 啟動的 pi profile（例如設 `"machines": ["codex-pod"]` 並使用對應的 CLI 參數）。Bridge 不會代為修改使用者的 `config.json`。
 
 `team pool`／`team list` 顯示設定與啟動狀態；本機 `team select` 提供編號勾選、done 儲存、cancel 取消。
 Discord 或非互動情境使用 `team select <profile> on|off`。`team add/remove profile:<id>` 也是明確的啟用／停用形式，既有 live pane 語法保留。
@@ -1088,9 +1094,9 @@ ISSUE-138 r1 修正契約（2026-11-10，仍待實機驗收）：profile.model �
 ### 卡片預設 Lead、角色與 profile default（2026-11-30，ISSUE-231，REQ-20261130-default-role-config，已修正、待實機驗收）
 
 - `config.json` 選填 `cardDefaults: { lead?: "<machine:agent:model:level>", roles?: { implement, diagnose, review, verify, reviewer, fixer } }`，沿用與卡片 frontmatter 相同的四段字串與驗證規則（`parseLead`／`parseCardRoles`）；未知鍵或不合法值於載入設定時拒絕。
-- `agentProfiles[]` 新增選填布林欄位 `default`：每個 `kind` 至多一個 profile 可設為 `default: true`，重複宣告或非布林於載入驗證時拒絕。當卡片或 `cardDefaults.roles` 的某角色只指定 `agent`（省略 `model` 與 `level`）且該 `kind` 存在已開放給該角色的 `default: true` profile 時，自動繼承其 `model` 與 `level`（本機與共用 `agentProfiles` 的遠端角色皆適用，避免 Worker 誤用高耗模型或高 level）。
-- 有效 Lead 優先序為：`card.lead`／`card.leadSpec` > `config.json` `cardDefaults.lead` > `policy.yml` `autopick_lead` 第一項（仍須通過 `policy.yml` 的 `autopick_lead` 與 `leadGate` 守門）。本機 Lead 若省略 `model` 與 `effort` 且該 `kind` 有 `default: true` profile，亦自動套用其 `model` 與 `level`；手動 `card assign --worktree` 亦套用該 `kind` 的 `default: true` profile 啟動參數。
-- 本機 Lead 指定 `model`／`effort` 時，由 `preflightLead` 依 `agentProfiles` 允許清單驗證並產生啟動參數（`leadLaunchArgs`）傳入 `worktree` 與 `readonly` Lead 啟動流程；找不到符合 `model`／`level` 的 profile，或同 `model` 有多個不同 `level` 的 profile 且未設 `default: true` 時一律 fail-closed 拒絕，絕不靜默退回無 `level` 啟動。遠端 Lead 僅依 ISSUE-225 支援 readonly 且不含 model／effort（第 4 階段），worktree／PR 支援屬第 3 階段。
+- `agentProfiles[]` 新增選填布林欄位 `default`：每個 `kind` 至多一個 profile 可設為 `default: true`，重複宣告或非布林於載入驗證時拒絕。當卡片或 `cardDefaults.roles` 的某角色只指定 `agent`（省略 `model` 與 `level`）且該 `kind` 存在已開放給該角色且允許目標 machine 的 `default: true` profile 時，自動繼承其 `model` 與 `level`（本機與共用 `agentProfiles` 的遠端角色皆適用，避免 Worker 誤用高耗模型或高 level）。若預設 profile 不允許目標 machine，角色保留省略的 model 與 level，再從合格的 profile 選擇。
+- 有效 Lead 優先序為：`card.lead`／`card.leadSpec` > `config.json` `cardDefaults.lead` > `policy.yml` `autopick_lead` 第一項（仍須通過 `policy.yml` 的 `autopick_lead` 與 `leadGate` 守門）。本機 Lead 若省略 `model` 與 `effort` 且該 `kind` 有允許 `local` 的 `default: true` profile，亦自動套用其 `model` 與 `level`；手動 `card assign --worktree` 亦只套用允許 `local` 的預設 profile 啟動參數。
+- 本機 Lead 指定 `model`／`effort` 時，由 `preflightLead` 依 `agentProfiles` 允許清單驗證並產生啟動參數（`leadLaunchArgs`）傳入 `worktree` 與 `readonly` Lead 啟動流程；找不到符合 `model`／`level` 的 profile，或同 `model` 有多個不同 `level` 的 profile 且未設 `default: true` 時一律 fail-closed 拒絕，絕不靜默退回無 `level` 啟動。遠端 Lead 僅依 ISSUE-225 支援 readonly 且不含 model／effort（第 4 階段），worktree／PR 支援屬第 3 階段。若已有該 kind 的 profile 且全數不允許目標 machine，Lead 啟動前即拒絕。
 - 卡片省略 `roles`（或省略部分角色）且為 coding 任務（非 `mode: readonly`）時，合併 `cardDefaults.roles` 與卡片 `roles`（卡片覆寫預設），於 `card assign` 建 worktree 前預檢並在任務開始時凍結進 `roleSnapshot`；autopick 在有有效角色（含 `cardDefaults.roles`）時不傳 `--agent` 給 `card loop`，避免覆寫預設 `reviewer`。`readonly` 卡片不套用 `cardDefaults.roles`。
 - `agy` CLI 補上 `--model`（預設 `modelFlag`）與 `--effort <level>`（`levelArgsFor`），適用於 `agentProfiles`、`agent start`、角色與本機 Lead；`pi` 當時仍無已確認參數維持拒絕。**注意：**`agy` 的 `--model`／`--effort` 及本功能的端到端行為目前僅完成自動化測試，尚未實機啟動驗證。
 - `pi` CLI 補上 `--model`（預設 `modelFlag`，顯式指定仍優先）與 `--thinking <level>`（`levelArgsFor`，支援 `off`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max`，並拒絕非字串與不合法格式：只接受字串、英數字與 `-`／`_`、不得以 `-` 開頭、≤32 字元），適用於 `agentProfiles`、`agent start`、卡片角色（`parseCardRoles`／`parseLead` 僅在明確指定 `pi` 時將 `off` 拆成 `level`／`effort`，省略 agent 或其他 CLI 維持原樣）與本機 Lead；`validateProfiles` 將附加 `level` 旗標後的 `args` 納入 32 項上限檢查，並拒絕 `args` 中與 `level` 相異的 `--thinking`（相同值只保留一組；未設 `level` 欄位的 `pi` profile 中，`args` 的 `--thinking` 只當一般 args 處理），重複驗證不疊加（REQ-20261130-pi-level-support，ISSUE-232，2026-11-30，已修正、待實機驗收）。**注意：**已依本機 `pi 1.3.0`（`pi --help`）與 `wubuntu` `pi 1.6.1` 實測旗標，本機自動化 build／lint／單元測試已通過，但本機與遠端 `pi` 實機啟動及 Discord／Herdr 端到端驗收仍待完成。
