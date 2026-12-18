@@ -1,5 +1,28 @@
 # Known Issues
 
+## ISSUE-293：設計文件型的卡片在 PR review 不會收斂，reviewer 每輪都挖出新的設計細節
+
+更新日期：2026-12-18。狀態：**待調查**（觀察到一次；未修正）。
+
+**使用者可見症狀：**設計文件卡 `REQ-20261216-auto-split-design`（PR #536，只改三份 Markdown）走 `card loop --merge`。task 內 review 通過後，PR review 第 1 輪 6 個 finding（2 high），fixer 修完後第 2 輪又出現 3 個新的（2 high），第 3 輪再 6 個新的（2 high），達到 3 輪上限，loop 停下、退回人工。每一輪的驗收條件判定都是全部 ✓，`changes_requested` 完全來自新的 finding。
+
+**人工處理（2026-12-18，使用者授權）：**主控 session 把第 3 輪的 F10～F15 寫進文件新增的「第 12.1 節 實作前必須解決的設計缺口」（G1～G6，標明影響章節、阻擋的實作階段、解決時要回答的問題），各節加註指向該節，再手動 `card review`：第 4 輪又 4 個新的（F16～F19，其中 F17 是 reviewer 自己承認「G6 已記錄」的同一點）。再補成 G7～G9、經使用者授權用 `card finding … dismissed` 把 F10～F19 標掉後重跑，第 5 輪又 5 個新的 medium（F20～F24，F20 仍是 G6）。共 5 輪 24 個 finding，沒有收斂跡象；把問題「明列為未決」不會讓 reviewer 停手。
+
+**預期行為：**設計文件（規劃、提案）卡的 review 能收斂：已明列為未決問題或實作前缺口的項目不再擋 merge；reviewer 判斷的是「文件是否符合驗收條件、是否自相矛盾、是否把提案寫成已實作」，而不是「設計是否已解決所有可能的邊界情況」。
+
+**已知事實與推測：**
+- merge 守門（`src/card-merge.ts`）要求最新一輪 review 是 `pass` 且沒有 medium 以上的 open finding；`dismissed` 只解決第二個條件，不會讓 verdict 變成 `pass`。
+- reviewer 的 prompt 沒有區分程式變更與設計文件，對設計稿也以「找缺陷」為目標；設計稿的邊界情況幾乎沒有盡頭，所以每一輪都找得到新的 medium 以上問題。**這是推測，沒有讀 `src/card-review.ts` 的 prompt 核對。**
+- 已 `dismissed` 的 finding 是否回傳給下一輪 reviewer、reviewer 是否看得到理由，沒有核對；F20 重提 G6 顯示至少沒有被當成「已處理」。
+
+**影響範圍：**所有以設計文件為交付物的卡片（例如 `REQ-20261216-local-merge-flow-design` 類型）。這類卡在 L2 專案下幾乎不可能經由 bridge 守門 merge，只能留在 PR 等人工決定。
+
+**修正範圍：**無。可能的方向（未決定）：卡片標明交付物類型為設計文件時，reviewer prompt 改為「驗收條件與一致性」審查、把文件已明列的未決問題排除在 finding 之外；或已 `dismissed` 的 finding 連同理由傳給下一輪 reviewer，不得重提；或設計文件卡改用 L1（人工 merge）。
+
+**測試命令與結果：**無（文件紀錄）。
+
+**未驗證／下一步：**讀 `src/card-review.ts` 的 prompt 與 finding 回傳方式確認推測；由使用者決定方向後開修正卡。PR #536 目前停在第 5 輪 `changes_requested`（head `e7dddc4`），F20～F24 open，等使用者決定。
+
 ## ISSUE-292：最後一個 task 是 failed 的卡片沒有正式的接續方式
 
 更新日期：2026-12-18。狀態：**待調查**（觀察到一次；未修正）。
