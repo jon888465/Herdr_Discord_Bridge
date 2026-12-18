@@ -7,10 +7,12 @@ import {
   sameAgentSession,
 } from "./response-stream.js";
 
+import { verifyAgentBeforePrompt } from "./team-turn.js";
+
 type Port = Pick<
   HerdrClient,
   "listAgentsWithWorkspaceNames" | "readAgent" | "promptAgent" | "sendAgent"
->;
+> & Partial<Pick<HerdrClient, "liveAgent">>;
 type Selection = Pick<TargetMapping, "workspaceId" | "paneId">;
 
 /** Local visible snapshots of one selected pane, not a transcript or Discord relay. */
@@ -239,7 +241,10 @@ export class ConsoleAgent {
             `Agent is ${agent.agent_status}; control commands remain available`,
           );
         if (submit) await submit(agent, text);
-        else await this.herdr.promptAgent(agent.pane_id, text);
+        else {
+          await verifyAgentBeforePrompt(this.herdr, agent);
+          await this.herdr.promptAgent(agent.pane_id, text);
+        }
       }
       this.print(
         `📨 Sent to ${agentLabel(agent)} · ${agent.workspace_id} · ${agent.pane_id}`,

@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { normalizeTerminalResponse } from "./cli-adapter.js";
-import { readAgyInput } from "./agent-ready.js";
+import { AGENT_ONLY_SHELL, readAgyInput } from "./agent-ready.js";
 import type { Clock } from "./agent-start.js";
 import { HerdrError } from "./herdr.js";
 import { stripAnsi } from "./format.js";
@@ -14,6 +14,53 @@ import {
 } from "./response-stream.js";
 import type { AgentRecord, ReadSource } from "./types.js";
 import type { OrchestrationPort } from "./team-orchestration.js";
+
+/** A dispatch rejected before sending text. */
+export class AgentNotRunningError extends Error {
+  constructor(reason = AGENT_ONLY_SHELL) {
+    super(reason);
+    this.name = "AgentNotRunningError";
+  }
+}
+
+export function isAgentNotRunningError(
+  error: unknown,
+): error is AgentNotRunningError {
+  return error instanceof AgentNotRunningError;
+}
+
+export async function verifyAgentBeforePrompt(
+  herdr: Pick<OrchestrationPort, "liveAgent">,
+  agent: AgentRecord,
+  expectedSession = agent.agent_session,
+): Promise<void> {
+  if (!agent.agent?.trim()) throw new AgentNotRunningError();
+  if (!herdr.liveAgent) return;
+  let live: AgentRecord | undefined;
+  try {
+    live = await herdr.liveAgent(agent.pane_id);
+  } catch {
+    throw new AgentNotRunningError("無法讀取即時 Agent 身分，已停止派送");
+  }
+  if (!live)
+    throw new AgentNotRunningError("Agent 未啟動或已結束（pane 已不存在）");
+  if (!live.agent?.trim()) throw new AgentNotRunningError();
+  if (live.pane_id !== agent.pane_id)
+    throw new AgentNotRunningError("Agent 身分已改變（pane 不符）");
+  if (live.terminal_id !== agent.terminal_id)
+    throw new AgentNotRunningError("Agent 身分已改變（terminal 不符）");
+  if (live.workspace_id !== agent.workspace_id)
+    throw new AgentNotRunningError("Agent 身分已改變（workspace 不符）");
+  if (live.agent !== agent.agent)
+    throw new AgentNotRunningError("Agent 身分已改變（kind 不符）");
+  if (
+    hasAgentSession(expectedSession) &&
+    !sameAgentSession(live.agent_session, expectedSession)
+  )
+    throw new AgentNotRunningError("Agent 身分已改變（session 不符）");
+  if (live.agent_status !== "idle" && live.agent_status !== "done")
+    throw new AgentNotRunningError("Agent 狀態不可接收提示（需要 idle 或 done）");
+}
 
 export interface TurnHookFinal {
   (agent: AgentRecord, since: number): string | undefined;
@@ -237,6 +284,7 @@ async function runAttempt(
   turn: TurnState,
   resend: boolean,
 ): Promise<TeamTurnResult | typeof EMPTY_FRAME> {
+  if (!agent.agent?.trim()) throw new AgentNotRunningError();
   const { clock, deadline } = turn;
   const isRemote = typeof agent.machine === "string" && agent.machine.length > 0 && agent.machine !== "local";
   let promptDelivered = false;
@@ -481,9 +529,6 @@ async function runAttempt(
     if (attemptCheck) await attemptCheck;
     check();
     if (clock.now() >= deadline) throw expiredBeforeDispatch();
-    const dispatchTimeout = lastNotReady
-      ? Math.max(1, deadline - clock.now())
-      : timeoutMs;
     if (resend) {
       const remaining = deadline - clock.now();
       if (remaining <= 0) throw expiredBeforeDispatch();
@@ -497,6 +542,7 @@ async function runAttempt(
         signal,
       );
       check();
+      if (live && !live.agent?.trim()) throw new AgentNotRunningError();
       const current = validateIdentity(live, false);
       if (deadline - clock.now() <= 0) throw expiredBeforeDispatch();
       if (current.agent_status === "unknown")
@@ -519,6 +565,18 @@ async function runAttempt(
         }
       }
     }
+    if (herdr.liveAgent) {
+      await abortable(
+        verifyAgentBeforePrompt(herdr, agent, turn.expectedSession),
+        signal,
+      );
+      check();
+      if (lastNotReady && clock.now() >= retryDeadline) throw exhausted();
+      if (clock.now() >= deadline) throw expiredBeforeDispatch();
+    }
+    const dispatchTimeout = lastNotReady
+      ? Math.max(1, deadline - clock.now())
+      : timeoutMs;
     // 派送前的檢查可能收到上一回合的 Stop，等到送出 RPC 前才建立起點。
     since = Date.now();
     try {

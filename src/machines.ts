@@ -869,6 +869,21 @@ export class HerdrHub extends HerdrClient {
     return this.remoteRequest<T>(remote, method, params, options);
   }
 
+  override async liveAgent(
+    paneId: string,
+  ): Promise<AgentRecord | undefined> {
+    const machine = this.prefixOf(paneId);
+    const agents = machine
+      ? await this.freshAgentsOn(machine)
+      : (await super.request<{ agents?: AgentRecord[] }>(
+          "agent.list",
+          {},
+          { timeoutMs: 5000, retries: 0 },
+        )).agents;
+    if (!Array.isArray(agents)) throw new Error("agent.list returned no agents array");
+    return agents.find((agent) => agent.pane_id === paneId);
+  }
+
   /** 指定機器當下的 Agent 清單（不用快取）。 */
   async freshAgentsOn(machineId: string): Promise<AgentRecord[]> {
     const result = await this.requestOn<{ agents?: unknown }>(machineId, "agent.list", {}, { timeoutMs: 5000, retries: 0 });

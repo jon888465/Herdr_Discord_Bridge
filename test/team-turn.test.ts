@@ -2360,3 +2360,134 @@ test("ISSUE-287: reconnect probe uses the remaining retry budget and accepts a r
   assert.deepEqual(probeTimeouts, [disconnectTimeout - backoff]);
   assert.equal(result.text, '{"assignments": []}');
 });
+
+test("ISSUE-288: local and remote pre-send failures never send or retry", async () => {
+  const { AgentNotRunningError } = await import("../src/team-turn.js");
+  for (const machine of [undefined, "pod"]) {
+    const target = { ...base, machine, agent_session: session("original") };
+    const cases: Array<[Partial<AgentRecord> | Error | undefined, RegExp]> = [
+      [{ agent: " " }, /Agent 未啟動或已結束/],
+      [undefined, /pane 已不存在/],
+      [{ pane_id: "another-pane" }, /pane 不符/],
+      [{ agent: "claude" }, /kind 不符/],
+      [{ terminal_id: "another-terminal" }, /terminal 不符/],
+      [{ workspace_id: "another-workspace" }, /workspace 不符/],
+      [{ agent_session: session("replacement") }, /session 不符/],
+      ...["working", "unknown", "blocked"].map(
+        (agent_status): [Partial<AgentRecord>, RegExp] => [
+          { agent_status },
+          /狀態不可接收提示/,
+        ],
+      ),
+      [new Error("unavailable"), /無法讀取即時 Agent 身分/],
+    ];
+    for (const [patch, reason] of cases) {
+      let reads = 0;
+      let sends = 0;
+      const port: OrchestrationPort = {
+        ...fakePort([target]),
+        liveAgent: async (paneId) => {
+          assert.equal(paneId, target.pane_id);
+          reads++;
+          if (patch instanceof Error) throw patch;
+          return patch && { ...target, ...patch };
+        },
+        promptAgent: async () => {
+          sends++;
+        },
+        promptAgentAndWait: async () => {
+          sends++;
+          return target;
+        },
+      };
+      await assert.rejects(runTeamTurn(target, "plan", port, 2000, 20), {
+        name: AgentNotRunningError.name,
+        message: reason,
+      });
+      assert.deepEqual([reads, sends], [1, 0]);
+    }
+  }
+});
+
+test("ISSUE-288: a blank expected Agent is rejected without live lookup or send", async () => {
+  let reads = 0;
+  let sends = 0;
+  const port = {
+    ...fakePort([base]),
+    liveAgent: async () => {
+      reads++;
+      return base;
+    },
+    promptAgent: async () => {
+      sends++;
+    },
+  };
+  await assert.rejects(
+    runTeamTurn({ ...base, agent: " " }, "plan", port, 2000, 20),
+    {
+      name: "AgentNotRunningError",
+      message: /Agent 未啟動或已結束/,
+    },
+  );
+  assert.deepEqual([reads, sends], [0, 0]);
+});
+
+test("ISSUE-288: idle and done snapshots pass the gate before local and remote dispatch", async () => {
+  for (const [machine, status] of [
+    [undefined, "idle"],
+    ["pod", "done"],
+  ] as const) {
+    const agent = { ...base, machine, agent_status: status };
+    const port = fakePort([agent]);
+    const send = port.promptAgent;
+    const events: string[] = [];
+    port.liveAgent = async () => {
+      events.push("check");
+      return agent;
+    };
+    port.promptAgent = async (pane, text) => {
+      events.push("send");
+      await send(pane, text);
+    };
+    port.promptAgentAndWait = async (pane, text) => {
+      events.push("atomic send");
+      await send(pane, text);
+      return agent;
+    };
+    const result = await runTeamTurn(agent, "plan", port, 2000, 20);
+    assert.equal(result.state, "done");
+    assert.deepEqual(events, ["check", machine ? "send" : "atomic send"]);
+  }
+});
+
+test("ISSUE-288: a new live check blocks retry after agent_not_ready", async () => {
+  let reads = 0;
+  let sends = 0;
+  const port = fakePort([base]);
+  port.liveAgent = async () => (++reads === 1 ? base : { ...base, agent: "" });
+  port.promptAgent = async () => {
+    sends++;
+    throw new HerdrError(
+      "agent.prompt",
+      "agent_not_ready",
+      "active named agent missing",
+    );
+  };
+  await assert.rejects(
+    runTeamTurn(base, "verify", port, 2000, 20, {
+      promptRetry: { clock: retryClock() },
+    }),
+    { name: "AgentNotRunningError", message: /Agent 未啟動或已結束/ },
+  );
+  assert.deepEqual([reads, sends], [2, 1]);
+});
+
+test("ISSUE-288: an empty report cannot be resent to a pane that became a shell", async () => {
+  const { port, prompts } = resendPort(emptyThenFilled);
+  port.liveAgent = async () => (prompts.length ? { ...base, agent: "" } : base);
+  await assert.rejects(runTeamTurn(base, "verify", port, 2000, 20), {
+    name: "AgentNotRunningError",
+    message: /Agent 未啟動或已結束/,
+  });
+  assert.equal(prompts.length, 1);
+});

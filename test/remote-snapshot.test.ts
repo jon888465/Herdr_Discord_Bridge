@@ -362,3 +362,131 @@ test("ISSUE-287: failed remote turn closes only the workspace with matching chec
     );
   }
 });
+
+test("ISSUE-288: Agent exits during remote readiness, with verified workspace cleanup", async (t) => {
+  const { remoteReviewDeps } = await import("../src/remote-checkout.js");
+  t.mock.method(console, "error", () => {});
+  for (const outcome of [
+    "closed",
+    "close-failed",
+    "label-mismatch",
+    "path-mismatch",
+  ]) {
+    const methods: string[] = [];
+    let checkout = "";
+    let workspaceLabel = "";
+    let removed = false;
+    const machine = {
+      id: "pod",
+      ssh: "pod",
+      socket: "/socket",
+      cardReview: { root: "/checkout", kinds: ["claude"], toolchain: true },
+    };
+    const herdr = remoteReviewDeps({
+      machineConfig: () => machine,
+      isDisconnected: () => false,
+      request: async <T>(method: string): Promise<T> => {
+        methods.push(method);
+        return {} as T;
+      },
+      requestOn: async <T>(
+        id: string,
+        method: string,
+        params: Record<string, unknown> = {},
+      ): Promise<T> => {
+        equal(id, machine.id);
+        methods.push(method);
+        if (method === "workspace.create") {
+          checkout = String(params.cwd);
+          workspaceLabel = String(params.label);
+          return {
+            workspace: { workspace_id: podAgent.workspace_id },
+            root_pane: { pane_id: podAgent.pane_id },
+          } as T;
+        }
+        if (method === "workspace.list") {
+          return {
+            workspaces: [
+              {
+                workspace_id: podAgent.workspace_id,
+                label:
+                  outcome === "label-mismatch"
+                    ? "different-label"
+                    : workspaceLabel,
+                cwd:
+                  outcome === "path-mismatch"
+                    ? "/checkout/different-path"
+                    : checkout,
+              },
+            ],
+          } as T;
+        }
+        equal(method, "workspace.close");
+        eq(params, { workspace_id: podAgent.workspace_id });
+        if (outcome === "close-failed") throw new Error("close failed");
+        return {} as T;
+      },
+      freshAgentsOn: async () => [
+        { ...podAgent, agent: "", agent_status: "idle" },
+      ],
+    });
+    const deps: RemoteRoleDeps = {
+      ...herdr,
+      exec: () => async (args) => {
+        if (args[2] === REMOVE_SCRIPT) removed = true;
+        if (args[0] === "test" && args[1] === "-L")
+          return { code: 1, stdout: "" };
+        if (args[0] === "test" && args[1] === "-e")
+          return { code: checkout ? 0 : 1, stdout: "" };
+        return {
+          code: 0,
+          stdout:
+            args[0] === "realpath"
+              ? String(args[2])
+              : args.at(-1) === "HEAD^{tree}"
+                ? `${SHA}\n${TREE}\n`
+                : args.at(-1) === "HEAD"
+                  ? SHA
+                  : "",
+        };
+      },
+      originUrl: async () => "https://github.com/acme/repo.git",
+      startAgent: async () => ({ ...podAgent, agent_status: "working" }),
+      snapshot: () => ({
+        sha: SHA,
+        tree: TREE,
+        ref: "refs/hdb-snapshot/0123456789abcdef",
+        bundle: "/tmp/b",
+        bytes: 1,
+        digest: "d0",
+        dispose: () => {},
+      }),
+    };
+    await rejects(
+      startRemoteRole(deps, {
+        machineId: "pod",
+        role: "verify",
+        key: "task/verify",
+        cwd: "/work",
+        profile,
+        name: "verify",
+      }),
+      {
+        message:
+          outcome === "closed"
+            ? "遠端角色失敗：Agent 未啟動或已結束（pane 只有 shell）"
+            : "遠端角色失敗：Agent 未啟動或已結束（pane 只有 shell）（cleanup_pending：workspace、directory）",
+      },
+    );
+    eq(methods, [
+      "workspace.create",
+      "agent.read",
+      "pane.read",
+      "workspace.list",
+      ...(outcome === "closed" || outcome === "close-failed"
+        ? ["workspace.close"]
+        : []),
+    ]);
+    equal(removed, outcome === "closed");
+  }
+});

@@ -62,6 +62,8 @@ export const RESULT_WHITELIST: readonly (string | { re: RegExp; sample: string }
   { re: /^reviewer 在 \d+ 秒內沒有就緒（狀態 [a-z_]+）$/, sample: "reviewer 在 30 秒內沒有就緒（狀態 idle）" },
   "等待 reviewer 就緒時讀取 Agent 清單失敗",
   "等待 reviewer 就緒時，它的 pane 不見了（消失或被換掉）",
+  "reviewer 的 Agent 未啟動或已結束（pane 只有 shell）",
+  "Agent 未啟動或已結束（pane 只有 shell）",
   "cleanup_pending",
 ];
 const whitelisted = (text: string) => RESULT_WHITELIST.some((e) => (typeof e === "string" ? e === text : e.re.test(text)));

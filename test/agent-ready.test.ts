@@ -519,3 +519,96 @@ for (const status of ["idle", "done"]) {
     });
   }
 }
+
+test("ISSUE-288: blank Agent never becomes ready, even with idle status", async () => {
+  for (const expectedKind of [undefined, "codex"]) {
+    for (const kind of ["", " \t "]) {
+      const { deps, calls } = fixture([]);
+      deps.readyTimeoutMs = 0;
+      const result = await waitUntilReady(
+        { ...deps, expectedKind },
+        pane,
+        agent(kind, "idle"),
+      );
+      assert.deepEqual(result, {
+        ok: false,
+        reason: "reviewer 的 Agent 未啟動或已結束（pane 只有 shell）",
+      });
+      assert.deepEqual(
+        calls.map(({ method }) => method),
+        ["agent.read", "pane.read"],
+      );
+    }
+  }
+});
+
+test("ISSUE-288: a detected Agent returning to shell fails on the first empty poll", async () => {
+  const { deps } = fixture([]);
+  let polls = 0;
+  deps.panePort.listAgentsWithWorkspaceNames = async () => [
+    ++polls === 1 ? agent("codex", "working") : agent("", "idle"),
+  ];
+  const result = await waitUntilReady(
+    { ...deps, readyTimeoutMs: 30_000 },
+    pane,
+    agent("", "unknown"),
+  );
+  assert.equal(polls, 2);
+  assert.deepEqual(result, {
+    ok: false,
+    reason: "reviewer 的 Agent 未啟動或已結束（pane 只有 shell）",
+  });
+});
+
+test("ISSUE-288: startup diagnostics fall back to pane.read and redact before capping the tail", async (t) => {
+  for (const unavailable of [
+    new Error("agent.read unavailable"),
+    { text: " " },
+  ]) {
+    const { deps } = fixture([]);
+    deps.readyTimeoutMs = 0;
+    const request = t.mock.method(
+      deps.panePort,
+      "request",
+      async (method: string) => {
+        if (method === "agent.read") {
+          if (unavailable instanceof Error) throw unavailable;
+          return unavailable;
+        }
+        return {
+          read: {
+            text: `omitted\n second \n\n\x1b[31mprovider rejected\x1b[0m\npassword=synthetic-fixture\nfourth\n${"x".repeat(450)}`,
+          },
+        };
+      },
+    );
+    const result = await waitUntilReady(deps, pane, agent("", "idle"));
+    assert.deepEqual(
+      request.mock.calls.map((call) => call.arguments),
+      [
+        [
+          "agent.read",
+          { target: pane.paneId, source: "recent_unwrapped", lines: 20 },
+          { timeoutMs: 3000, retries: 0 },
+        ],
+        [
+          "pane.read",
+          { pane_id: pane.paneId, source: "recent_unwrapped", lines: 20 },
+          { timeoutMs: 3000, retries: 0 },
+        ],
+      ],
+    );
+    assert.equal(result.ok, false);
+    if (result.ok) throw new Error("expected a startup failure");
+    const tail = result.reason.split("：")[1]!;
+    assert.equal(tail.length, 400);
+    assert.equal(tail.endsWith("…"), true);
+    assert.deepEqual(tail.split("\n").slice(0, -1), [
+      "second",
+      "provider rejected",
+      "password=[redacted]",
+      "fourth",
+    ]);
+    assert.doesNotMatch(tail, /\x1b|synthetic-fixture|omitted/);
+  }
+});

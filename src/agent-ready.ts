@@ -2,6 +2,8 @@
 // `agent.start` 回來時 Agent 常常還在初始化（實測：codex 啟動後先是 working），不能一看到不是 idle 就放棄。
 
 import type { AgentStartPort } from "./agent-start.js";
+import { redactOutbound } from "./redact-secrets.js";
+import { redactSecrets } from "./redact.js";
 import { stripAnsi } from "./format.js";
 import type { AgentRecord } from "./types.js";
 import { hasAgentSession, sameAgentSession } from "./response-stream.js";
@@ -193,6 +195,39 @@ export function readAgyInput(screen: string): string | undefined {
   return input;
 }
 
+export const AGENT_ONLY_SHELL = "Agent 未啟動或已結束（pane 只有 shell）";
+
+async function readStartupTail(
+  port: AgentStartPort,
+  paneId: string,
+): Promise<string> {
+  for (const method of ["agent.read", "pane.read"]) {
+    try {
+      const result = (await port.request(
+        method,
+        {
+          ...(method === "agent.read" ? { target: paneId } : { pane_id: paneId }),
+          source: "recent_unwrapped",
+          lines: 20,
+        },
+        { timeoutMs: 3000, retries: 0 },
+      )) as { read?: { text?: unknown }; text?: unknown } | undefined;
+      const raw = result?.read?.text ?? result?.text;
+      if (typeof raw !== "string") continue;
+      const tail = redactSecrets(redactOutbound(stripAnsi(raw), "coding-report"))
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter(Boolean)
+        .slice(-5)
+        .join("\n");
+      if (tail) return tail.length > 400 ? `${tail.slice(0, 399)}…` : tail;
+    } catch {
+      // Diagnostics are best effort when the pane or machine is gone.
+    }
+  }
+  return "";
+}
+
 /**
  * ISSUE-079：`agent.start` 回來時 Agent 常常還在初始化（實測：codex 啟動後先是 working），不能一看到不是 idle
  * 就放棄。agy 到 idle 後還需確認輸入框；blocked 只嘗試跳過已知更新提示，其餘保持原失敗。
@@ -204,14 +239,25 @@ export async function waitUntilReady(
 ): Promise<ReadyResult> {
   const role = deps.role ?? "reviewer";
   let agent = started;
+  let sawAgent = Boolean(started.agent?.trim());
+  let expectedKind = deps.expectedKind ?? (sawAgent ? started.agent : undefined);
   let updateSkip: UpdateSkip | undefined;
   const withSkip = <T extends object>(result: T) =>
     updateSkip ? { ...result, updateSkip } : result;
+  const notRunning = async () => {
+    const tail = await readStartupTail(deps.panePort, pane.paneId);
+    return withSkip({
+      ok: false as const,
+      reason: `${role} 的 ${AGENT_ONLY_SHELL}${tail ? `：${tail}` : ""}`,
+    });
+  };
   const identityMatches = (current: AgentRecord) =>
     current.pane_id === pane.paneId &&
     current.terminal_id === pane.terminalId &&
     current.workspace_id === started.workspace_id &&
-    (!current.agent || current.agent === (deps.expectedKind ?? started.agent));
+    (!current.agent?.trim() ||
+      expectedKind === undefined ||
+      current.agent === expectedKind);
   const timeout = deps.readyTimeoutMs ?? READY_TIMEOUT_MS;
   const poll = deps.readyPollMs ?? READY_POLL_MS;
   const expectsAgy = (deps.expectedKind ?? started.agent) === "agy";
@@ -221,11 +267,7 @@ export async function waitUntilReady(
     ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
   let deadline = expectsAgy ? now() + timeout : 0;
   const isReady = async (current: AgentRecord) => {
-    if (
-      current.agent_status !== "idle" ||
-      (deps.expectedKind && current.agent !== deps.expectedKind)
-    )
-      return false;
+    if (current.agent_status !== "idle" || !current.agent?.trim()) return false;
     if (current.agent !== "agy") return true;
     const remaining = deadline - now();
     if (remaining <= 0) return false;
@@ -247,7 +289,7 @@ export async function waitUntilReady(
   if (!identityMatches(agent))
     return { ok: false, reason: `${role} 啟動身分與要求不符` };
   if (await isReady(agent)) return { ok: true, agent };
-  if (agent.agent_status === "blocked") {
+  if (sawAgent && agent.agent_status === "blocked") {
     const handled = await skipKnownUpdate(deps, agent);
     updateSkip = handled.skip ?? updateSkip;
     if (!handled.proceed)
@@ -279,6 +321,12 @@ export async function waitUntilReady(
     if (!identityMatches(current))
       return withSkip({ ok: false as const, reason: `${role} 啟動身分已改變` });
     agent = current;
+    if (!agent.agent?.trim()) {
+      if (sawAgent) return notRunning();
+      continue;
+    }
+    sawAgent = true;
+    expectedKind ??= agent.agent;
     if (await isReady(agent)) return withSkip({ ok: true as const, agent });
     if (agent.agent_status === "blocked") {
       const handled = await skipKnownUpdate(deps, agent);
@@ -287,6 +335,7 @@ export async function waitUntilReady(
         return withSkip({ ok: false as const, reason: blockedAtStart(role) });
     }
   }
+  if (!agent.agent?.trim()) return notRunning();
   return withSkip({
     ok: false as const,
     reason: `${role} 在 ${Math.round(timeout / 1000)} 秒內沒有就緒（狀態 ${agent.agent_status}）`,
