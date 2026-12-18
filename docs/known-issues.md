@@ -1,5 +1,15 @@
 # Known Issues
 
+## ISSUE-292：最後一個 task 是 failed 的卡片沒有正式的接續方式
+
+更新日期：2026-12-18。狀態：**待調查**（觀察到一次；未修正）。
+
+**使用者可見症狀：**沙盒卡 `REQ-20261217-s287-remote-disconnect` 的 task 以 failed 結束後（verify 失敗），`card resume` 拒絕（只接受重啟造成的 blocked 或已取消的 task）；`card assign` 只接受 ready 的卡；autopick 在同一個 bridge 程序已試過這張卡，不再撿。主控 session 只能手動把卡片狀態改回 ready、`agent use` 綁定原 Lead，再下 `card assign --coding` 才重新開始。
+
+**預期行為：**task 失敗、但 worktree 與已完成的成果都還在時，有一個正式、留下紀錄的方式在原 worktree 重跑（例如讓 `card resume` 也接受 failed 的 task，或提供明確的重試指令），不必手改卡片狀態。
+
+**已確認的程式行為：**`src/card-resume.ts` 約第 145–150 行只接受 `blocked`／`cancelling`（有 recovery）或 `cancelled`。**根因：**設計上只處理重啟中斷。**修正範圍：**無。
+
 ## ISSUE-291：遠端 machine 的 codex workspace 額度用完，額度工具仍顯示 5h／weekly 100%
 
 更新日期：2026-12-18。狀態：**待調查**（觀察到一次；未修正）。
@@ -36,7 +46,7 @@
 
 ## ISSUE-288：遠端 Agent 沒有啟動或啟動後立即結束時，bridge 仍把 prompt 送進 pane，被 shell 當成指令執行
 
-更新日期：2026-12-18。狀態：**已修正、待驗收**。
+更新日期：2026-12-18。狀態：**已驗收**（本機 Worker 不被誤擋、遠端 Agent 未啟動時零送出，各一個實機樣本，見下方「實機驗收」；Discord／console 直接送出路徑未實機驗收）。
 
 **使用者可見症狀：**2026-12-18 沙盒卡 `REQ-20261217-s287-remote-disconnect` 以 `card resume` 接續，verify 派到遠端 machine 的 pi。pi 因 ISSUE-289 啟動後立即結束，pane 只剩 bash；bridge 仍送出 verify prompt（`agent.prompt prompt target=…`），整段文字被貼進 bash 逐行執行：多數行回「無此指令」，但 prompt 中以反引號包住的 `` `sleep 360` `` 被 bash 當成命令替換實際執行。約 12 秒後 `agent.wait` 回 `agent_not_found`，assignment 判失敗。主控 session 關閉該遠端 workspace，連同尚未執行的貼上內容一併丟棄。當次可被執行的其他內容都是唯讀檢查，沒有造成損害。
 
@@ -56,11 +66,20 @@
 
 **回歸修正自動化驗證（2026-12-18，本機）：**`npm run typecheck`、`npm run lint`、`npm run build` 通過。`node --test --test-name-pattern='ISSUE-288' dist/test/{agent-ready,team-turn,team-orchestration,remote-snapshot,remote-checkout,console-conversation,team-discuss}.test.js` 22 項全過。完整執行 `node --test dist/test/{team-turn,team-orchestration,console-conversation,team-discuss}.test.js`，196 項全過。`HDB_TEST_CONCURRENCY=6 npm test` 共 2,983 項，2,982 通過、0 失敗、1 略過。測試涵蓋本機與遠端狀態轉換、首次提示與報告重送等待逾時、等待中途 Agent 退出或更換、console 直接送出與 team discuss。原本把 working／unknown／blocked 視為立即失敗的斷言已移到重試逾時案例。
 
+**部署（2026-12-18）：**以 main `6b504c4` 重啟 bridge（部署前本機 `npm test` 2,983 項：2,982 通過、0 失敗、1 略過；active-streams 為空）。回滾期間（`887af8e`）沒有派任何角色給遠端 pi。
+
+**實機驗收（2026-12-18，本機 macOS，bridge main `6b504c4`）：**沙盒卡 `REQ-20261217-s287-remote-disconnect` 以 `card resume` 接續（task `task-a45aad21…`）。
+- 新開的本機 codex implement 正常收到 prompt 並完成，review 也完成：回歸已修正。
+- verify 派到遠端 machine 的 pi，角色模型留空而選到只能在本機用的 profile（ISSUE-289），pi 未啟動。bridge 在準備階段以「started Agent not visible in …; inspect the pane before retrying」判失敗，沒有送出 prompt；遠端沒有 `sleep 360` 等被執行的指令，該 task 的遠端 workspace 已關閉。
+- 這次是在送出前守門之前的準備階段擋下；送出前守門本身的實機觸發（Agent 在準備後才結束）沒有樣本。
+
+**殘留（不擋本次）：**`verifyAgentBeforePrompt` 在呼叫端的 port 沒有 `liveAgent` 時只做靜態檢查；目前正式使用的本機 `HerdrClient` 與遠端 `HerdrHub` 都有實作。之後可考慮改為必填。
+
 **待驗收：**本次回歸修正尚未部署或重啟執行中的 bridge，Discord／Herdr／CLI 實機驗收仍待完成。部署後以沙盒卡片重跑新開本機 Codex implement assignment，確認就緒後只送一次。另以本機及遠端短命 Agent 驗證零送出、shell 診斷及遠端 workspace 清理。
 
 ## ISSUE-287：遠端 machine 跑長時間 verify 時連線中斷，task 判失敗，遠端 Agent 仍繼續執行
 
-更新日期：2026-12-18。狀態：**已修正、待驗收**（2026-12-17 以 main `887af8e` 部署；部署前本機 `npm test` 2,961 項：2,960 通過、0 失敗、1 略過。2026-12-17／18 兩次沙盒實機驗收都沒走到中途斷線：第一次遠端 codex 額度用完（ISSUE-291），第二次遠端 pi 沒啟動、prompt 被貼進 shell（ISSUE-288）；中途斷線路徑尚未實機驗收）。
+更新日期：2026-12-18。狀態：**已修正、待驗收**（2026-12-17 以 main `887af8e` 部署，2026-12-18 隨 ISSUE-288 改為 `6b504c4`；部署前本機 `npm test` 2,961 項：2,960 通過、0 失敗、1 略過。2026-12-17／18 兩次沙盒實機驗收都沒走到中途斷線：第一次遠端 codex 額度用完（ISSUE-291），第二次遠端 pi 沒啟動、prompt 被貼進 shell（ISSUE-288）；中途斷線路徑尚未實機驗收）。
 
 **使用者可見症狀：**`REQ-20261217-issue282-loop-review-head` 第一輪 task 的 verify 派給另一台遠端 machine 的 codex。約 13 分鐘後 bridge 記下 verify assignment 失敗（`herdr agent.prompt socket closed before response`），task 以「one or more Assignments failed; synthesis is partial; no successful verification for the current version」結束，autopick 停下並通知。遠端的 verify Agent 沒有收到停止，仍在跑完整 `npm test`（第一次預設平行數有 16 項逾時失敗，Agent 自行把平行數降到 3 重跑），結果不會被採用。同時 autopick 改撿下一張 ready 卡，因同一台 machine 當下判定斷線，以「卡片角色指定無效：verify：machine 已斷線」拒絕；依「同一個 bridge 程序試過的卡不重試」，該卡要等重啟後才會再被撿。
 
@@ -86,6 +105,8 @@
 **審查修正後驗證（2026-12-17，本機 macOS，Node v26.12.0）：**在相同 HEAD 與追蹤檔案差異的暫存副本中，`npm run typecheck`、`npm run lint`（338 個 TypeScript 檔）、`npm run build` 均通過。定向測試 `node --test dist/test/{team-turn,team-orchestration,remote-snapshot,card-notify,remote-checkout}.test.js` 共 221 項，221 通過、0 失敗、0 取消、0 略過。完整 `npm test`（預設並行數 3）共 2960 項，2959 通過、0 失敗、0 取消、1 略過。
 
 **未驗證與下一步：**部署、重啟與實機驗收尚未執行，處理中的 bridge 仍使用原版本，舊通知無法補送。部署後用專用遠端 verify workspace 驗證短暫斷線後只送一次 prompt 並取回同一份報告。再驗證斷線耗盡期限時可達便關閉正確 workspace 並停止程序，不可達時會保留目錄且在 Discord／卡片流程帳本提示人工清理。
+
+**第三次沙盒驗收（2026-12-18，bridge main `6b504c4`）：未走到網路中途斷線。**verify 改為遠端 machine 的 pi（明確指定模型 `gpt-6-sol`），pi 正常啟動並執行 `sleep 360`。使用者在執行中以 Card 看板的 machine「斷線」按鈕斷開該 machine（`machine-disconnected.json` 記下該 machine），bridge 依手動斷線規則立即拒絕請求，verify 在數秒內以「machine 已斷線」失敗，沒有進入 3 分鐘重連等待；`isRemoteDisconnectError` 刻意不把手動斷線當成可重試的斷線，行為符合目前設計。該 task 的遠端 workspace 記為 `cleanup_pending`；使用者重新連線後 bridge 沒有自動清理，由主控 session 手動關閉（裡面的 pi 已是 done）。網路中途斷線（例如在遠端停用 VPN 連線）仍待實機驗收。
 
 ## ISSUE-286：workspace id 重用可能影響 team cancel、Team 路由與遠端 review 清理
 
